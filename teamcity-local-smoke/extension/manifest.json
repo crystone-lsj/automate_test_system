@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "学什么 iOS 本机冒烟",
+  "version": "1.0.4",
+  "description": "在 TeamCity 的 IPA 产物旁启动本机真机冒烟。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu9K/RCtMNbLxKe7TPVWLlvEUmOfqY1gzljD1YhDmI/Sm8YZRj51A9lrkJS0/ebjBGBae/4Tb6XHras/AOCTlWm9sS6B3Y5Q2vxbR6LZfIsosm5gY4zC6lem4tfvtRjPEotAvtwbDEHMHeiC+nlJ5d2Sm2iNVsKfZ0axDMyO+8QUSJqvAbDN5oXUwJx2n6stnlTZWyDkrxcbN1QtmjMh6HS5yCNgtlc3zqfIUe/j+Xl9bf8WY0ry+DB6vSoFndoCYaVeOI5K9lJfSQUtpWlZgoGD6c73fRxlgRNJn0jOGjWFh2uQDe5L96wXOpNKieEnmoR71guOfwF1BvY4P6EEmBQIDAQAB",
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://teamcity.example/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

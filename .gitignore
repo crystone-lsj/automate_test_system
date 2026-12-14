@@ -1,0 +1,11 @@
+/.ios-test-accounts.local.json
+/学什么测试用例仓库/
+/.ios-smoke-tools/
+/.ios-smoke.local.zsh
+/reports/
+
+.DS_Store
+__pycache__/
+*.ipa
+*.zip
+/.ios-login-*.mjs
