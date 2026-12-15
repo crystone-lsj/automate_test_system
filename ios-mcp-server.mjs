@@ -29,7 +29,8 @@ export const definitions=[
   tool('wait_for_element','等待当前上下文出现指定文字。native 为真时直接读取 WDA。',{text:str,native:flag,timeoutMs:{type:'integer',minimum:100,maximum:20000}},['text']),
   tool('go_back','点击唯一可见的原生返回按钮。'),
   tool('input_text','仅在 H5 搜索框输入普通测试关键词。',{id:str,text:str},['id','text']),
-  tool('verify_step','只读验证当前界面是否出现指定目标文本，返回匹配控件，不改变业务断言。',{text:str,native:flag},['text']),
+  tool('verify_step','只读验证当前界面是否出现指定目标文本，返回匹配控件，成功时保存前序操作片段并返回 segment，不改变业务断言。',{text:str,native:flag},['text']),
+  tool('replay_segment','在相同起始页面本地回放 verify_step 保存的片段，重新定位并核验目标。搜索时需传 keyword。',{id:str,keyword:str},['id']),
   tool('end_test_session','释放本机真机控制权。独立会话关闭驱动，借用会话归还终端。'),
 ];
 
@@ -62,7 +63,7 @@ export function controller() {
     const close=async()=>{try {await driver.stop(stalled);}finally{await rmdir(lock);}};
     try {
       const session=await driver.start({deviceId:device.hardwareProperties.udid});
-      const api=deviceTools({session,folder:join(root,'reports','mcp'),onTimeout:()=>{stalled=true;}});
+      const api=deviceTools({session,caseRepo:process.env.IOS_TEST_CASE_REPO || join(root,'学什么测试用例仓库'),folder:join(root,'reports','mcp'),onTimeout:()=>{stalled=true;}});
       active={close,invoke:api.invoke};
       return {started:true,device:device.hardwareProperties.deviceType,trace:api.trace};
     }catch(e){await close().catch(()=>{});throw e;}

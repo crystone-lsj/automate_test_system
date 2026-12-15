@@ -48,4 +48,7 @@ if [[ "$xcuitest_version" != 13.8.6 ]]; then
   "$appium" driver install xcuitest@13.8.6
 fi
 "$appium" driver doctor xcuitest
+if [[ -f "$project_dir/locator/install-vision.zsh" ]]; then
+  /bin/zsh "$project_dir/locator/install-vision.zsh" || print -u2 '视觉定位依赖未就绪，原生和 H5 定位仍可使用。可稍后运行 locator/install-vision.zsh 重试。'
+fi
 print '工具安装完成。接好并解锁测试 iPhone 或 iPad，然后双击「运行学什么冒烟.command」。'

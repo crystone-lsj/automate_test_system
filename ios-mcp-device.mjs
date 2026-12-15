@@ -1,3 +1,4 @@
+import { mcpSegments } from './replay/mcp-segments.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -36,7 +37,7 @@ function webSnapshot(command, target, expectedPage, expectedNode) {
   };
   const page = location.pathname + location.hash.split('?')[0];
   const clean = s => (s || '').replace(/\s+/g,' ').trim().slice(0,130);
-  const controls = 'button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
+  const controls = 'button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
   const all = [...document.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
     if (el.matches('input:not([type="search"]),textarea,script,style') || !shown(el)) return false;
     if (!el.matches(controls) && (el.childElementCount || el.closest(controls))) return false;
@@ -77,7 +78,7 @@ function webSnapshot(command, target, expectedPage, expectedNode) {
 }
 
 const webScript = `return (${webSnapshot.toString()})(...arguments);`;
-export function deviceTools({ session, folder, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
+export function deviceTools({ session, folder, caseRepo, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
   let wdaId, snapshot, context = native, playerSeen = false;
   const begun = Date.now();
   const trace = join(folder, `mcp-${randomUUID()}.jsonl`);
@@ -219,13 +220,14 @@ export function deviceTools({ session, folder, onTimeout = () => {}, call = requ
     if (name==='go_back') playerSeen=false;
     return {executed:name,role:el.role,label:redact(el.label),observeAgain:true};
   }
+  const recorded = mcpSegments({ repo: caseRepo, perform, view: () => snapshot, context: () => context, views });
   async function invoke(name,args={}) {
     const started=Date.now();
     let result;
-    try { result=await perform(name,args);return result; }
+    try { result=await recorded(name,args);return result; }
     finally {
       const event={at:started-begun,tool:name,context:context===native?'native':'web',ok:!!result,ms:Date.now()-started,
-        ...(result?.executed?{role:result.role,label:result.label}:{}), ...(result?.matched!==undefined?{matched:result.matched}:{}), ...(result?.durationSeconds?{currentSeconds:result.currentSeconds,durationSeconds:result.durationSeconds}:{})};
+        ...(result?.segment?{segment:result.segment}:{}), ...(result?.executed?{role:result.role,label:result.label}:{}), ...(result?.matched!==undefined?{matched:result.matched}:{}), ...(result?.durationSeconds?{currentSeconds:result.currentSeconds,durationSeconds:result.durationSeconds}:{})};
       await mkdir(folder,{recursive:true});
       await appendFile(trace,JSON.stringify(event)+'\n',{mode:0o600});
     }

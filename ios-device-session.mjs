@@ -1,3 +1,4 @@
+import { configurePermissions } from './adapters/ios-permissions.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join, dirname } from 'node:path';
@@ -98,6 +99,8 @@ export function createDriver(tools, log = console.log) {
     const wdaStarted = Date.now();
     ({ sessionId: session } = await request('POST', '/session', { capabilities: { alwaysMatch: capabilities } }, 120_000));
     log(`WebDriverAgent 已就绪（${((Date.now() - wdaStarted) / 1000).toFixed(1)} 秒）`);
+    const monitoring = await configurePermissions(session, request).catch(() => false);
+    log(monitoring ? '已启用 iOS 权限弹窗自动允许' : '当前驱动未启用权限监听，保留用例内的权限检查');
     return session;
   }
   async function stop(driverTimedOut = false) {

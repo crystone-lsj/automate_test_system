@@ -37,7 +37,7 @@ export function inspectWeb(action, allowScroll, expected) {
         const b = el.getBoundingClientRect();
         return el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2));
       });
-      for (const [id, pattern] of [['dismiss-guide', /^(关闭|×|我知道了|知道了|跳过)$/], ['dismiss-later', /^(稍后再说|暂不完善|以后再说)$/]]) {
+      for (const [id, pattern] of [['dismiss-guide', /^(关闭|关闭引导|关闭提示|×|我知道了|知道了|跳过|跳过引导)$/], ['dismiss-later', /^(稍后再说|暂不完善|以后再说)$/]]) {
         const matches = buttons.filter(el => pattern.test((el.getAttribute('aria-label') || el.innerText || '').trim()));
         if (matches.length === 1) choices.set(id, () => matches[0].click());
       }
@@ -78,7 +78,7 @@ function nativeSnapshot(tree) {
   const buttons = visible.filter(el => el.type === 'Button' && el.enabled);
   const targets = {};
   if (guide) {
-    for (const [id, pattern] of [['dismiss-guide', /^(我知道了|知道了|关闭|×)$/], ['dismiss-later', /^(稍后再说|暂不完善|以后再说)$/]]) {
+    for (const [id, pattern] of [['dismiss-guide', /^(我知道了|知道了|关闭|关闭引导|关闭提示|跳过引导|×)$/], ['dismiss-later', /^(稍后再说|暂不完善|以后再说)$/]]) {
       const matches = buttons.filter(el => pattern.test(el.name));
       if (matches.length === 1) targets[id] = matches[0].name;
     }
@@ -171,7 +171,7 @@ export async function readRecoveryConfig(tools, env = process.env) {
   }
 }
 
-export async function createRecovery({ id, caseRepo, key, probe, remaining, decide = chooseRecovery,
+export async function createRecovery({ id, caseRepo, key, probe, remaining, localFirst = false, canUseModel = () => true, decide = chooseRecovery,
   clock = () => performance.now(), model = defaultModel, baseUrl = officialBase }) {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error('无效的用例编码');
   const dir = join(caseRepo, 'regressions', 'recovery');
@@ -215,7 +215,7 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, deci
     return {
       async stalled({ progress, tree, deadline = Infinity } = {}) {
         if (finished) return;
-        if (disabled && !rules.length) { if (video || result) note('未启用 AI 且没有已保存的恢复规则'); return; }
+        if (!localFirst && disabled && !rules.length) { if (video || result) note('未启用 AI 且没有已保存的恢复规则'); return; }
         if (progress !== undefined && progress !== lastProgress) {
           lastProgress = progress;
           started = clock();
@@ -247,14 +247,20 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, deci
         if (attempted.has(when)) { finished = true; return; }
         const saved = rules.find(rule => rule.when === when && actions.includes(rule.action));
         const available = budget();
-        if (!saved && (calls >= maxCalls || disabled || available < 2200)) {
+        // A guide can be dismissed locally only after two stable observations and a fresh hit check.
+        const local = localFirst && !state.loading && (state.kind === 'guide' && state.guideType
+          ? ['dismiss-later', 'dismiss-guide'].find(a => actions.includes(a))
+          : video && actions.includes('open-lesson-video') ? 'open-lesson-video' : undefined);
+        const selected = saved?.action ?? local;
+        if (!selected && !canUseModel()) { note('本地回放未匹配安全动作，保持零模型调用'); return; }
+        if (!selected && (calls >= maxCalls || disabled || available < 2200)) {
           note(`AI 未介入，${calls >= maxCalls ? '已达到本条用例请求上限' : disabled ? 'AI 不可用' : '剩余页面时间不足'}`);
           return;
         }
         finished = true;
         attempted.add(when);
-        let action = saved?.action;
-        if (!saved) {
+        let action = selected;
+        if (!selected) {
           calls++;
           console.log(`页面停滞，调用 AI 选择恢复动作（${calls}/${maxCalls}）`);
           try {
@@ -271,7 +277,7 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, deci
           }
         }
         if (!actions.includes(action) || budget() < 500) { events.push('没有可执行的恢复动作'); return; }
-        const source = saved ? '本地脚本' : 'AI';
+        const source = saved ? '本地脚本' : local ? '本地自愈' : 'AI';
         if (!await state.execute(action)) { events.push(`${source}选择的控件已变化，取消操作`); return; }
         events.push(`${source}执行了「${labels[action]}」`);
         console.log(events.at(-1));

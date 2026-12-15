@@ -1,3 +1,6 @@
+import { resolveTarget } from './locator/hybrid.mjs';
+import { localVision } from './locator/vision.mjs';
+import { executeCase } from './replay/replay-engine.mjs';
 import { lendDevice } from './ios-mcp-bridge.mjs';
 import { deviceTools } from './ios-mcp-device.mjs';
 import { createDriver, request, bundleId, wdaPort, wiredDevices } from './ios-device-session.mjs';
@@ -20,7 +23,7 @@ const caseRepo = resolve(process.env.IOS_TEST_CASE_REPO || fileURLToPath(new URL
 
 async function loadSelections() {
   const registry = join(caseRepo, 'suites.mjs');
-  const { suites, startupCase } = await import(pathToFileURL(registry));
+  const { suites, startupCase, explorationEntry } = await import(pathToFileURL(registry));
   if (!Array.isArray(suites) || suites.length === 0) throw new Error('suites.mjs 中没有测试套件。');
 
   const cases = new Map();
@@ -51,6 +54,7 @@ async function loadSelections() {
     const testCase = cases.get(id);
     return { id: `case:${id}`, title: `单条用例 · ${testCase.title}`, cases: [testCase] };
   });
+  if (explorationEntry) singleCases.push({ id: 'case:hw-02-entry', title: explorationEntry.title, cases: [explorationEntry] });
   return [...suites, ...singleCases].map(suite => ({ ...suite, startupCase }));
 }
 
@@ -96,6 +100,7 @@ let driverTimedOut = false;
 let startupPassed = false;
 let preparedDevice;
 let installedOnce = false;
+let buildInfo;
 let wdaSession;
 async function directWda(route, body, timeout = 4500) {
   if (!session) throw new Error('未连接测试设备');
@@ -117,8 +122,18 @@ async function nativeRequest(route, body) {
 }
 
 let recovery;
+let replayOffline = false;
+let localEvents = [];
+let preservedEvidence;
+function noteLocal(event) {
+  if (localEvents.length >= 40 || localEvents.at(-1) === event) return;
+  localEvents.push(event);
+  console.log(`[本地定位] ${event}`);
+}
+const recognize = localVision({ tools, work, remaining: timing.remaining, note: noteLocal,
+  screenshot: async () => (await directWda('/screenshot', null, timing.remaining(5500))).value });
 let pageName;
-const recoveryConfig = process.env.IOS_CODEX_MODE === 'script' ? {} : await readRecoveryConfig(tools);
+const recoveryConfig = process.env.IOS_CODEX_MODE === 'script' || process.env.IOS_TRACE_OFFLINE === '1' ? {} : await readRecoveryConfig(tools);
 const probe = deviceProbe({ request: pageRequest, context: () => currentContext });
 function checkpoint(label, options) {
   return recovery?.checkpoint(`${pageName} / ${label}`, options);
@@ -173,7 +188,7 @@ function observePage({ title, url, state }) {
   timing.observe({ title: safe(title ?? ''), url: safe(cleanPageUrl(url)), state: state ? safe(state) : undefined });
 }
 
-async function failureEvidence() {
+async function failureEvidence(screenshotOnly = false) {
   const evidence = { screenshot: '', page: undefined };
   if (!session) return evidence;
   const prefix = `/session/${session}`;
@@ -199,7 +214,7 @@ async function failureEvidence() {
     evidence.screenshotError = [evidence.wdaError && `WDA ${evidence.wdaError}`, safe(error.message)].filter(Boolean).join(' · ');
   }
   try {
-    if (driverTimedOut) return evidence;
+    if (screenshotOnly || driverTimedOut) return evidence;
     if (currentContext?.startsWith('WEBVIEW')) {
       const page = await request('POST', `${prefix}/execute/sync`, {
         script: 'return {title: document.title, url: location.href};', args: [],
@@ -303,8 +318,11 @@ async function startDeviceApp() {
   const account = await readSuiteAccount(businessCases.length ? businessCases : suite.cases);
   ({ phone, password } = account ?? (suite.startupCase && await readSuiteAccount([suite.startupCase])) ?? {});
   stage = 'Read IPA metadata';
-  await access(ipa);
-  const extractMetadata = String.raw`
+  const installedOnly = process.argv[2] === '--installed';
+  let expected;
+  if (!installedOnly) {
+    await access(ipa);
+    const extractMetadata = String.raw`
 import json, plistlib, re, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as ipa:
     entries = [entry for entry in ipa.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', entry)]
@@ -313,12 +331,12 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
     info = plistlib.loads(ipa.read(entries[0]))
     print(json.dumps({key: info.get(key) for key in ('CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion')}))
 `;
-  const { stdout: metadata } = await exec('/usr/bin/python3', ['-c', extractMetadata, ipa], { timeout: 15_000 });
-  const expected = JSON.parse(metadata);
-  if (expected.CFBundleIdentifier !== bundleId || !expected.CFBundleVersion || !expected.CFBundleShortVersionString) {
-    throw new Error('IPA is not a valid GSLearnwhat build');
+    const { stdout: metadata } = await exec('/usr/bin/python3', ['-c', extractMetadata, ipa], { timeout: 15_000 });
+    expected = JSON.parse(metadata);
+    if (expected.CFBundleIdentifier !== bundleId || !expected.CFBundleVersion || !expected.CFBundleShortVersionString) {
+      throw new Error('IPA is not a valid GSLearnwhat build');
+    }
   }
-
   stage = '识别 USB 真机';
   const devices = await wiredDevices();
   if (devices.length === 0) throw new Error('未识别到 USB 连接的 iPhone 或 iPad。请解锁设备并确认已信任这台 Mac。');
@@ -338,8 +356,12 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
   const getInstalled = async () => (await mobile('listApps', { returnAttributes: versionKeys }))[bundleId];
   const matchesIPA = installed => versionKeys.every(key => String(installed?.[key] ?? '') === String(expected[key] ?? ''));
   let installed = await getInstalled();
+  if (installedOnly) {
+    if (!installed) throw Error('测试设备尚未安装学什么');
+    expected = installed;
+  }
   const version = `${expected.CFBundleShortVersionString}, ${expected.CFBundleVersion}`;
-  if (matchesIPA(installed) && (installedOnce || process.env.IOS_SMOKE_FORCE_INSTALL !== '1')) {
+  if (installedOnly || matchesIPA(installed) && (installedOnce || process.env.IOS_SMOKE_FORCE_INSTALL !== '1')) {
     console.log(`iPad/iPhone 已安装所选版本，跳过安装（${version}）`);
   } else {
     stage = 'Install the IPA';
@@ -354,12 +376,21 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
     }
   }
 
+  buildInfo = { device: device.hardwareProperties.deviceType, os: device.deviceProperties?.osVersionNumber,
+    version: installed.CFBundleShortVersionString, build: installed.CFBundleVersion };
   installedOnce = true;
   let screenReader;
   const app = createApp({
+    firstStudent: suite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
     request: pageRequest,
     mobile: pageMobile,
     phone, password, beginPage, setStage, observePage, checkpoint, nativeRequest,
+    locator: { resolve: resolveTarget, recognize, note: noteLocal, async confirmSession() {
+      if (await request('GET', `/session/${session}/context`, null, 5500) !== 'NATIVE_APP') throw Error('未确认原生会话');
+      driverTimedOut = false;
+    }, async preserve() {
+      preservedEvidence ??= await failureEvidence(true);
+    } },
     readScreenText: async () => {
       const screenshot = await pageRequest('GET', '/screenshot', null, 30_000);
       const image = join(work, 'order-screen.png');
@@ -443,13 +474,22 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
   const prepareStarted = Date.now();
   let input;
   let pilot;
+  let trace;
+  replayOffline = false;
+  localEvents = [];
+  preservedEvidence = undefined;
   recovery = undefined;
   async function finishPilot(passed) {
     if (pilot) return pilot.finish(passed);
-    if (!recovery) return;
-    const summary = await recovery.finish(passed);
+    const summary = recovery ? await recovery.finish(passed) : { calls: 0, tokens: 0 };
+    if (trace) {
+      trace.calls = summary.calls;
+      trace.tokens = summary.tokens;
+      for (const warning of trace.warnings) console.warn(warning);
+      console.log(`${trace.result ?? '未生成新路径'} · ${trace.path ?? trace.failedAt ?? ''}`);
+    }
     console.log(`AI 请求 ${summary.calls} 次，用量 ${summary.tokens} tokens`);
-    return { recovery: summary };
+    return { recovery: { ...summary, events: [...localEvents, ...(summary.events ?? [])] }, trace };
   }
   try {
     input = await testCase.prepare?.();
@@ -472,7 +512,7 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
       return false;
     }
   } else if (mode !== 'script') {
-    recovery = await createRecovery({ id: testCase.id, caseRepo, ...recoveryConfig, probe, remaining: timing.remaining });
+    recovery = await createRecovery({ id: testCase.id, caseRepo, ...recoveryConfig, probe, localFirst: true, canUseModel: () => !replayOffline, remaining: timing.remaining });
   }
 
   const reuseStartup = startupPassed && !startupOnly;
@@ -500,7 +540,7 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
       const time = secondsSince(startupStarted);
       const pages = pageTimings();
       const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
-      results.push({ title: startupTitle, failure, time, pages, evidence: await failureEvidence(), codex });
+      results.push({ title: startupTitle, failure, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
       if (!startupOnly) {
         console.error(`跳过 ${title} · 启动与登录检查失败`);
         results.push({ title, skipped: '启动与登录检查失败', time: '0' });
@@ -528,6 +568,10 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
       if (!app.afterClassHomework?.createRequiredPilot) throw new Error('请将用例仓库更新到支持 HW-01 Codex 试点的版本。');
       await pilot.run('business', app.afterClassHomework.createRequiredPilot(input),
         '按用例进入自我巩固，拍一张照片且只提交一次，确认返回原讲次，随拍未识别时显示原练习还未提交，点击左上角返回。');
+    } else if (testCase.plan && mode !== 'script' && process.env.IOS_TRACE_MODE !== 'off') {
+      trace = {};
+      await executeCase({ repo: caseRepo, platform: 'ios', testCase, fixture: input, app: () => app,
+        reset: resetForCase, offline: value => { replayOffline = value; }, report: trace, mode: process.env.IOS_TRACE_MODE });
     } else await testCase.run(app, input);
     const codex = await finishPilot(true);
     if (codex?.script) console.log(`已保存${mode === 'replay' ? '真机验证版' : '候选回归脚本'} ${codex.script}`);
@@ -541,7 +585,7 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
     const time = secondsSince(caseStarted);
     const pages = pageTimings();
     const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
-    results.push({ title, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: await failureEvidence(), codex });
+    results.push({ title, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
     process.exitCode = 1;
     if (error.webdriverError === 'invalid session id' || !driver.alive()) {
       await stopDeviceApp().catch(error => console.error(safe(`清理设备会话失败：${error.message}`)));
@@ -563,11 +607,13 @@ function printSuiteMenu(cases) {
 async function runInteractive() {
   const cases = suite.cases.filter(testCase => testCase !== suite.startupCase);
   printSuiteMenu(cases);
+  const entry = suite.id === 'after-class-homework' && selections.find(item => item.id === 'case:hw-02-entry')?.cases[0];
+  if (entry) console.log('  entry  仅验证专属探索入口，不播放视频');
   const terminal = createInterface({ input: process.stdin, output: process.stdout, crlfDelay: Infinity });
   const lines = terminal[Symbol.asyncIterator]();
   const handoff = await lendDevice(tools, () => {
     if (!session || !app || !driver.alive()) throw new Error('请先在本轮菜单中运行一条用例以启动真机。');
-    return deviceTools({session, folder:dirname(report), onTimeout:()=>{driverTimedOut=true;}});
+    return deviceTools({session, caseRepo, folder:dirname(report), onTimeout:()=>{driverTimedOut=true;}});
   }).catch(error => console.warn(`本轮无法提供 MCP 接入，保留本地测试：${error.message}`));
   try {
     while (true) {
@@ -581,7 +627,9 @@ async function runInteractive() {
       }
       const choice = value.trim().toLowerCase();
       if (['0', '结束', 'q', 'quit'].includes(choice)) return;
-      if (choice === 'hw-01 replay' && cases.some(testCase => testCase.id === 'hw-01')) {
+      if (entry && choice === 'entry') {
+        await runCase(entry);
+      } else if (choice === 'hw-01 replay' && cases.some(testCase => testCase.id === 'hw-01')) {
         await runCase(cases.find(testCase => testCase.id === 'hw-01'), 'replay');
       } else if (!choice || choice === 'all') {
         for (const testCase of cases) await runCase(testCase);
@@ -612,7 +660,7 @@ async function runSuite() {
 
 try {
   if (process.env.IOS_CODEX_MODE !== 'script') {
-    console.log(recoveryConfig.key ? `默认运行本地脚本，停滞时按需调用 ${recoveryConfig.model}（${new URL(recoveryConfig.baseUrl).host}）。` : '未设置 API Key，运行本地脚本和已有恢复规则。');
+    console.log(process.env.IOS_TRACE_OFFLINE === '1' ? '本轮已关闭模型调用。' : recoveryConfig.key ? `默认运行本地脚本，停滞时按需调用 ${recoveryConfig.model}（${new URL(recoveryConfig.baseUrl).host}）。` : '未设置 API Key，运行本地脚本和已有恢复规则。');
   }
   if (interactive) await runInteractive();
   else await runSuite();
@@ -646,6 +694,8 @@ try {
   await writeFile(report, [
     '<?xml version="1.0" encoding="UTF-8"?>',
     `<testsuite name="${xml(suite.title)}" tests="${orderedResults.length}" failures="${failures}" errors="0" skipped="${skipped}" time="${seconds}">`,
+    ...(buildInfo ? ['<properties>', ...Object.entries(buildInfo).map(([key, value]) =>
+      `<property name="${key}" value="${xml(value)}"/>`), '</properties>'] : []),
     ...cases, '</testsuite>', '',
   ].join('\n'));
 }

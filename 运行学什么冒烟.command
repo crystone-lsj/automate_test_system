@@ -123,6 +123,9 @@ xml_path, html_path = map(Path, sys.argv[1:3])
 ipa_name, exit_code = sys.argv[3:5]
 try:
     report = ET.parse(xml_path).getroot()
+    device_info = {item.get('name'): item.get('value') for item in report.findall('properties/property')}
+    if device_info.get('build'):
+        ipa_name += f" · {device_info['device']} {device_info['os']} · {device_info['version']} ({device_info['build']})"
     tests = int(report.attrib.get('tests', '0'))
     failures = int(report.attrib.get('failures', '0'))
     errors = int(report.attrib.get('errors', '0'))
@@ -160,6 +163,13 @@ try:
             if re.fullmatch(r'evidence/failure-\d+\.png', screenshot):
                 proof.append(f'<a href="{escape(screenshot)}">查看失败现场截图</a>')
         codex = diagnostic.get('codex') or {}
+        replay = codex.get('trace')
+        if replay:
+            proof.append(escape(f"路径来源 {replay.get('origin')} · {replay.get('result') or '未生成新路径'} · {replay.get('path', '')}"))
+            proof.extend(escape(item) for item in replay.get('warnings', []))
+            if replay.get('fallback'):
+                proof.append(escape(replay['fallback']))
+            proof.extend(escape(f"{'✓' if e['passed'] else '✗'} {e['action']} · {e['ms']} ms") for e in replay['events'])
         recovery = codex.get('recovery')
         if recovery:
             proof.append(escape(f"AI 请求 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
