@@ -1,0 +1,10 @@
+/.ios-test-accounts.local.json
+/学什么测试用例仓库/
+/.ios-smoke-tools/
+/.ios-smoke.local.zsh
+/reports/
+
+# 本地截图和团队分发包
+/teamcity-mono-repo-test.png
+/飞书PRD只读授权.png
+/学什么-iOS真机冒烟-团队版.zip

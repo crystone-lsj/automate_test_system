@@ -1,0 +1,234 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFile, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { bundleId, request, wdaPort } from './ios-device-session.mjs';
+
+const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
+export const redact = value => String(value ?? '').replace(/https?:\/\/\S+/gi, '[网址]').replace(/(?:\+?86[ -]?)?1\d{2}[ -]?\d{4}[ -]?\d{4}|sk-[\w-]{12,}|[\w.+-]+@[\w.-]+\.\w+|[a-zA-Z0-9_-]{32,}/g, '[已隐藏]').slice(0, 130);
+const sensitive = /支付|购买|缴费|删除|注销|下单|提交|拍照上传|确认报名|协议|授权|验证码|退出登录|充值|退费|发送|同意|密码|付款|放弃|扣款|pay now|submit|delete|sign out/i;
+const normal = s => String(s || '').replace(/\s+/g, ' ').trim();
+const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch { return ''; } };
+const native = 'NATIVE_APP';
+
+export function nativeElements(xml) {
+  const list = [];
+  for (const [, role, tag] of xml.matchAll(/<XCUIElementType(\w+)\b([^>]*)>/g)) {
+    const attr = key => (tag.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] || '').replace(/&#10;|&#xA;/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    if (attr('visible') !== 'true' || /SecureTextField|Keyboard|Key|Application|Window|StatusBar/.test(role)) continue;
+    const label = normal(attr('label') || attr('name'));
+    const [x,y,width,height] = ['x','y','width','height'].map(k => Number(attr(k)));
+    if (!label || width <= 0 || height <= 0 || /^(Other|WebView)$/.test(role) && label.length > 100) continue;
+    const blocked = sensitive.test([label, attr('name')].join(' '));
+    list.push({ role, label: redact(label), x, y, width, height, clickable: !blocked && attr('enabled') !== 'false' &&
+      /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role) && label.length < 110 });
+  }
+  return list;
+}
+
+// Self-contained script executed by Appium. Selection and click use the same DOM evaluation.
+function webSnapshot(command, target, expectedPage, expectedNode) {
+  const shown = el => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight &&
+      s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  };
+  const page = location.pathname + location.hash.split('?')[0];
+  const clean = s => (s || '').replace(/\s+/g,' ').trim().slice(0,130);
+  const controls = 'button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
+  const all = [...document.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
+    if (el.matches('input:not([type="search"]),textarea,script,style') || !shown(el)) return false;
+    if (!el.matches(controls) && (el.childElementCount || el.closest(controls))) return false;
+    return !!clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
+  });
+  const nodes = all.map(el => {
+    const label = clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
+    const r = el.getBoundingClientRect();
+    const role = el.getAttribute('role') || el.tagName.toLowerCase();
+    const context = clean(el.closest('.lesson-card,.accessory-group__row,.pad-optional-card,.lesson-item,.optional-card')?.innerText);
+    const hits = el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    return { role, label, context, x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
+      clickable:el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.matches('input'),
+      search:el.matches('input[type="search"]') && hits && !el.disabled && !el.readOnly };
+  });
+  if (command === 'click' || command === 'search') {
+    const i = target.index;
+    if (page !== expectedPage || !nodes[i] || JSON.stringify(nodes[i]) !== expectedNode) return false;
+    if (command === 'click' && nodes[i].clickable) { all[i].click(); return true; }
+    if (command === 'search' && nodes[i].search) {
+      const input = all[i];
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,target.text);
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      return true;
+    }
+    return false;
+  }
+  if (command === 'scroll') {
+    const containers = [...document.querySelectorAll('.session-container-native,.learning-tasks,.van-list,main,section,div')]
+      .filter(el => shown(el) && el.scrollHeight > el.clientHeight + 5 && /auto|scroll/.test(getComputedStyle(el).overflowY))
+      .sort((a,b) => b.clientHeight * b.clientWidth - a.clientHeight * a.clientWidth);
+    const el = containers[0] || document.scrollingElement;
+    const before = el.scrollTop;
+    el.scrollTop += (target === 'down' ? 1 : -1) * Math.round(el.clientHeight * 0.72);
+    return { moved: before !== el.scrollTop, atTop: el.scrollTop <= 2, atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight-2 };
+  }
+  return { page, title:document.title, nodes };
+}
+
+const webScript = `return (${webSnapshot.toString()})(...arguments);`;
+export function deviceTools({ session, folder, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
+  let wdaId, snapshot, context = native, playerSeen = false;
+  const begun = Date.now();
+  const trace = join(folder, `mcp-${randomUUID()}.jsonl`);
+  async function appium(method, route, body, timeout = 8000) {
+    try { return await call(method, `/session/${session}${route}`, body, timeout); }
+    catch (error) { if (['TimeoutError','AbortError'].includes(error.name)) onTimeout(); throw error; }
+  }
+  async function wda(path, body) {
+    const response = await wdaFetch(`http://127.0.0.1:${wdaPort}${path}`, { method:body?'POST':'GET',redirect:'error',
+      headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(7000) });
+    const result = await response.json();
+    if (!response.ok || result.value?.error) throw new Error(`WDA ${response.status} ${result.value?.error || '请求失败'}`);
+    return result;
+  }
+  async function direct(path, body) {
+    wdaId ??= (await wda('/status')).sessionId;
+    if (!wdaId) throw new Error('WDA 会话已失效');
+    return (await wda(`/session/${encodeURIComponent(wdaId)}${path}`, body)).value;
+  }
+  const assertApp = async () => {
+    const active = (await wda('/wda/activeAppInfo')).value;
+    if (active.bundleId !== bundleId) throw new Error('请先启动「学什么」或解除系统弹窗。当前前台不属于本次测试。');
+  };
+  const source = () => direct('/source');
+  const web = (command, ...args) => appium('POST','/execute/sync',{script:webScript,args:[command,...args]},5500);
+  const views = async () => (await appium('POST','/execute/sync',{script:'mobile: getContexts',args:[{waitForWebviewMs:0}]}))
+    .filter(v=>v.id?.startsWith('WEBVIEW') && (!v.bundleId || v.bundleId === bundleId))
+    .map(v=>({id:v.id,title:redact(v.title),url:cleanUrl(v.url)}));
+  async function switchTo(id) {
+    if (id !== native && !(await views()).some(v=>v.id===id)) throw new Error('WebView 已变化，请重新获取列表。');
+    await appium('POST','/context',{ name:id });
+    context=id;
+    snapshot=undefined;
+    return { context };
+  }
+  function progress(nodes) {
+    const clocks=nodes.filter(n=>n.role==='StaticText' && /^\d{1,2}:\d{2}(?::\d{2})?$/.test(n.label)).sort((a,b)=>a.x-b.x);
+    const seconds = t => t.split(':').reduce((total,v)=>total*60+Number(v),0);
+    if (!nodes.some(n=>n.label==='播放速度') || clocks.length<2) return null;
+    const currentSeconds=seconds(clocks[0].label), durationSeconds=seconds(clocks.at(-1).label);
+    if (!durationSeconds || currentSeconds>durationSeconds) return null;
+    playerSeen=true;
+    return {currentSeconds,durationSeconds,ended:currentSeconds===durationSeconds};
+  }
+  async function playerProgress() {
+    const xml=await source();
+    const nodes=nativeElements(xml);
+    const state=progress(nodes);
+    if(state) return state;
+    if (!playerSeen || nodes.some(n=>n.role==='Button'||n.role==='Cell') || /<XCUIElementType(?:Alert|Sheet)\b[^>]*visible="true"/.test(xml)) return null;
+    const app=xml.match(/<XCUIElementTypeApplication\b[^>]+>/)?.[0];
+    const w=Number(app?.match(/\bwidth="(\d+)"/)?.[1]);
+    const h=Number(app?.match(/\bheight="(\d+)"/)?.[1]);
+    if (!(w>h && h>0)) return null;
+    snapshot=undefined;
+    await direct('/wda/tap',{x:Math.round(w/2),y:Math.round(h/2)});
+    await delay(250);
+    return progress(nativeElements(await source()));
+  }
+  async function observe(surface, filter = '') {
+    const state = surface === native ? {page:native, nodes:nativeElements(await source())} : await web('read');
+    if (surface === native) {
+      if (!progress(state.nodes) && state.nodes.some(n=>/专属探索|拍照上传|播放视频讲解/.test(n.label))) playerSeen=false;
+    }
+    const key = randomUUID().slice(0,12);
+    snapshot={...state,key,surface};
+    const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
+      ...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && !sensitive.test(el.label),...(el.search?{search:true}:{})}))
+      .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
+    return {surface,title:redact(state.title),page:state.page,total:elements.length,elements:elements.slice(0,100)};
+  }
+  async function perform(name, args) {
+    if (name === 'launch_app') {
+      snapshot=undefined;
+      await switchTo(native);
+      if (args.restart) {
+        playerSeen=false;
+        await appium('POST','/execute/sync',{script:'mobile: terminateApp',args:[{bundleId}]});
+      }
+      await appium('POST','/execute/sync',{script:'mobile: activateApp',args:[{bundleId}]},20000);
+      await assertApp();
+      return {foreground:bundleId};
+    }
+    await assertApp();
+    if (name === 'get_screenshot') {
+      const data=(await wda('/screenshot')).value;
+      if (typeof data !== 'string' || !data.startsWith('iVBOR')) throw new Error('WDA 未返回 PNG');
+      return { content:[{type:'image',mimeType:'image/png',data}] };
+    }
+    if (name === 'get_playback_progress') return (await playerProgress()) ?? {detected:false};
+    if (name === 'get_webviews') return {context,webviews:await views()};
+    if (name === 'switch_context') return switchTo(args.id);
+    if (name === 'get_native_elements') return observe(native,args.filter);
+    if (name === 'get_web_elements') {
+      if (context === native) throw new Error('请先选择 WebView。');
+      return observe(context,args.filter);
+    }
+    if (name === 'wait_for_element' || name === 'verify_step') {
+      const end=Date.now()+(name==='verify_step'?0:args.timeoutMs??5000);
+      const surface=args.native?native:context;
+      do {
+        const state=await observe(surface,args.text);
+        const matches=state.elements.filter(el=>el.label.includes(args.text));
+        if (matches.length) return {matched:true,elements:matches.slice(0,10)};
+        if (Date.now()>=end) return {matched:false};
+        await delay(300);
+      } while (true);
+    }
+    if (name === 'scroll_page') {
+      snapshot=undefined;
+      if (context !== native) return web('scroll',args.direction);
+      await direct('/wda/swipe',{direction:args.direction==='down'?'up':'down'});
+      return {direction:args.direction};
+    }
+    if(name === 'go_back') {
+      if (playerSeen) await playerProgress();
+      const state=await observe(native);
+      const back=state.elements.filter(el=>el.clickable && el.role==='Button' && /^(返回|后退|Back|backBtn(?:\.png)?|icon.white.back(?:\.png)?|pc.back.icon(?:\.png)?)$/i.test(el.label));
+      if(back.length!==1) throw new Error('未找到唯一返回按钮，请读取控件后选择。');
+      args={id:back[0].id};
+    }
+    if (!['go_back','click_element','input_text'].includes(name)) throw new Error('未知设备操作');
+    const view=snapshot;
+    snapshot=undefined;
+    const [key,num]=args.id.split('.');
+    const index=Number(num);
+    const el=view?.nodes[index];
+    if (!el || view.key!==key || !Number.isInteger(index)) throw new Error('元素已失效，请重新观察页面。');
+    const search=name==='input_text';
+    if (sensitive.test(el.label) || (search ? !el.search : !el.clickable)) throw new Error('该控件不允许此操作，请由业务用例处理。');
+    if (view.surface === native) {
+      const fresh=nativeElements(await source());
+      if (!fresh[index] || digest(fresh[index])!==digest(el)) throw new Error('控件已变化，请重新观察页面。');
+      await direct('/wda/tap',{x:Math.round(el.x+el.width/2),y:Math.round(el.y+el.height/2)});
+    } else {
+      if(context!==view.surface || !await web(search?'search':'click',{index,...(search?{text:args.text}:{})},view.page,JSON.stringify(el))) throw new Error('网页控件已变化，请重新观察页面。');
+    }
+    if (el.label==='播放视频讲解') playerSeen=true;
+    if (name==='go_back') playerSeen=false;
+    return {executed:name,role:el.role,label:redact(el.label),observeAgain:true};
+  }
+  async function invoke(name,args={}) {
+    const started=Date.now();
+    let result;
+    try { result=await perform(name,args);return result; }
+    finally {
+      const event={at:started-begun,tool:name,context:context===native?'native':'web',ok:!!result,ms:Date.now()-started,
+        ...(result?.executed?{role:result.role,label:result.label}:{}), ...(result?.matched!==undefined?{matched:result.matched}:{}), ...(result?.durationSeconds?{currentSeconds:result.currentSeconds,durationSeconds:result.durationSeconds}:{})};
+      await mkdir(folder,{recursive:true});
+      await appendFile(trace,JSON.stringify(event)+'\n',{mode:0o600});
+    }
+  }
+  return {invoke,trace};
+}
