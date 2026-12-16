@@ -176,6 +176,11 @@ try:
             proof.append(escape(f"AI 回合 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
             proof.extend(escape(item) for item in recovery.get('events', []))
             agent = recovery.get('agent') or {}
+            for search in agent.get('searches', []):
+                proof.append(escape(f"定位接管 · {search.get('surface','未确认页面')} · {search['target']} · 滚动 {len(search['actions'])} 次 · {search['status']}"))
+            budget = agent.get('budget')
+            if budget:
+                proof.append(escape(f"本轮累计已知用量 {budget['tokens']}/{budget['limit']} tokens · 跳过重复联网 {budget['avoided']} 次"))
             if agent.get('records') or agent.get('diagnostics'):
                 proof.append(escape(f"联网接管及诊断 {agent.get('provider', '')} · {agent['attempts']} 次 · 本地片段回放 {agent['replays']} 次 · 原断言通过 {agent['restored']} 次"))
                 if agent.get('unknownUsage'):
@@ -185,7 +190,10 @@ try:
                     proof.append(escape(f"{kind} · {change['caseId']} · {change['steps']} 步 · {change['path']}"))
                 for diagnosis in agent.get('diagnostics', []):
                     status = '已恢复' if diagnosis['status'] == 'recovered' else '保留失败'
-                    details_text = ['异常诊断', status, diagnosis.get('source'), diagnosis.get('step'), diagnosis['message'], diagnosis.get('skip')]
+                    optional = diagnosis.get('reason') == 'exploration'
+                    if optional:
+                        status = '导航已验证' if diagnosis['status'] == 'recovered' else '导航未验证，保留原读取结果'
+                    details_text = ['可选导航' if optional else '异常诊断', status, diagnosis.get('source'), diagnosis.get('step'), diagnosis['message'], diagnosis.get('skip')]
                     if diagnosis.get('advice'):
                         details_text.append('模型建议 ' + diagnosis['advice'])
                     proof.append(escape(' · '.join(filter(None, details_text))))
@@ -193,6 +201,10 @@ try:
                     if original != screenshot and re.fullmatch(r'evidence/failure-\d+\.png', original):
                         proof.append(f'<a href="{escape(original)}">查看恢复前截图</a>')
                 for item in agent['records']:
+                    if item.get('shared'):
+                        proof.append(escape('跨套件导航复核 · ' + item['status']))
+                    if item.get('extension'):
+                        proof.append(escape('继续探索 · ' + item['extension']))
                     path = ' → '.join(step['action'] for step in item['actions'])
                     tools = ' → '.join(t['tool'] + ('' if t['ok'] else '（未执行）') for t in item.get('tools', []))
                     duration = f"{item.get('durationMs', 0) / 1000:.1f} 秒"

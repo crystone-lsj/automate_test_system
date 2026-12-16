@@ -46,7 +46,8 @@ test('unknown driver outcome uses WDA only. Startup and invalid sessions do not 
 });
 
 test('read-only diagnostics share the model budget, respect offline mode, never turn an assertion into success',async t=>{
-  const {takeover}=await fixture(t);
+  let revision=0;
+  const {takeover}=await fixture(t,{observe:async()=>({signature:String(revision++),summary:{kind:'navigation'}})});
   for(let i=0;i<3;i++)assert.equal(await takeover.exception(Object.assign(Error(),{code:'ERR_ASSERTION'})),false);
   const report=await takeover.finish();assert.equal(report.attempts,2);assert.equal(report.tokens,54);
   assert.match(report.diagnostics[2].skip,/次数/);

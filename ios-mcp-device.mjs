@@ -42,21 +42,23 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
   const page = location.pathname + location.hash.split('?')[0];
   if (document.visibilityState === 'hidden') return command === 'read' ? { page, blocked:true, nodes:[] } : false;
   const clean = s => (s || '').replace(/\s+/g,' ').trim().slice(0,130);
-  const controls = 'button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
+  const cards='article.bx-course-card.is-clickable,article.course-card.course-card--clickable';
+  const controls = cards+',button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
   const all = [...root.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
     if (el.matches('input:not([type="search"]),textarea,script,style') || !shown(el)) return false;
     if (!el.matches(controls) && (el.childElementCount || el.closest(controls))) return false;
     return !!clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
   });
   const nodes = all.map(el => {
-    const label = clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
+    const card=el.matches(cards) && /\/parent\/classList\/?$/.test(location.pathname);
+    const label = clean(card?el.querySelector('.bx-course-card__title,.course-card__title')?.textContent:el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
     const r = el.getBoundingClientRect();
-    const role = el.getAttribute('role') || el.tagName.toLowerCase();
+    const role = card?'course-card':el.getAttribute('role') || el.tagName.toLowerCase();
     const context = clean(el.closest('.lesson-card,.accessory-group__row,.pad-optional-card,.lesson-item,.optional-card')?.innerText);
     const hits = el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
     const dialog = !!el.closest('[role="dialog"],[aria-modal="true"],dialog[open],.van-dialog,.van-popup,.guide-modal,.guide-popup,.guide-mask,.school-popup');
     return { role, label, context, dialog, x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
-      clickable:el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.matches('input'),
+      clickable:(!el.matches(cards) || card && !!label) && el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.matches('input'),
       search:el.matches('input[type="search"]') && hits && !el.disabled && !el.readOnly };
   });
   if (command === 'click' || command === 'search') {
@@ -81,6 +83,42 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
     return { moved: before !== el.scrollTop, atTop: el.scrollTop <= 2, atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight-2 };
   }
   return { page, title:isolatedRoot ? 'Lab' : document.title, nodes };
+}
+
+// Serialized in the active app WebView. A local script supplies the selector,
+// never model output. Return only geometry and flags, never order or account data.
+export function webTarget({selector,text,scope},direction,expectedPage) {
+  const page=location.pathname+location.hash.split('?')[0];
+  const root=scope?document.querySelector(scope):document;
+  if(!root || document.visibilityState==='hidden' || (expectedPage && expectedPage!==page))return {blocked:true};
+  const rendered=e=>e.getClientRects().length>0 && getComputedStyle(e).visibility!=='hidden' && getComputedStyle(e).opacity!=='0';
+  if([...document.querySelectorAll('[aria-modal="true"],dialog[open],.van-overlay,.van-dialog')].some(rendered))return {blocked:true};
+  const matches=[...root.querySelectorAll(selector)].filter(e=>!text || e.textContent.trim()===text);
+  const shown=matches.filter(rendered);
+  const el=shown[0];
+  const rect=el?.getBoundingClientRect();
+  const x=rect && rect.left+rect.width/2,y=rect && rect.top+rect.height/2;
+  const visible=!!el && x>=0 && y>=0 && x<innerWidth && y<innerHeight && el.contains(document.elementFromPoint(x,y));
+  const scrollable=e=>e && e.clientHeight>0 && e.scrollHeight>e.clientHeight+2 && /auto|scroll|overlay/.test(getComputedStyle(e).overflowY);
+  let box=el?.parentElement;
+  while(box && !scrollable(box))box=box.parentElement;
+  const doc=document.scrollingElement||document.documentElement;
+  if(!box){
+    const candidates=[...root.querySelectorAll('main,section,div,ul')].filter(e=>scrollable(e) && rendered(e) && e.clientWidth>=innerWidth*.4 && e.clientHeight>=innerHeight*.2);
+    if(root!==document && scrollable(root))candidates.push(root);
+    if(doc.scrollHeight>doc.clientHeight+2)candidates.push(doc);
+    box=candidates.sort((a,b)=>b.clientHeight*b.clientWidth-a.clientHeight*a.clientWidth)[0]??doc;
+  }
+  const top=box.scrollTop,max=Math.max(0,box.scrollHeight-box.clientHeight);
+  const center=(box===doc?0:box.getBoundingClientRect().top)+Math.min(innerHeight,box.clientHeight)*.45;
+  const state={page,found:!!matches.length,hidden:!!matches.length&&!el,ambiguous:shown.length>1,
+    disabled:!!el?.closest(':disabled,[aria-disabled="true"]'),visible,position:Math.round(top),
+    atTop:top<=2,atBottom:top>=max-2,scrollable:max>2,direction:el?(y<center?'up':'down'):undefined};
+  if(direction && !visible && !state.disabled && !state.ambiguous && !state.hidden){
+    if(el)el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    else box.scrollTop=top+(direction==='down'?1:-1)*Math.max(1,Math.round(box.clientHeight*.6));
+  }
+  return state;
 }
 
 const webScript = `return (${webSnapshot.toString()})(...arguments);`;
@@ -165,7 +203,11 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
       ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && orderTab(el.label)),...(el.search?{search:true}:{})}))
       .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
-    return {surface,title:redact(state.title),page:state.page,blocked:state.blocked,total:elements.length,elements:agentOnly ? elements : elements.slice(0,100)};
+    const hints=agentOnly && tree?{
+      hasWebView:/<XCUIElementTypeWebView\b[^>]*visible="true"/.test(tree),
+      scrollable:/<XCUIElementType(?:ScrollView|Table|CollectionView)\b[^>]*visible="true"/.test(tree),
+    }:{};
+    return {...hints,surface,title:redact(state.title),page:state.page,blocked:state.blocked,total:elements.length,elements:agentOnly ? elements : elements.slice(0,100)};
   }
   async function perform(name, args) {
     if (name === 'launch_app') {
@@ -252,5 +294,11 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
       await appendFile(trace,JSON.stringify(event)+'\n',{mode:0o600});
     }
   }
-  return {invoke,trace};
+  async function inspectTarget(target,direction,page) {
+    if(!agentOnly || context===native)throw Error('未确认 WebView');
+    await assertApp();
+    snapshot=undefined;
+    return appium('POST','/execute/sync',{script:`return (${webTarget.toString()})(...arguments);`,args:[target,direction??null,page??null]},5500);
+  }
+  return {invoke,trace,inspectTarget};
 }

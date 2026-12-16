@@ -1,5 +1,5 @@
 import { definitions, validate } from '../ios-mcp-server.mjs';
-import { redact, orderTab } from '../ios-mcp-device.mjs';
+import { redact } from '../ios-mcp-device.mjs';
 import { layoutImage } from './layout.mjs';
 
 // The host owns the driver lifecycle. A borrowed session cannot be restarted, lent, or closed by the model.
@@ -13,12 +13,13 @@ export const deviceDefinitions = definitions.filter(tool=>exposed.has(tool.name)
   }[tool.name] ?? tool.description;
   return {...tool,description};
 });
-export const sensitive = /去结算|取消订单|确认订单|添加选课单|加入选课单|诊断后|新增|修改|移除|签订|退款|购买|缴费|退费|报名|开通|订阅|兑换|领取|清空|解绑|更换|切换学员|切换学生|相机|拍摄|快门|照片|录像|录音|提交|重拍|拍照|支付|转账|扣款|付款|购买|下单|充值|删除|退出|注销|验证码|授权|登录|绑定|同意|隐私|密码|发送|保存|发布|上传|确认|确定|submit|retake|buy|pay|delete|confirm|sign\s*(out|in)|password|allow|send|upload|\[已隐藏\]/i;
+export { sensitive } from './action-policy.mjs';
+import { sensitive, actionPolicy } from './action-policy.mjs';
 const readTools = new Set(['get_native_elements','get_web_elements']);
 const writes = new Set(['click_element','input_text','go_back','scroll_page','get_playback_progress']);
 const clean = value => redact(value).replace(/\d{6,}/g,'[已隐藏]');
 
-export function deviceChannel({ invoke, info={}, initialContext='NATIVE_APP', maxCalls=24, maxActions=5, authorize=()=>true }) {
+export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIVE_APP', maxCalls=24, maxActions=5, authorize=()=>true }) {
   const events=[];
   let context=initialContext, views=new Set(), snapshot, busy=false, stopped=false, changes=0;
   const deny = reason => ({error:reason});
@@ -59,7 +60,7 @@ export function deviceChannel({ invoke, info={}, initialContext='NATIVE_APP', ma
         if(result.blocked)return deny('当前页面未处于可操作状态');
         const elements=result.elements.slice(0,100).map(el=>{
           const label=clean(el.label), hint=clean(el.context);
-          const forbidden=sensitive.test(`${label} ${hint}`) && !(orderTab(label) && !hint && !el.dialog);
+          const forbidden=!actionPolicy({...el,label,context:hint},grants).allowed;
           return {id:el.id,role:el.role,label,clickable:!!el.clickable&&!forbidden,...(hint?{context:hint}:{}),...(el.search&&!forbidden?{search:true}:{})};
         });
         snapshot=new Map(elements.map(e=>[e.id,e]));event.ok=true;event.count=elements.length;

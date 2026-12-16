@@ -11,6 +11,9 @@ const findings = {
 const identifier = value => typeof value==='string' && /^[a-z][a-z-]{0,60}$/.test(value) ? value : undefined;
 function classify(error) {
   if (/BSErrorCodeDescription=Locked|reason: Locked|device was not, or could not be, unlocked/i.test(error?.message)) return 'device-locked';
+  if (['TypeError','ReferenceError','RangeError','SyntaxError'].includes(error?.name))return 'script';
+  if (error?.code==='IOS_PAYMENT_HANDOFF')return 'handoff';
+  if (error?.code==='RESTORE_FAILED')return 'restore';
   if (error?.code==='HW_TOPIC_UNRECOGNIZED') return 'topic-unrecognized';
   if (error?.webdriverError==='invalid session id') return 'session-lost';
   if (/TimeoutError|AbortError/.test(error?.name) || /超时|超过 \d+ 秒|耗时 \d+/.test(error?.message)) return 'timeout';
@@ -40,7 +43,7 @@ export function exceptionHandler({report,lease,observe,info,clock,pause,diagnose
       if (reason==='device-locked') {
         item.finding='driver';item.detail='设备已锁屏，iOS 拒绝启动应用。解锁后重新执行';return false;
       }
-      if (startup || reason==='session-lost' || ['IOS_TEST_BLOCKED','IOS_CODEX_BLOCKED'].includes(error.code)) {
+      if (startup || ['script','handoff','restore'].includes(reason) || reason==='session-lost' || ['IOS_TEST_BLOCKED','IOS_CODEX_BLOCKED'].includes(error.code)) {
         item.detail='启动、环境或会话异常，仅保存本地证据';
         if (reason==='session-lost') item.finding='driver';
         return false;
@@ -64,7 +67,7 @@ export function exceptionHandler({report,lease,observe,info,clock,pause,diagnose
         prior:Array.isArray(context.recentSteps)?context.recentSteps.slice(-4).map(identifier).filter(Boolean):[],
         evidence:state.signals,
         actions:Object.keys(findings)};
-      await pause(()=>diagnose(item,summary,business?undefined:state.layout));
+      await pause(()=>diagnose(item,summary,business?undefined:state.layout,state.signature));
     } catch {
       item.detail??='现场复核或诊断未完成，保留原始失败';
     } finally {

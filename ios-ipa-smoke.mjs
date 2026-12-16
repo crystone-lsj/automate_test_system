@@ -1,8 +1,11 @@
+import { suiteGoals } from './agent/exploration.mjs';
+import { executionContext } from './agent/execution-context.mjs';
+import { aiScheduler } from './agent/ai-scheduler.mjs';
 import { terminalProgress } from './ios-terminal-progress.mjs';
-import { readLearned, derivedCases } from './agent/case-learning.mjs';
+import { readLearned, derivedCases, validateContinuation } from './agent/case-learning.mjs';
 import { faultRuntime } from './agent/fault-runtime.mjs';
 import { runnerRecovery } from './agent/runner-recovery.mjs';
-import { exclusiveDevice, classifyPage } from './agent/device.mjs';
+import { digest, exclusiveDevice } from './agent/device.mjs';
 import { resolveTarget } from './locator/hybrid.mjs';
 import { localVision } from './locator/vision.mjs';
 import { executeCase } from './replay/replay-engine.mjs';
@@ -64,7 +67,10 @@ async function loadSelections() {
   for(const parent of suites)for(const testCase of derivedCases(parent,learnedEntries)) {
     singleCases.push({id:`case:${testCase.id}`,parent,title:testCase.title,cases:[testCase]});
   }
-  return [...suites, ...singleCases].map(suite => ({ ...suite, startupCase }));
+  return [...suites, ...singleCases].map(suite => {
+    const active=suite.parent?[]:derivedCases(suite,learnedEntries).filter(c=>c.continuation && c.learned.status==='ACTIVE');
+    return {...suite,cases:[...suite.cases,...active],startupCase};
+  });
 }
 
 let selections;
@@ -136,7 +142,6 @@ async function nativeRequest(route, body) {
 const lease=exclusiveDevice();
 const borrowedDevice={session:()=>session,context:()=>currentContext,uncertain:()=>driverTimedOut,
   folder:dirname(report),timeout:()=>{driverTimedOut=true;},info:()=>({type:buildInfo?.device,os:buildInfo?.os})};
-let previousPage;
 let recovery;
 let replayOffline = false;
 let localEvents = [];
@@ -148,15 +153,18 @@ function noteLocal(event) {
 }
 const recognize = localVision({ tools, work, remaining: timing.remaining, note: noteLocal,
   screenshot: async () => (await directWda('/screenshot', null, timing.remaining(5500))).value });
-let pageName;
 const requestedProvider = process.env.IOS_AGENT_PROVIDER || 'sdk';
 const agentProvider = ['responses','off','auto','sdk'].includes(requestedProvider) ? requestedProvider : 'off';
 if (agentProvider!==requestedProvider) console.warn('不支持的 IOS_AGENT_PROVIDER，本次禁用智能接管。');
 const recoveryConfig = process.env.IOS_CODEX_MODE === 'script' || process.env.IOS_TRACE_OFFLINE === '1' ? {} : await readRecoveryConfig(tools);
 const failedFaults=new Set();
+const pendingEntries=new Map();
+const attemptedEntries=new Set();
+const execution=executionContext(baseSuite.id);
+const scheduler=aiScheduler();
 const runtime=faultRuntime({request:pageRequest,mobile:pageMobile,nativeRequest,recovery:()=>recovery,
   enabled:()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved,
-  context:()=>({page:pageName,stage}),onException:handleException});
+  context:execution.current,once:execution.once,onException:handleException});
 
 const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4})(\d{4})$/, '$1 $2 $3')]
   .filter(Boolean).reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
@@ -169,8 +177,7 @@ function mobile(command, args = {}, timeout) {
 }
 
 function beginPage(title, options) {
-  previousPage = pageName;
-  pageName = title;
+  execution.begin(title,options);
   timing.begin(title, options);
   stage = title;
   progress.step(title);
@@ -518,6 +525,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   const attempt = (attempts.get(testCase.id) ?? 0) + 1;
   attempts.set(testCase.id, attempt);
   const title = attempt === 1 ? testCase.title : `${testCase.title}（第 ${attempt} 次）`;
+  execution.reset(testCase.id);
   const branch=testCase.learned;
   const startup = suite.startupCase;
   const startupOnly = testCase === startup;
@@ -526,13 +534,24 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   let pilot;
   let trace,activeStep;
   replayOffline = false;
-  pageName=previousPage=undefined;
   localEvents = [];
   preservedEvidence = undefined;
   recovery = undefined;
   async function finishPilot(passed) {
     if (pilot) return pilot.finish(passed);
     const summary = recovery ? await recovery.finish(passed) : { calls: 0, tokens: 0 };
+    if(summary.agent) {
+      summary.agent.writes=execution.ledger();
+      if(!branch && !startupOnly && !driverTimedOut && !paymentHandoffUnresolved){
+        for(const entry of summary.agent.pendingExplorations??[]){
+          if(attemptedEntries.has(entry.anchor) || pendingEntries.has(entry.anchor))continue;
+          pendingEntries.set(entry.anchor,{...entry,source:testCase});
+          console.log(`[自主探索] 已排队 ${entry.topic}，本轮结束时独立验证`);
+        }
+      }
+      const budget=summary.agent.budget;
+      console.log(`本轮已知用量 ${budget.tokens}/${budget.limit} tokens，跳过重复联网 ${budget.avoided} 次`);
+    }
     if (trace) {
       trace.calls = summary.calls;
       trace.tokens = summary.tokens;
@@ -565,12 +584,17 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       return false;
     }
   } else if (mode !== 'script') {
-    recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
-      entries:learnedEntries,branch,titles:[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)],
-      offline:!!branch || process.env.IOS_TRACE_OFFLINE==='1',
+    const {goals,requirements}=await suiteGoals(caseRepo,baseSuite.id,[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)]);
+    recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
+      entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
+      offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
       config:{...recoveryConfig,mode:agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
-      info:()=>({currentPage:classifyPage(pageName),previousPage:classifyPage(previousPage),
-        origin:replayOffline?'replay':'script', activeStep:activeStep?.action, expected:activeStep?.expected, recentSteps:activeStep?.prior??[]}) });
+      info:()=>{
+        const steps=(testCase.source??testCase).plan?.(app,input)??[];
+        const next=steps.findIndex(step=>step.action===activeStep?.action)+1;
+        return {...execution.info({activeStep,build:buildInfo?.build,origin:replayOffline?'replay':'script'}),
+          remaining:steps.slice(next,next+6).map(step=>step.action)};
+      }});
   }
 
   const reuseStartup = startupPassed && !startupOnly;
@@ -626,7 +650,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     if(branch) {
       setStage('独立回放已发现分支');
       const parent=testCase.source;
-      await runtime.runBranch(branch,async()=>{
+      const baseline=await runtime.runBranch(branch,async()=>{
         if(!parent.plan)return parent.run(app,input);
         for(const step of parent.plan(app,input)){
           if(step.barrier)throw Error('到达不可重复的业务操作，停止分支回放');
@@ -634,6 +658,10 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
           await step.run(input);
         }
       });
+      if(testCase.continuation) {
+        setStage('执行已验证入口的公共业务流程');
+        await validateContinuation(caseRepo,testCase,app,input,baseline);
+      }
     } else if (pilot) {
       if (!app.afterClassHomework?.createRequiredPilot) throw new Error('请将用例仓库更新到支持 HW-01 Codex 试点的版本。');
       await pilot.run('business', app.afterClassHomework.createRequiredPilot(input),
@@ -650,7 +678,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     return true;
   } catch (error) {
     const message = describeFailure(error);
-    if (error.code==='IOS_OPTIONAL_ABSENT') {
+    if (error.code==='IOS_OPTIONAL_ABSENT' || branch?.discovery && !driverTimedOut && !paymentHandoffUnresolved && error.code!=='IOS_PAYMENT_HANDOFF') {
       const codex=await finishPilot(false);
       console.log(`跳过 ${title} · ${message}`);
       results.push({title,skipped:message,optional:true,time:secondsSince(caseStarted),pages:pageTimings(),codex});
@@ -684,9 +712,24 @@ function printSuiteMenu(cases) {
   if (cases.some(testCase => testCase.id === 'hw-01')) console.log('  HW-01 replay  回放旧版候选脚本（如已有）');
 }
 
+// Run deferred discovery only from a clean start. runBranch fences every
+// prefix write and stops the parent before its business actions.
+async function drainExploration() {
+  for(const [anchor,{source,topic}] of pendingEntries){
+    if(paymentHandoffUnresolved || driverTimedOut || !startupPassed || !app)break;
+    const budget=scheduler.summary();
+    if(budget.tokens>=budget.limit || !recoveryConfig.key || process.env.IOS_TRACE_OFFLINE==='1')break;
+    pendingEntries.delete(anchor);attemptedEntries.add(anchor);
+    if(learnedEntries.some(e=>e.anchor===anchor && e.status!=='INVALID'))continue;
+    const learned={anchor,discovery:true,source:source.id};
+    await runCase({id:`discover-${anchor}`,account:source.account,prepare:source.prepare,source,learned,
+      title:`独立探索 · ${topic}（来源 ${source.id}）`});
+  }
+}
+
 async function runInteractive() {
   const cases = suite.cases.filter(testCase => testCase !== suite.startupCase);
-  const branchMenu=()=>suite.parent?[]:derivedCases(baseSuite,learnedEntries);
+  const branchMenu=()=>suite.parent?[]:derivedCases(baseSuite,learnedEntries).filter(c=>!cases.some(existing=>existing.id===c.id));
   const printBranches=()=>{
     for(const item of branchMenu())console.log(`  [${item.id}] ${item.title}（单独输入编码执行）`);
   };
@@ -728,6 +771,7 @@ async function runInteractive() {
         else console.log('未找到该用例，请输入菜单中的编码或序号。');
       }
       if (paymentHandoffUnresolved) return;
+      await drainExploration();
     }
   } finally {
     terminal.close();
@@ -752,7 +796,7 @@ try {
     console.log(process.env.IOS_TRACE_OFFLINE === '1' || agentProvider==='off' ? '本轮已关闭模型调用。' : recoveryConfig.key ? `默认运行本地脚本，停滞时按需通过 ${agentProvider} 调用 ${recoveryConfig.model}（${new URL(recoveryConfig.baseUrl).host}）。` : '未设置 API Key，运行本地脚本和已有恢复规则。');
   }
   if (interactive) await runInteractive();
-  else await runSuite();
+  else {await runSuite();await drainExploration();}
 } catch (error) {
   failure = describeFailure(error);
   console.error(failure);

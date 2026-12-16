@@ -1,3 +1,5 @@
+import { aiScheduler } from './ai-scheduler.mjs';
+import { faultIdentity } from './execution-context.mjs';
 import { exceptionHandler } from './exception.mjs';
 import { digest, recoveryGoal } from './device.mjs';
 import { traceStore } from '../replay/trace-store.mjs';
@@ -12,8 +14,12 @@ const term = reason => Object.assign(Error(reason),{safe:true});
 // A takeover runs within the original awaited checkpoint. The model may operate the borrowed device,
 // but only the original script's passed() callback can certify and persist a recovery.
 export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),remaining,clock=Date.now,
-  suite='ios',learning,failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
+  suite='ios',learning,knowledge,scheduler=aiScheduler(),failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
   const report={provider:config.mode??'responses',attempts:0,calls:0,tokens:0,unknownUsage:0,restored:0,replays:0,records:[]};
+  const admit=(key)=>{
+    const skip=scheduler.admit(key);
+    if(skip)throw term(skip);
+  };
   const sdkMode=['sdk','auto'].includes(config.mode);
   const sdkMs=Math.min(180000,Math.max(5000,Number(config.sdkMs)||90000));
   if(learning)report.learning=learning.changes;
@@ -36,9 +42,11 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         return {replay:true,path:host.steps()};
       }
       if (host.changed()) throw term('回放后页面不符，停止操作并交还原脚本');
+      if(record.shared && steps){record.shared=false;record.stale=true;}
       if (!sdkMode) return;
       if (offline || !config.key || !canUseModel()) throw term('当前只允许本地恢复，未发起模型请求');
       if (report.attempts>=limit.attempts) throw term('已达到每条用例两次接管上限');
+      admit();
       report.attempts++;
       log(`[智能接管] ${id} · ${goal} · Codex SDK 借用当前设备，原脚本已暂停`);
       let turn;
@@ -52,7 +60,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
           return check ? Boolean(await check()) : false;
         }});
       } catch {
-        if (record.calls) report.unknownUsage++;
+        if (record.calls) {report.unknownUsage++;scheduler.charge(null);}
         if (host.changed() || config.mode!=='auto' || !canUseModel()) {
           offline=true;
           throw term(host.changed()?'SDK 操作后中断，禁止补点，交还原脚本':'SDK 超时或连接失败，本条用例停止联网');
@@ -60,6 +68,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         note('SDK 未执行设备操作，重新观察后尝试 Responses');
         return;
       }
+      scheduler.charge(turn.tokens);
       if (Number.isSafeInteger(turn.tokens) && turn.tokens>=0) {report.tokens+=turn.tokens;record.tokens+=turn.tokens;}
       else report.unknownUsage++;
       record.probe=turn.verified;
@@ -115,6 +124,14 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
             if (readOnly || state.summary.kind==='unconfirmed') throw term('前一条命令状态不确定，已通过 WDA 只读复核，不追加点击');
             let saved;
             try {saved=await storage.read('agent');} catch {note('历史恢复片段损坏，已跳过');}
+            if(!saved && options.shared){
+              const steps=await knowledge.read(options.shared);
+              if(steps){
+                saved={version:2,caseId:owner,stepId,goal,steps};
+                record.shared=true;
+                log('[历史知识] 找到同一现场的安全导航，重新核验控件和业务目标');
+              }
+            }
             const compatible=saved?.caseId===owner && saved.stepId===stepId;
             let replay = compatible && saved.version===1 && valid(saved.steps) && saved.steps[0].before===state.signature;
             const generic=compatible && saved.version===2 && saved.goal===goal;
@@ -160,10 +177,12 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
                 const signal=AbortSignal.timeout(Math.max(1,Math.floor(budget())));
                 const aborted=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(term('模型决策超时')),{once:true}));
                 const image=config.image && state.layout ? state.layout() : undefined;
+                admit();
                 decisions++;report.calls++;record.calls++;
                 let result;
                 try {result=await Promise.race([client.decide({summary,signal,image}),aborted]);}
-                catch(error) {offline=true;report.unknownUsage++;throw term(signal.aborted?'模型决策超时':'模型服务或工具调用失败，本条用例停止联网');}
+                catch(error) {offline=true;report.unknownUsage++;scheduler.charge(null);throw term(signal.aborted?'模型决策超时':'模型服务或工具调用失败，本条用例停止联网');}
+                scheduler.charge(result.tokens);
                 if (Number.isSafeInteger(result.tokens) && result.tokens>=0) {report.tokens+=result.tokens;record.tokens+=result.tokens;}
                 else report.unknownUsage++;
                 if (result.retry) {state=await capture();continue;}
@@ -216,7 +235,9 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         const {record,path,replay,version=1}=pending;pending=undefined;
         record.status='verified';report.restored++;
         log('[智能接管] 原步骤断言通过');
-        if (version===2 && path.length && learning && options.anchor) {
+        if(version===2 && path.length && options.shared && !record.shared)
+          saving=saving.then(()=>knowledge.save(options.shared,'verified',path));
+        if (version===2 && path.length && learning && options.anchor && !options.transient) {
           saving=saving.then(()=>options.route?
             learning.branch(options.anchor,path,{type:'destination',topic:options.route.destination,destination:digest(['destination',options.route.destination])}):
             learning.patch(options.anchor,path)).catch(()=>{record.reason='写入学习路径失败';});
@@ -230,23 +251,26 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     };
   }
   // Diagnostic proposals share the case budget. They have no connection to device execution.
-  async function diagnose(item,summary,layout) {
+  async function diagnose(item,summary,layout,signature) {
     if (offline || !config.key || !canUseModel() || report.attempts>=limit.attempts) {
       item.skip=report.attempts>=limit.attempts?'接管次数已用尽':'离线、未配置密钥或模型不可用';return;
     }
+    const skip=scheduler.admit(faultIdentity(info(),item.reason,signature??summary));
+    if(skip){item.skip=skip;item.detail??=skip;return;}
     log(`[异常诊断] ${id} · ${item.reason} · 只读分析，不执行设备操作`);
     const client=provider({...config,mode:sdkMode?'sdk':'responses'});
     report.attempts++;report.calls++;item.calls++;
     const signal=AbortSignal.timeout(Math.floor(sdkMode?sdkMs:limit.ms));
     try {
       const result=await client.decide({summary,signal,diagnosis:true,image:config.image && layout ? layout() : undefined});
+      scheduler.charge(result.tokens);
       if (Number.isSafeInteger(result.tokens) && result.tokens>=0) {item.tokens=result.tokens;report.tokens+=result.tokens;}
       else report.unknownUsage++;
       if (summary.actions.includes(result.action)) {
         item.source=sdkMode?'sdk':'responses';item.suggestion=result.action;
       } else item.skip='模型未能确定原因';
     } catch {
-      offline=true;report.unknownUsage++;item.skip='模型诊断超时或不可用，保留原始失败';
+      offline=true;report.unknownUsage++;scheduler.charge(null);item.skip='模型诊断超时或不可用，保留原始失败';
     } finally {await client.close().catch(()=>{});}
   }
   // Execute a declarative step at its original observation, with no network fallback.
@@ -260,20 +284,25 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         if(candidate.anchor!==signature)continue;
         if(branch && (branch.expect.type==='destination')!==Boolean(route))continue;
         const record={goal:branch?'branch':'patch',stepId:candidate.key,actions:[],calls:0,tokens:0,status:'unverified'};
-        const host=sdkDevice({goal:'fault',faultLabel:label,record,scroll:true,route,terms:learning?.terms,
+        const host=sdkDevice({goal:'fault',faultLabel:label,record,scroll:true,contextInfo:info(),route,terms:learning?.terms,
           budget:()=>started+sdkMs-clock(),verifyAction:route?async()=>Boolean((await check())?.ok):undefined});
         try {
           const matched=await host.replay(candidate.steps);
-          if (!matched && !host.changed())continue;
+          if (!matched && !host.changed()) {
+            if(branch && !uncertain())await learning?.mark?.(candidate,'INVALID');
+            continue;
+          }
           report.records.push(record);
           if (!matched || !host.changed() || uncertain())throw Error('学习路径发生变化，停止追加操作');
           if(!branch)await host.restore();
           const result=branch?{ok:await host.confirms(branch.expect)}:await check();
           if(!result?.ok || uncertain())throw Error('学习路径的目标复核未通过');
+          await learning?.mark?.(candidate,'NAVIGATION_VERIFIED');
           record.status='verified';report.replays++;report.restored++;
           log(`[自动学习] 已离线执行${branch?'独立分支':'原用例补步'} ${candidate.key}`);
           return result;
         } catch(error) {
+          if(host.changed() && !uncertain())await learning?.mark?.(candidate,'INVALID');
           if(host.changed() || branch || uncertain())throw error;
         } finally {
           record.durationMs=clock()-started;
@@ -285,7 +314,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
   const handled=new WeakSet();
   // Failure scopes are created on demand, after an actual exception. Only the
   // original predicate can supply the value used by the next line of the case.
-  async function recoverFault(error,{signature,label,check,capture,method=false,route}) {
+  async function recoverFault(error,{signature,label,check,capture,method=false,route,target}) {
     if (handled.has(error) || lease.busy() || uncertain())return;
     handled.add(error);
     const start=clock();
@@ -310,11 +339,19 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       if(uncertain() || ['protected','unconfirmed','loading'].includes(kind)) {
         item.message='页面受保护、加载中或前序命令状态不明，未追加操作';return;
       }
-      const key=digest([suite,signature,state.signature]);
-      if (failedFaults.has(key)) {item.message='同一现场本轮已尝试恢复，跳过重复联网';return;}
-      const before=report.records.length;
       const goal=route?'explore':surface==='web' && ['dialog','intro'].includes(kind)?'clear-overlay':sdkMode?'fault':recoveryGoal(label);
-      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature});
+      const shared=knowledge?.key(signature,state.signature,goal);
+      const key=digest([suite,signature,state.signature,...(shared?[shared]:[])]);
+      const failureKey=faultIdentity(info(),error.code??item.reason,key);
+      if (failedFaults.has(failureKey)) {scheduler.avoid();item.message='同一现场本轮已尝试恢复，跳过重复联网';return;}
+      const before=report.records.length;
+      if(target) {
+        const name=/^(微信支付|支付宝支付)$/.test(target.text)?target.text:'目标控件';
+        label=`寻找${name}`;
+        log(`[页面识别] ${surface==='web'?'H5':'原生'} · ${label}`);
+      }
+      const transient=!route && ['intro','dialog'].includes(kind);
+      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature,shared,transient});
       const acted=await guard.recover({check:async()=>Boolean(await probe())});
       const record=report.records[before];
       if(record){
@@ -322,35 +359,68 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         item.stepId=record.stepId;item.calls=record.calls;item.tokens=record.tokens;
       }
       if(route && !acted && !uncertain() && !record?.calls && !record?.actions.length && (!sdkMode || !config.key || !canUseModel())) {
-        item.status='recovered';item.message='本地证据已核实，未联网探索，不保存导航路径';
-        return {ok:true,value:route.value};
+        item.status='incomplete';item.message='本地证据已核实，未联网探索，不保存导航路径';
+        return;
       }
       if (acted && !uncertain()) {
         const verified=await lease.borrow(probe);
         if(verified){
           guard.passed();await saving;
+          // The branch assertion ends at the reusable navigation boundary. A
+          // separate reversible navigation can inspect the next safe screen.
+          if(route?.view && !record?.shared && record?.calls && info().stepId && sdkDevice && !uncertain()) {
+            await lease.borrow(async()=>{
+              const deadline=clock()+Math.min(30000,sdkMs-(record.durationMs??0));
+              const host=sdkDevice({goal:'explore',budget:()=>deadline-clock(),record,route,verifiedEntry:true});
+              try {await host.inspectNext?.();}
+              catch {record.extension='未确认，保留已验证入口';}
+              finally {host.device.close();await host.restore();}
+            });
+          }
           item.status='recovered';item.message=route?`已验证「${route.button}」进入${route.destination}，保留点击前结果，继续原用例`:'故障现场已恢复，原检查通过，继续当前用例';
           return verified;
         }
         item.message='设备操作后原检查仍未通过，未保存路径';
       }
-      if(record?.calls || record?.actions.length)failedFaults.add(key);
+      if(record?.calls || record?.actions.length){
+        failedFaults.add(failureKey);
+        await knowledge?.save(shared,record.shared?'invalid':'failed',[],failureKey);
+      }
       item.message??=record?.reason??'未找到已验证的恢复路径';
     } catch {item.message='恢复过程未完成，保留原错误';}
     finally {
       item.durationMs=clock()-start;
       item.message??='无法确认设备状态，未恢复';
-      log(`[故障接管] ${item.message}`);
+      log(`[${route?'可选导航':'故障接管'}] ${item.message}`);
     }
   }
   const fault=(error,options)=>pause(()=>recoverFault(error,options));
   const exception=exceptionHandler({report,lease,observe,info,clock,pause,diagnose,uncertain,log});
-  return {checkpoint,fault,applyLearned,handled:error=>handled.has(error),exception:async(error,options)=>{
+  async function explore(options) {
+    const index=report.diagnostics.length;
+    log(`[可选导航] ${options.route.button} · ${options.existing?'复核已有路径':'检查历史路径'}`);
+    if(options.existing){
+      try {
+        const result=await applyLearned({...options,branch:options.existing});
+        if(result?.ok)return result;
+      } catch {
+        if(uncertain())throw Object.assign(Error('回放后设备状态不确定'),{code:'RESTORE_FAILED'});
+        log('[可选导航] 旧路径操作后复核失败，等待原脚本恢复现场');return;
+      }
+    }
+    const result=await fault({code:'OPTIONAL_NAVIGATION'},options);
+    const item=report.diagnostics[index];
+    if(item){item.reason='exploration';if(!result)item.status='incomplete';}
+    if(uncertain())throw Object.assign(Error('探索结束后设备状态不确定'),{code:'RESTORE_FAILED'});
+    return result;
+  }
+  return {checkpoint,fault,explore,applyLearned,handled:error=>handled.has(error),exception:async(error,options)=>{
     if(handled.has(error))return false;
     return exception(error,options);
   },async finish(){
     await saving;
     for (const record of report.records) if (record.status==='awaiting-assertion') record.status='unverified';
+    report.budget=scheduler.summary();
     return report;
   }};
 }

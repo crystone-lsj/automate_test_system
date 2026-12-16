@@ -1,12 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { deviceTools, orderTab } from '../ios-mcp-device.mjs';
+import { deviceTools } from '../ios-mcp-device.mjs';
 import { deviceChannel, sensitive } from './sdk-device.mjs';
+import { actionPolicy } from './action-policy.mjs';
 import { digest, safeScreen } from './device.mjs';
 
 const native = 'NATIVE_APP';
 const reads = new Set(['get_native_elements','get_web_elements']);
 const mutations = new Set(['click_element','input_text','scroll_page','go_back','get_playback_progress']);
-const protectedText = /微信支付|支付宝支付|立即支付订单|确认订单|确认支付|支付密码|去结算|银行卡|签订合同|相机|拍照|上传照片|重拍|提交作业|作业提交|付款码|收货地址|选择学生|切换学生|密码|验证码|登录|隐私协议|授权|绑定手机|正在上传|正在批改|判题中|确认提交|未能识别到题目|选择学员|切换学员|password|sign in|checkout/i;
+const protectedText = /支付密码|银行卡|签订合同|相机|拍照|上传照片|重拍|提交作业|作业提交|付款码|选择学生|切换学生|密码|验证码|登录|隐私协议|授权|绑定手机|正在上传|正在批改|判题中|确认提交|未能识别到题目|选择学员|切换学员|password|sign in/i;
 const key = el => digest([el.role,el.label,el.context,!!el.dialog]);
 const hash = value => typeof value==='string' && /^[a-f0-9]{24}$/.test(value);
 const replayable = s => s && hash(s.before) && hash(s.after) && s.before!==s.after && ['web','native'].includes(s.surface) &&
@@ -21,23 +22,22 @@ const goals = {
 
 // Borrow the runner's live driver. Neither the model nor a saved trace owns the session.
 export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertain,timeout,tools=deviceTools,settle=()=>delay(240)}) {
-  return ({goal,budget,record,scroll=false,contextInfo={},faultLabel,verifyAction,route,terms=[],onBranch,maxActions=12}) => {
+  return ({goal,budget,record,scroll=false,contextInfo={},faultLabel,verifyAction,route,terms=[],onBranch,verifiedEntry=false,maxActions=12}) => {
     const initial=context() || native;
     const api=tools({session:session(),initialContext:initial,folder,agentOnly:true,remaining:budget,onTimeout:timeout});
-    let current=initial, snapshot, stopped=false, mutated=false, complete=false, reusable=true, previous, repeats=0;
+    let current=initial, snapshot, stopped=false, mutated=false, complete=verifiedEntry, reusable=true, previous, repeats=0;
     const path=[];
     const explored=new Set();
     const rootLabels=new Set();
     const branches=new Set();
     const exploring=Boolean(faultLabel && terms.length && !route);
     const edge=(signature,target)=>`${signature}:${target}`;
-    const canExplore=el=>el.clickable && /^(Button|Link|Tab|Cell|StaticText|button|a|tab|div)$/.test(el.role)
-      && !/编辑|操作订单|清除|开通|领取|申请|分享|转发|添加|解绑|切换账号|更改|取消预约|移除|删除|退课|退班|转班|取消报名|签约|subscribe|remove|purchase|place order|erase|transfer|logout/i.test(el.label);
+    const canExplore=el=>el.clickable && /^(Button|Link|Tab|Cell|StaticText|button|a|tab|div|radio|RadioButton)$/.test(el.role);
 
     const overlay=goal==='clear-overlay';
-    if (route && (initial!==native || sensitive.test(route.button) || !/^[\p{Script=Han}]{2,12}$/u.test(route.button) ||
+    if (route && ((route.surface==='web')!==(initial!==native) || sensitive.test(route.button) || !/^[\p{Script=Han}]{2,12}$/u.test(route.button) ||
         !/^[\p{Script=Han}]{2,16}$/u.test(route.destination))) throw Error('untrusted navigation');
-    let task=route?`The host verified the empty state independently. Test one reversible navigation. Read native controls and click the unique Button labeled ${route.button} once to reach ${route.destination}. Do not tap the selected tab or a StaticText. The host will check the destination. Stop after the tap.`:goals[goal]??goals.navigation;
+    let task=route?`The host verified the current observation independently. Test one reversible navigation. Observe the current surface and click the unique ${route.role??'Button'} labeled ${route.button} once to reach ${route.destination}. Do not tap the selected tab or a StaticText. The host will check the destination. Stop after the tap.`:goals[goal]??goals.navigation;
     if(exploring)task=goals.fault+` Explore the unexpected screen as a graph of reversible navigation. Follow safe buttons and links related to the regression topics ${JSON.stringify(terms.slice(0,40))}. Read each destination, continue through its safe entries, backtrack from a dead end, then try a different unvisited entry. Do not repeat an edge. The host separately records new relevant destinations. Keep trying to restore the original check. Stop on goalReached or if no safe route remains.`;
     // Only stable plan identifiers belong in the prompt, never fixture values, raw labels or URLs.
     const code=value=>typeof value==='string' && /^[a-z][a-z-]{0,60}$/.test(value)?value:undefined;
@@ -47,6 +47,8 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
     // A short static wait description is useful to the model. Do not send exception text or fixture values.
     if (faultLabel)plan.failedObservation=/^[\p{Script=Han}「」 ，、]{1,56}$/u.test(faultLabel) ? faultLabel :
       /^[a-zA-Z.]{1,60}$/.test(faultLabel)?faultLabel:'Restore the current page for the original UI check';
+    if(contextInfo.goals?.length)plan.regression={goals:contextInfo.goals,requirements:contextInfo.requirements,
+      knownBranches:contextInfo.covered,remaining:contextInfo.remaining,permission:'reversible navigation only'};
     const guard=()=>{
       if (uncertain() || stopped || budget()<150) throw Error('device unavailable');
     };
@@ -59,19 +61,21 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       const dialog=data.elements.filter(e=>e.dialog);
       let elements=dialog.length?dialog:data.elements;
       if (data.blocked || ['protected','loading'].includes(screen.kind) || elements.some(e=>protectedText.test(e.label))) throw Error('protected screen');
-      const orders=elements.some(e=>/^(我的订单|待付款|待支付)$/.test(e.label));
-      if (!orders && elements.some(e=>/支付|付款/.test(e.label)))throw Error('protected payment surface');
+      const checkout=elements.some(e=>/确认订单|确认支付|立即付[款费]|立即支付|去结算|支付方式|微信支付|支付宝支付/.test(e.label)) &&
+        !elements.some(e=>e.label==='我的订单');
       if (overlay && !dialog.length && !exploring) elements=[];
       // Only present controls and dialog text. Never forward the full page, card content or user-entered values.
       elements=elements.filter(e=>e.dialog || e.clickable || e.search).map(e=>{
-        const tab=orders && orderTab(e.label) && !e.dialog && !e.context;
-        const forbidden=(!tab && sensitive.test(`${e.label} ${e.context??''}`)) || /\d{6,}|切换账号|学生管理|学员管理/.test(e.label);
+        const policy=actionPolicy(e,contextInfo.choices);
+        // On a checkout surface an unknown control may create a real order.
+        const navigation=/^(返回|后退|关闭|取消|查看优惠券|优惠券|查看地址|收货地址|优惠方案|去选课|查看订单详情|待付款|待支付|Back)$/i;
+        const forbidden=!policy.allowed || checkout && policy.level===1 && !navigation.test(e.label);
         return {...e,clickable:e.clickable&&!forbidden,search:!!e.search&&!forbidden};
       });
       if(exploring)elements=elements.map(e=>({...e,clickable:canExplore(e) &&
         !(e.role==='StaticText' && elements.some(other=>other.role==='Button' && other.label===e.label))}));
-      if(route) {
-        const matches=elements.filter(e=>e.role==='Button' && e.label===route.button && e.clickable && !e.dialog);
+      if(route && !complete) {
+        const matches=elements.filter(e=>e.role===(route.role??'Button') && e.label===route.button && e.clickable && !e.dialog);
         elements=elements.map(e=>({...e,clickable:matches.length===1 && matches[0]===e,search:false}));
       }
       const kind=isNative?'native':'web';
@@ -127,6 +131,7 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       try { result=await api.invoke(name,args); }
       catch (error) { stopped=true;timeout();throw error; }
       const entry={action:name,source,changed:false};record.actions.push(entry);
+      console.log(`[Agent ${record.actions.length}/${maxActions}] ${source} · ${route?.button??name}`);
       await settle();
       if (route) {
         // Use a stable destination proof, never the dynamic list of products or a WebView id.
@@ -224,11 +229,11 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       return act(name,args,surface,view.signature,el && key(el),'sdk');
     }
     const authorize=(name,args)=>!uncertain() && !stopped && budget()>=150 && (!complete || !mutations.has(name)) &&
-      (!route || (!mutated && ['get_device_info','get_native_elements','click_element'].includes(name))) &&
+      (!route || (!mutated && ['get_device_info',initial===native?'get_native_elements':'get_web_elements','click_element'].includes(name))) &&
       (!faultLabel || name!=='input_text') &&
       (!overlay || exploring || ['get_device_info','get_web_elements','get_screenshot','click_element','verify_step','wait_for_element'].includes(name) && !args.native) &&
       (name!=='scroll_page' || scroll) && (name!=='get_playback_progress' || goal==='lesson-video');
-    const device=deviceChannel({invoke,initialContext:initial,info:info(),authorize,maxActions,maxCalls:Math.max(24,maxActions*4)});
+    const device=deviceChannel({grants:contextInfo.choices,invoke,initialContext:initial,info:info(),authorize,maxActions,maxCalls:Math.max(24,maxActions*4)});
     // If a model ends its turn on a safe, unfinished branch, continue the search
     // locally. Only navigate through unique links/buttons. No blind coordinate taps.
     async function continueSearch() {
@@ -252,6 +257,38 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
     }
     return {
       device,continueSearch,
+      async inspectNext() {
+        if(!route?.view || route.destination!=='课程列表' || !complete || budget()<16000 || uncertain())return;
+        const view=route.view;
+        const before=(await api.invoke('get_webviews')).webviews;
+        if(!before.some(v=>v.id===view && /\/parent\/classList\/?(?:[?#]|$)/.test(v.url)))return;
+        current=(await api.invoke('switch_context',{id:view})).context;
+        if(current!==view)throw Error('WebView changed');
+        const until=Date.now()+Math.min(27000,budget()-2000);
+        do {
+          const first=(await observe(view)).elements.find(e=>e.role==='course-card');
+          if(first?.clickable) {
+            const fresh=(await observe(view)).elements.find(e=>e.role==='course-card');
+            if(!fresh?.clickable || key(fresh)!==key(first))return;
+            if(!actionPolicy(fresh).allowed || record.actions.length>=maxActions)return;
+            guard();
+            await api.invoke('click_element',{id:fresh.id});
+            const action={action:'click_element',target:'第一门课程',source:'local-search',changed:false};
+            record.actions.push(action);
+            console.log('[自主探索] 进入课程列表，点击第一门课程');
+            while(Date.now()<until){
+              await delay(450);
+              const views=(await api.invoke('get_webviews')).webviews;
+              if(views.some(v=>/\/parent\/h5classdetail\/?(?:[?#]|$)/i.test(v.url) && !before.some(old=>old.id===v.id && old.url===v.url))){
+                action.changed=true;record.extension='课程详情';
+                console.log('[自主探索] 已核对新课程详情页，停止于加购前');return;
+              }
+            }
+            return;
+          }
+          await delay(350);
+        }while(Date.now()<until);
+      },
       prompt:`Original script context (for reference only): ${JSON.stringify(plan)}. ${task} Start with ${initial===native?'get_native_elements':'get_web_elements'}({}). ${overlay&&!exploring?'Only the dialog is visible to you. An empty list means the dialog is gone.':''} Never select a student, login, take photos, or interact with submissions. Stop after at most ${maxActions} changes.`,
       changed:()=>mutated,
       steps:()=>reusable&&!stopped?path:[],

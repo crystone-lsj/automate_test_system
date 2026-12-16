@@ -56,7 +56,7 @@ async function fixture(t) {
   }
   f.run=async(id,offline=false)=>{
     f.step=0;timing.begin('测试');
-    const recovery=await runnerRecovery({id,suite:'synthetic',caseRepo,config:{key:'fake',mode:'sdk'},lease,timing,request,device,offline,connect,failedFaults});
+    const recovery=await runnerRecovery({id,suite:f.suite??'synthetic',accountScope:()=>f.account,info:()=>({build:f.build}),caseRepo,config:{key:'fake',mode:'sdk'},lease,timing,request,device,offline,connect,failedFaults});
     const runtime=faultRuntime({request,mobile:async()=>{},recovery:()=>recovery});
     const {wait}=paymentWeb(runtime.request);
     const read=()=>runtime.request('GET','/source');
@@ -126,4 +126,17 @@ test('the real pending page resumes after an unregistered failure and still uses
   assert.deepEqual(await pending.snapshot(),[]);
   assert.equal(commands.filter(c=>c==='original-entry').length,1);assert.ok(commands.includes('launchApp'));
   assert.equal((await report()).restored,1);
+});
+
+test('a second suite revalidates shared navigation offline against its own predicate',async t=>{
+  const f=await fixture(t);f.account='student-a';f.build='v1';
+  const first=await f.run('first');assert.deepEqual(await first.body.arbitrary(),[]);await first.report();
+  f.suite='second-suite';
+  const second=await f.run('second',true);assert.deepEqual(await second.body.arbitrary(),[]);
+  const report=await second.report();assert.equal(report.records[0].shared,true);assert.equal(report.tokens,0);
+  f.suite='third-suite';f.account='student-b';
+  const other=await f.run('third',true);await assert.rejects(other.body.arbitrary());
+  f.account='student-a';f.build='v2';
+  const updated=await f.run('fourth',true);await assert.rejects(updated.body.arbitrary());
+  assert.equal(f.connections,1);assert.equal(f.clicks.length,4);
 });
