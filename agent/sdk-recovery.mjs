@@ -21,7 +21,7 @@ const goals = {
 };
 
 // Borrow the runner's live driver. Neither the model nor a saved trace owns the session.
-export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertain,timeout,tools=deviceTools,settle=()=>delay(240)}) {
+export function sdkRecoveryDevice({session,context,folder,log=console.log,info=()=>({}),uncertain,timeout,tools=deviceTools,settle=()=>delay(240)}) {
   return ({goal,budget,record,scroll=false,contextInfo={},faultLabel,verifyAction,route,terms=[],onBranch,verifiedEntry=false,maxActions=12}) => {
     const initial=context() || native;
     const api=tools({session:session(),initialContext:initial,folder,agentOnly:true,remaining:budget,onTimeout:timeout});
@@ -130,8 +130,10 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       let result;
       try { result=await api.invoke(name,args); }
       catch (error) { stopped=true;timeout();throw error; }
-      const entry={action:name,source,changed:false};record.actions.push(entry);
-      console.log(`[Agent ${record.actions.length}/${maxActions}] ${source} · ${route?.button??name}`);
+      const entry={action:name,source,surface:before.kind,changed:false};
+      if(name==='scroll_page')entry.direction=args.direction;
+      if(name==='click_element')entry.target=route?.button??(before.dialog?'弹窗控件':'导航控件');record.actions.push(entry);
+      log(`[Agent ${record.actions.length}/${maxActions}] ${source} · ${route?.button??name}`);
       await settle();
       if (route) {
         // Use a stable destination proof, never the dynamic list of products or a WebView id.
@@ -153,6 +155,8 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       try {after=await observe(surface);}
       catch (error) {reusable=false;stopped=true;throw error;}
       entry.changed=before.signature!==after.signature;
+      entry.to=after.kind;
+      log(`[页面复核] ${after.kind==='web'?'H5':'原生'} · ${entry.changed?'页面已变化':'页面未变化'}`);
       complete=overlay && !after.dialog;
       if (verifyAction && current===initial && surface===initial && !stopped && !uncertain()) {
         complete=await verifyAction();
@@ -275,13 +279,13 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
             await api.invoke('click_element',{id:fresh.id});
             const action={action:'click_element',target:'第一门课程',source:'local-search',changed:false};
             record.actions.push(action);
-            console.log('[自主探索] 进入课程列表，点击第一门课程');
+            log('[自主探索] 进入课程列表，点击第一门课程');
             while(Date.now()<until){
               await delay(450);
               const views=(await api.invoke('get_webviews')).webviews;
               if(views.some(v=>/\/parent\/h5classdetail\/?(?:[?#]|$)/i.test(v.url) && !before.some(old=>old.id===v.id && old.url===v.url))){
                 action.changed=true;record.extension='课程详情';
-                console.log('[自主探索] 已核对新课程详情页，停止于加购前');return;
+                log('[自主探索] 已核对新课程详情页，停止于加购前');return;
               }
             }
             return;

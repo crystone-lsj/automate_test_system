@@ -23,5 +23,9 @@ export function terminalProgress({log=console.log,clean=String}={}) {
     log(`${active.tag} ${result} · 共 ${active.count} 个步骤`);
     active=undefined;
   }
-  return {start,step,end};
+  function activity(message){
+    const tag=active?`${active.tag} 步骤 ${number(active.count)} · `:'';
+    log(`  ${tag}${line(message)}`);
+  }
+  return {start,step,end,activity};
 }

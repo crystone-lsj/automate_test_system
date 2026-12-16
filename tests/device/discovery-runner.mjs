@@ -16,7 +16,7 @@ export {startupCase};
 const parent=original.find(s=>s.id==='parent-payment');
 export const suites=[{...parent,continuations:{},cases:[{...parent.cases[0],title:'选课入口探索与复核（仅导航）',async run(app){
   const baseline=await app.pendingPayment.snapshot();
-  if(baseline.length)throw Error('当前账号没有空态，不执行支付流程');
+  if(baseline.length)throw Object.assign(Error('当前账号已有待付款订单，不执行空态专项'),{code:'IOS_OPTIONAL_ABSENT'});
 }}]}];`);
 const docs='requirements/parent-payment';
 await mkdir(join(repo,docs),{recursive:true});
@@ -29,6 +29,10 @@ for(const mode of ['online','offline']) {
   const proc=spawn(process.execPath,['ios-ipa-smoke.mjs','--installed'],{env,stdio:'inherit'});
   assert.equal(await new Promise((res,rej)=>proc.on('error',rej).on('close',res)),0);
   const xml=(await readFile(report,'utf8')).replaceAll('&quot;','"');
+  if(xml.includes('当前账号已有待付款订单') && xml.includes('<skipped type="optional"')){
+    assert.doesNotMatch(xml,/"(?:calls|tokens)":[1-9]/);
+    console.log('SKIP 当前账号已有待付款订单，未执行空态导航，不计为通过');break;
+  }
   assert.match(xml,/"restored":1/);
   assert.match(xml,mode==='offline'?/"replays":1/:/"provider":"sdk","attempts":1/);
   if(mode==='offline')assert.doesNotMatch(xml,/"calls":[1-9]/);

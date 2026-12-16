@@ -16,6 +16,13 @@ const term = reason => Object.assign(Error(reason),{safe:true});
 export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),remaining,clock=Date.now,
   suite='ios',learning,knowledge,scheduler=aiScheduler(),failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
   const report={provider:config.mode??'responses',attempts:0,calls:0,tokens:0,unknownUsage:0,restored:0,replays:0,records:[]};
+  function charge(turn){
+    scheduler.charge(turn.tokens);
+    if(Number.isSafeInteger(turn.inputTokens) && Number.isSafeInteger(turn.outputTokens)){
+      report.inputTokens=(report.inputTokens??0)+turn.inputTokens;
+      report.outputTokens=(report.outputTokens??0)+turn.outputTokens;
+    }else report.unsplit=(report.unsplit??0)+1;
+  }
   const admit=(key)=>{
     const skip=scheduler.admit(key);
     if(skip)throw term(skip);
@@ -68,7 +75,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         note('SDK 未执行设备操作，重新观察后尝试 Responses');
         return;
       }
-      scheduler.charge(turn.tokens);
+      charge(turn);
       if (Number.isSafeInteger(turn.tokens) && turn.tokens>=0) {report.tokens+=turn.tokens;record.tokens+=turn.tokens;}
       else report.unknownUsage++;
       record.probe=turn.verified;
@@ -90,6 +97,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     } finally {
       host.device.close();
       record.tools=host.device.events;
+      record.denials=host.device.denials??[];
       try {await sdk?.close();} finally {await host.restore();}
     }
   }
@@ -182,7 +190,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
                 let result;
                 try {result=await Promise.race([client.decide({summary,signal,image}),aborted]);}
                 catch(error) {offline=true;report.unknownUsage++;scheduler.charge(null);throw term(signal.aborted?'模型决策超时':'模型服务或工具调用失败，本条用例停止联网');}
-                scheduler.charge(result.tokens);
+                charge(result);
                 if (Number.isSafeInteger(result.tokens) && result.tokens>=0) {report.tokens+=result.tokens;record.tokens+=result.tokens;}
                 else report.unknownUsage++;
                 if (result.retry) {state=await capture();continue;}
@@ -263,7 +271,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     const signal=AbortSignal.timeout(Math.floor(sdkMode?sdkMs:limit.ms));
     try {
       const result=await client.decide({summary,signal,diagnosis:true,image:config.image && layout ? layout() : undefined});
-      scheduler.charge(result.tokens);
+      charge(result);
       if (Number.isSafeInteger(result.tokens) && result.tokens>=0) {item.tokens=result.tokens;report.tokens+=result.tokens;}
       else report.unknownUsage++;
       if (summary.actions.includes(result.action)) {
@@ -306,6 +314,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
           if(host.changed() || branch || uncertain())throw error;
         } finally {
           record.durationMs=clock()-started;
+          record.denials=host.device.denials??[];
           host.device.close();await host.restore();
         }
       }
@@ -355,6 +364,8 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       const acted=await guard.recover({check:async()=>Boolean(await probe())});
       const record=report.records[before];
       if(record){
+        record.observation={kind,page,surface};
+        record.trigger=route?'discovery':error.code==='UI_STALLED'?'stalled':item.reason;
         item.source=record.actions[0]?.source??(record.calls?report.provider:'local');
         item.stepId=record.stepId;item.calls=record.calls;item.tokens=record.tokens;
       }

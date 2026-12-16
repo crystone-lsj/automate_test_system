@@ -20,18 +20,23 @@ const writes = new Set(['click_element','input_text','go_back','scroll_page','ge
 const clean = value => redact(value).replace(/\d{6,}/g,'[已隐藏]');
 
 export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIVE_APP', maxCalls=24, maxActions=5, authorize=()=>true }) {
-  const events=[];
+  const events=[],denials=[];
   let context=initialContext, views=new Set(), snapshot, busy=false, stopped=false, changes=0;
-  const deny = reason => ({error:reason});
+  function block(tool,reason,level){
+    if(denials.length<maxCalls)denials.push({tool:exposed.has(tool)?tool:'unsupported',reason,level});
+    return {error:reason};
+  }
   async function call(name,args={},signal) {
+    const deny=reason=>({error:reason});
     if (stopped || signal?.aborted || events.length>=maxCalls) return deny('会话已结束或工具调用次数已达上限');
     if (busy) return deny('设备正在执行另一条命令，请按顺序调用');
-    if (!exposed.has(name)) return deny('当前会话无权使用该工具');
+    if (!exposed.has(name)) return block(name,'工具未授权');
     try {validate(name,args);} catch {return deny('参数无效');}
     const event={tool:name,ok:false};events.push(event);
     busy=true;
     try {
-      if (!await authorize(name,args,context) || signal?.aborted || stopped) return deny('操作超出本次授权范围');
+      if (!await authorize(name,args,context))return block(name,'操作超出本次授权范围');
+      if(signal?.aborted || stopped)return deny('会话已结束');
       if (writes.has(name) && changes>=maxActions) return deny('已达设备操作上限');
       if (name==='get_device_info') {event.ok=true;return {type:info.type,os:info.os};}
       if (name==='get_webviews') {
@@ -49,8 +54,9 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
       }
       if (name==='click_element'||name==='input_text') {
         const el=snapshot?.get(args.id);
+        if(el && snapshot.levels?.has(args.id))return block(name,'控件不在授权范围',snapshot.levels.get(args.id));
         if (!el || (name==='click_element'?!el.clickable:!el.search))return deny('目标不可操作或已过期，请重新观察');
-        if(name==='input_text' && (clean(args.text)!==args.text || sensitive.test(args.text)))return deny('仅支持普通搜索词');
+        if(name==='input_text' && (clean(args.text)!==args.text || sensitive.test(args.text)))return block(name,'仅支持普通搜索词');
       }
       if (writes.has(name))changes++;
       snapshot=undefined;
@@ -58,12 +64,15 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
       if (name==='switch_context')context=result.context;
       if (readTools.has(name)) {
         if(result.blocked)return deny('当前页面未处于可操作状态');
+        const levels=new Map();
         const elements=result.elements.slice(0,100).map(el=>{
           const label=clean(el.label), hint=clean(el.context);
-          const forbidden=!actionPolicy({...el,label,context:hint},grants).allowed;
+          const policy=actionPolicy({...el,label,context:hint},grants);
+          const forbidden=!policy.allowed;
+          if(forbidden)levels.set(el.id,policy.level);
           return {id:el.id,role:el.role,label,clickable:!!el.clickable&&!forbidden,...(hint?{context:hint}:{}),...(el.search&&!forbidden?{search:true}:{})};
         });
-        snapshot=new Map(elements.map(e=>[e.id,e]));event.ok=true;event.count=elements.length;
+        snapshot=new Map(elements.map(e=>[e.id,e]));snapshot.levels=levels;event.ok=true;event.count=elements.length;
         return {context:result.surface,visible:result.total,elements};
       }
       event.ok=true;
@@ -75,5 +84,5 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
       return deny(stopped?'设备操作结果不确定，本轮已停止':'设备读取失败');
     } finally {busy=false;}
   }
-  return {call,events,close(){stopped=true;snapshot=undefined;}};
+  return {call,events,denials,close(){stopped=true;snapshot=undefined;}};
 }

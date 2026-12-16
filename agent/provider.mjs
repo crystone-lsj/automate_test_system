@@ -1,3 +1,7 @@
+function usageParts(usage){
+  const input=usage?.input_tokens,output=usage?.output_tokens;
+  return [input,output].every(n=>Number.isSafeInteger(n)&&n>=0)?{inputTokens:input,outputTokens:output}:{};
+}
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -30,7 +34,7 @@ export async function responsesDecision({ model, baseUrl, key, summary, signal, 
   if (data.status !== 'completed' || content?.length !== 1 || content[0].type !== 'output_text') throw Error('模型回复不完整');
   const { action } = JSON.parse(content[0].text);
   if (action !== 'stop' && !summary.actions.includes(action)) throw Error('模型选择了未授权动作');
-  return { action, tokens:data.usage?.total_tokens ?? null, provider:'responses' };
+  return { ...usageParts(data.usage),action, tokens:data.usage?.total_tokens ?? null, provider:'responses' };
 }
 
 // A task explicitly borrows a device channel or gets the existing proposal-only tools.
@@ -96,7 +100,7 @@ Goal: ${goal}`;
         await inFlight;
         signal.throwIfAborted();
         const verified=Boolean(await verify());
-        return {provider:'sdk',verified,events:device.events.slice(startIndex),tokens:turn.usage?turn.usage.input_tokens+turn.usage.output_tokens:null};
+        return {...usageParts(turn.usage),provider:'sdk',verified,events:device.events.slice(startIndex),tokens:turn.usage?turn.usage.input_tokens+turn.usage.output_tokens:null};
       } finally {current=undefined;await inFlight?.catch(()=>{});}
     }};
     return {close,async decide({summary,signal,image,diagnosis=false}) {
@@ -108,7 +112,7 @@ Goal: ${goal}`;
         const turn=await thread.run(input,{signal});
         diagnostic?.({seen:!!current?.seen, acted:!!current?.action, items:turn.items?.map(i=>[i.type,i.tool,i.status,i.error?.message?.slice(0,180)]),tokens:turn.usage?.input_tokens});
         if (!current?.seen || !current.action) throw Object.assign(Error('SDK 未完成 MCP 决策'),{usage:turn.usage});
-        return {action:current.action,provider:'sdk',tokens:turn.usage ? turn.usage.input_tokens+turn.usage.output_tokens : null};
+        return {...usageParts(turn.usage),action:current.action,provider:'sdk',tokens:turn.usage ? turn.usage.input_tokens+turn.usage.output_tokens : null};
       } finally {current=undefined;}
     }};
   } catch(error) {await close();throw error;}
@@ -130,7 +134,7 @@ export function decisionProvider(config) {
           await sdk?.close(); sdk=undefined;mode='responses';
           config.notice?.('SDK 未完成工具握手，改用同一网关的 Responses API');
           // No device action has been performed. Retry only with a new observation and budget.
-          return {provider:'sdk',retry:true,tokens:error.usage ? error.usage.input_tokens+error.usage.output_tokens : null};
+          return {...usageParts(error.usage),provider:'sdk',retry:true,tokens:error.usage ? error.usage.input_tokens+error.usage.output_tokens : null};
         }
       }
       return responsesDecision({...config,...input});

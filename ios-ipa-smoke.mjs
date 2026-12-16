@@ -514,7 +514,13 @@ async function runCase(testCase,mode) {
   progress.start(testCase,cases.length?cases:suite.cases,(attempts.get(testCase.id)??0)+1);
   let outcome='失败';
   try {
+    const offset=results.length;
     const passed=await executeTestCase(testCase,mode);
+    for(const result of results.slice(offset)){
+      if(result.kind==='startup')continue;
+      result.caseId=testCase.id;
+      result.kind=testCase.learned?.discovery?'exploration':testCase.learned && !testCase.continuation?'navigation':'business';
+    }
     outcome=passed?'通过':results.at(-1)?.skipped?'跳过':'失败';
     return passed;
   } finally {progress.end(outcome);}
@@ -586,7 +592,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   } else if (mode !== 'script') {
     const {goals,requirements}=await suiteGoals(caseRepo,baseSuite.id,[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)]);
     recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
-      entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
+      log:progress.activity,entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
       offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
       config:{...recoveryConfig,mode:agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
       info:()=>{
@@ -613,7 +619,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       } else await prepare();
       startupPassed = true;
       preparedDevice = deviceId;
-      results.push({ title: startupTitle, time: secondsSince(startupStarted), pages: pageTimings(),
+      results.push({ kind:'startup', title: startupTitle, time: secondsSince(startupStarted), pages: pageTimings(),
         codex: startupOnly ? await finishPilot(true) : undefined });
       console.log(`用例通过 ${startupTitle}`);
     } catch (error) {
@@ -623,7 +629,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       const time = secondsSince(startupStarted);
       const pages = pageTimings();
       const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
-      results.push({ title: startupTitle, failure, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
+      results.push({ kind:'startup', title: startupTitle, failure, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
       if (!startupOnly) {
         console.error(`跳过 ${title} · 启动与登录检查失败`);
         results.push({ title, skipped: '启动与登录检查失败', time: '0' });
@@ -693,7 +699,10 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const time = secondsSince(caseStarted);
     const pages = pageTimings();
     const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
-    results.push({ title, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
+    const category=driverTimedOut || error.webdriverError==='invalid session id'?'environment':
+      ['ERR_ASSERTION','HW_TOPIC_UNRECOGNIZED'].includes(error.code)?'business':
+      error.code==='IOS_PAYMENT_HANDOFF'?'handoff':'execution';
+    results.push({ title,category, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
     process.exitCode = 1;
     if (error.webdriverError === 'invalid session id' || !driver.alive()) {
       await stopDeviceApp().catch(error => console.error(safe(`清理设备会话失败：${error.message}`)));
@@ -784,7 +793,7 @@ async function runSuite() {
     const passed = await runCase(testCase);
     if (!passed && (paymentHandoffUnresolved || !suite.continueOnFailure)) {
       for (const remaining of suite.cases.slice(index + 1)) {
-        results.push({ title: remaining.title, skipped: '前序用例未通过', time: '0' });
+        results.push({ caseId:remaining.id,kind:'business',title: remaining.title, skipped: '前序用例未通过', time: '0' });
       }
       return;
     }
@@ -813,7 +822,7 @@ try {
   await rm(work, { recursive: true, force: true });
   await mkdir(dirname(report), { recursive: true });
   const seconds = secondsSince(started);
-  const orderedResults = failure ? [...results, { title: '真机准备或清理', failure, time: seconds }] : results;
+  const orderedResults = failure ? [...results, { kind:'environment',title: '真机准备或清理', failure, time: seconds }] : results;
   const failures = orderedResults.filter(result => result.failure).length;
   const skipped = orderedResults.filter(result => result.skipped).length;
   const cases = orderedResults.map(result => {
@@ -822,7 +831,9 @@ try {
     if (result.skipped) outcome = `<skipped${result.optional?' type="optional"':''} message="${xml(result.skipped)}"/>`;
     const details = result.pages?.length || result.evidence || result.codex
       ? `<system-out>${xml(JSON.stringify({ pages: result.pages, evidence: result.evidence, codex: result.codex }))}</system-out>` : '';
-    return `<testcase classname="GSLearnwhat.iOS" name="${xml(result.title)}" time="${result.time}">${outcome}${details}</testcase>`;
+    const kind=result.kind??'environment';
+    const category=result.category??(result.failure?'environment':'');
+    return `<testcase classname="GSLearnwhat.iOS" kind="${xml(kind)}" code="${xml(result.caseId??'')}" category="${xml(category)}" name="${xml(result.title)}" time="${result.time}">${outcome}${details}</testcase>`;
   });
   await writeFile(report, [
     '<?xml version="1.0" encoding="UTF-8"?>',
