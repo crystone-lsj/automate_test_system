@@ -1,10 +1,12 @@
+import { runnerRecovery } from './agent/runner-recovery.mjs';
+import { exclusiveDevice, classifyPage } from './agent/device.mjs';
 import { resolveTarget } from './locator/hybrid.mjs';
 import { localVision } from './locator/vision.mjs';
 import { executeCase } from './replay/replay-engine.mjs';
 import { lendDevice } from './ios-mcp-bridge.mjs';
 import { deviceTools } from './ios-mcp-device.mjs';
 import { createDriver, request, bundleId, wdaPort, wiredDevices } from './ios-device-session.mjs';
-import { createRecovery, deviceProbe, readRecoveryConfig } from './ios-stall-recovery.mjs';
+import { readRecoveryConfig } from './ios-stall-recovery.mjs';
 import { execFile } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -114,6 +116,7 @@ async function directWda(route, body, timeout = 4500) {
   return result;
 }
 async function nativeRequest(route, body) {
+  lease.assertOwner();
   if (!wdaSession) {
     wdaSession = (await directWda('/status', null, 1800)).sessionId;
     if (!wdaSession) throw new Error('无法读取本轮 WDA 会话');
@@ -121,6 +124,10 @@ async function nativeRequest(route, body) {
   return (await directWda(`/session/${encodeURIComponent(wdaSession)}${route}`, body, timing.remaining(5500))).value;
 }
 
+const lease=exclusiveDevice();
+const borrowedDevice={session:()=>session,context:()=>currentContext,uncertain:()=>driverTimedOut,
+  folder:dirname(report),timeout:()=>{driverTimedOut=true;},info:()=>({type:buildInfo?.device,os:buildInfo?.os})};
+let previousPage;
 let recovery;
 let replayOffline = false;
 let localEvents = [];
@@ -133,8 +140,10 @@ function noteLocal(event) {
 const recognize = localVision({ tools, work, remaining: timing.remaining, note: noteLocal,
   screenshot: async () => (await directWda('/screenshot', null, timing.remaining(5500))).value });
 let pageName;
+const requestedProvider = process.env.IOS_AGENT_PROVIDER || 'sdk';
+const agentProvider = ['responses','off','auto','sdk'].includes(requestedProvider) ? requestedProvider : 'off';
+if (agentProvider!==requestedProvider) console.warn('不支持的 IOS_AGENT_PROVIDER，本次禁用智能接管。');
 const recoveryConfig = process.env.IOS_CODEX_MODE === 'script' || process.env.IOS_TRACE_OFFLINE === '1' ? {} : await readRecoveryConfig(tools);
-const probe = deviceProbe({ request: pageRequest, context: () => currentContext });
 function checkpoint(label, options) {
   return recovery?.checkpoint(`${pageName} / ${label}`, options);
 }
@@ -144,10 +153,12 @@ const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4}
 const xml = value => String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 
 function mobile(command, args = {}, timeout) {
+  lease.assertOwner();
   return request('POST', `/session/${session}/execute/sync`, { script: `mobile: ${command}`, args: [args] }, timeout);
 }
 
 function beginPage(title, options) {
+  previousPage = pageName;
   pageName = title;
   timing.begin(title, options);
   stage = title;
@@ -160,6 +171,7 @@ function setStage(name, expected) {
 }
 
 async function pageRequest(method, route, body, timeout = 15_000) {
+  lease.assertOwner();
   const maximum = timing.remaining(timeout);
   const start = performance.now();
   let label;
@@ -229,6 +241,20 @@ async function failureEvidence(screenshotOnly = false) {
     // Preserve the last page observed by the test when the live context cannot be read.
   }
   return evidence;
+}
+
+// Called both before unwinding resumable steps and from the terminal catches.
+async function handleException(error, options={}) {
+  if (!recovery?.exception) return false;
+  try {
+    const restored=await recovery.exception(error,{...options,capture:async()=>{
+      preservedEvidence ??= await failureEvidence(Boolean(options.check));
+      return preservedEvidence;
+    }});
+    // A later failure must not inherit evidence from a recovered step.
+    if (restored) preservedEvidence=undefined;
+    return restored;
+  } catch {console.warn('异常诊断未完成，保留原错误');return false;}
 }
 
 const pageTimings = () => timing.snapshot().map(page => ({ ...page, title: safe(page.title), expected: safe(page.expected),
@@ -381,11 +407,11 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
   installedOnce = true;
   let screenReader;
   const app = createApp({
-    firstStudent: suite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
+    now: timing.now, firstStudent: suite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
     request: pageRequest,
     mobile: pageMobile,
     phone, password, beginPage, setStage, observePage, checkpoint, nativeRequest,
-    locator: { resolve: resolveTarget, recognize, note: noteLocal, async confirmSession() {
+    locator: { resolve: resolveTarget, recognize, note: noteLocal, exception:handleException, async confirmSession() {
       if (await request('GET', `/session/${session}/context`, null, 5500) !== 'NATIVE_APP') throw Error('未确认原生会话');
       driverTimedOut = false;
     }, async preserve() {
@@ -474,8 +500,9 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
   const prepareStarted = Date.now();
   let input;
   let pilot;
-  let trace;
+  let trace,activeStep;
   replayOffline = false;
+  pageName=previousPage=undefined;
   localEvents = [];
   preservedEvidence = undefined;
   recovery = undefined;
@@ -488,7 +515,8 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
       for (const warning of trace.warnings) console.warn(warning);
       console.log(`${trace.result ?? '未生成新路径'} · ${trace.path ?? trace.failedAt ?? ''}`);
     }
-    console.log(`AI 请求 ${summary.calls} 次，用量 ${summary.tokens} tokens`);
+    if (summary.agent?.records.length || summary.agent?.diagnostics?.length) console.log(`联网接管及诊断 ${summary.agent.attempts} 次，本地恢复回放 ${summary.agent.replays} 次，原断言通过 ${summary.agent.restored} 次`);
+    console.log(`AI 回合 ${summary.calls} 次，已知用量 ${summary.tokens} tokens${summary.agent?.unknownUsage ? '（部分请求用量未知）' : ''}`);
     return { recovery: { ...summary, events: [...localEvents, ...(summary.events ?? [])] }, trace };
   }
   try {
@@ -512,7 +540,11 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
       return false;
     }
   } else if (mode !== 'script') {
-    recovery = await createRecovery({ id: testCase.id, caseRepo, ...recoveryConfig, probe, localFirst: true, canUseModel: () => !replayOffline, remaining: timing.remaining });
+    recovery=await runnerRecovery({id:testCase.id,caseRepo,lease,timing,request:pageRequest,device:borrowedDevice,
+      offline:process.env.IOS_TRACE_OFFLINE==='1',
+      config:{...recoveryConfig,mode:agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
+      info:()=>({currentPage:classifyPage(pageName),previousPage:classifyPage(previousPage),
+        origin:replayOffline?'replay':'script', activeStep:activeStep?.action, expected:activeStep?.expected, recentSteps:activeStep?.prior??[]}) });
   }
 
   const reuseStartup = startupPassed && !startupOnly;
@@ -536,6 +568,7 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
       console.log(`用例通过 ${startupTitle}`);
     } catch (error) {
       const failure = describeFailure(error);
+      await handleException(error,{startup:true});
       console.error(failure);
       const time = secondsSince(startupStarted);
       const pages = pageTimings();
@@ -571,7 +604,7 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
     } else if (testCase.plan && mode !== 'script' && process.env.IOS_TRACE_MODE !== 'off') {
       trace = {};
       await executeCase({ repo: caseRepo, platform: 'ios', testCase, fixture: input, app: () => app,
-        reset: resetForCase, offline: value => { replayOffline = value; }, report: trace, mode: process.env.IOS_TRACE_MODE });
+        reset: resetForCase, onStep: step=>{activeStep=step;}, offline: value => { replayOffline = value; }, report: trace, mode: process.env.IOS_TRACE_MODE });
     } else await testCase.run(app, input);
     const codex = await finishPilot(true);
     if (codex?.script) console.log(`已保存${mode === 'replay' ? '真机验证版' : '候选回归脚本'} ${codex.script}`);
@@ -580,6 +613,7 @@ async function runCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
     return true;
   } catch (error) {
     const message = describeFailure(error);
+    await handleException(error);
     const skipped = ['IOS_TEST_BLOCKED', 'IOS_CODEX_BLOCKED'].includes(error.code);
     console.error(skipped ? `跳过 ${title} · ${message}` : message);
     const time = secondsSince(caseStarted);
@@ -612,6 +646,7 @@ async function runInteractive() {
   const terminal = createInterface({ input: process.stdin, output: process.stdout, crlfDelay: Infinity });
   const lines = terminal[Symbol.asyncIterator]();
   const handoff = await lendDevice(tools, () => {
+    if (lease.busy()) throw Error('运行器正在执行恢复动作');
     if (!session || !app || !driver.alive()) throw new Error('请先在本轮菜单中运行一条用例以启动真机。');
     return deviceTools({session, caseRepo, folder:dirname(report), onTimeout:()=>{driverTimedOut=true;}});
   }).catch(error => console.warn(`本轮无法提供 MCP 接入，保留本地测试：${error.message}`));
@@ -660,7 +695,7 @@ async function runSuite() {
 
 try {
   if (process.env.IOS_CODEX_MODE !== 'script') {
-    console.log(process.env.IOS_TRACE_OFFLINE === '1' ? '本轮已关闭模型调用。' : recoveryConfig.key ? `默认运行本地脚本，停滞时按需调用 ${recoveryConfig.model}（${new URL(recoveryConfig.baseUrl).host}）。` : '未设置 API Key，运行本地脚本和已有恢复规则。');
+    console.log(process.env.IOS_TRACE_OFFLINE === '1' || agentProvider==='off' ? '本轮已关闭模型调用。' : recoveryConfig.key ? `默认运行本地脚本，停滞时按需通过 ${agentProvider} 调用 ${recoveryConfig.model}（${new URL(recoveryConfig.baseUrl).host}）。` : '未设置 API Key，运行本地脚本和已有恢复规则。');
   }
   if (interactive) await runInteractive();
   else await runSuite();

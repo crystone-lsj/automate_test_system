@@ -172,8 +172,27 @@ try:
             proof.extend(escape(f"{'✓' if e['passed'] else '✗'} {e['action']} · {e['ms']} ms") for e in replay['events'])
         recovery = codex.get('recovery')
         if recovery:
-            proof.append(escape(f"AI 请求 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
+            proof.append(escape(f"AI 回合 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
             proof.extend(escape(item) for item in recovery.get('events', []))
+            agent = recovery.get('agent') or {}
+            if agent.get('records') or agent.get('diagnostics'):
+                proof.append(escape(f"联网接管及诊断 {agent.get('provider', '')} · {agent['attempts']} 次 · 本地片段回放 {agent['replays']} 次 · 原断言通过 {agent['restored']} 次"))
+                if agent.get('unknownUsage'):
+                    proof.append(escape(f"有 {agent['unknownUsage']} 次调用的 Token 用量未知"))
+                for diagnosis in agent.get('diagnostics', []):
+                    status = '已恢复' if diagnosis['status'] == 'recovered' else '保留失败'
+                    details_text = ['异常诊断', status, diagnosis.get('source'), diagnosis.get('step'), diagnosis['message'], diagnosis.get('skip')]
+                    if diagnosis.get('advice'):
+                        details_text.append('模型建议 ' + diagnosis['advice'])
+                    proof.append(escape(' · '.join(filter(None, details_text))))
+                    original = diagnosis.get('screenshot', '')
+                    if original != screenshot and re.fullmatch(r'evidence/failure-\d+\.png', original):
+                        proof.append(f'<a href="{escape(original)}">查看恢复前截图</a>')
+                for item in agent['records']:
+                    path = ' → '.join(step['action'] for step in item['actions'])
+                    tools = ' → '.join(t['tool'] + ('' if t['ok'] else '（未执行）') for t in item.get('tools', []))
+                    duration = f"{item.get('durationMs', 0) / 1000:.1f} 秒"
+                    proof.append(escape(' · '.join(filter(None, [item['goal'], item['status'], duration, tools or path, item.get('reason'), item.get('script')]))))
             if recovery.get('script'):
                 proof.append(escape('已补充恢复步骤 ' + recovery['script']))
         codex_trace = codex.get('file', '')
@@ -185,6 +204,8 @@ try:
         rows = []
         for page in recorded_pages:
             heading = f"{page.get('title', '')} · {page.get('elapsedMs', 0) / 1000:.2f} / {page.get('timeoutMs', 0) / 1000:g} 秒"
+            if page.get('pausedMs'):
+                heading += f" · 接管另计 {page['pausedMs'] / 1000:.2f} 秒"
             parts = [f'{name} {ms / 1000:.2f} 秒' for name, ms in page.get('commands', {}).items()]
             parts.extend(f"{step['label']} {step['elapsedMs'] / 1000:.2f} 秒" for step in page.get('steps', []))
             rows.append(f"<li>{escape(heading)}<div>{escape(' · '.join(parts))}</div></li>")

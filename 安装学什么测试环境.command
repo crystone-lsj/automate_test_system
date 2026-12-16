@@ -48,6 +48,9 @@ if [[ "$xcuitest_version" != 13.8.6 ]]; then
   "$appium" driver install xcuitest@13.8.6
 fi
 "$appium" driver doctor xcuitest
+if [[ -f "$project_dir/agent/provider.mjs" ]]; then
+  npm install --prefix "$tools_dir/codex" --no-save --package-lock=false --no-audit --no-fund @openai/codex-sdk@0.177.4 @openai/codex@0.177.4 || print -u2 'Codex SDK 未就绪，仍可使用 Responses 通道。'
+fi
 if [[ -f "$project_dir/locator/install-vision.zsh" ]]; then
   /bin/zsh "$project_dir/locator/install-vision.zsh" || print -u2 '视觉定位依赖未就绪，原生和 H5 定位仍可使用。可稍后运行 locator/install-vision.zsh 重试。'
 fi

@@ -1,6 +1,8 @@
 import { configurePermissions } from './adapters/ios-permissions.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createConnection } from 'node:net';
@@ -45,17 +47,44 @@ async function occupied(port) {
   });
 }
 
+// Terminal commands can inherit a different nvm default from the Finder launcher.
+// Resolve the engine against the installed Appium package before starting its local server.
+export async function appiumRuntime(tools, env = process.env) {
+  const entry = join(tools, 'node_modules/.bin/appium');
+  const load = createRequire(entry);
+  let engine, satisfies;
+  try {
+    engine = load('../appium/package.json').engines.node;
+    satisfies = load('semver').satisfies;
+  } catch (cause) {
+    throw new Error('本地 Appium 安装不完整，请运行「安装学什么测试环境.command」。', { cause });
+  }
+  if (!env.IOS_SMOKE_NODE && satisfies(process.version, engine)) return { binary: process.execPath, version: process.version, entry };
+  const helper = fileURLToPath(new URL('./本地环境.zsh', import.meta.url));
+  const {stdout} = await exec('/bin/zsh', ['-f', '-c',
+    `source "$1" && choose_test_node && "$node_bin" -p 'JSON.stringify({binary:process.execPath,version:process.version})'`,
+    'appium-runtime',helper], { env, timeout: 10000 }).catch(cause => {
+    throw new Error(`Appium 不支持当前 Node ${process.version} 或指定的 IOS_SMOKE_NODE。请安装 Node 24.15 以上的 24.x 或检查 IOS_SMOKE_NODE。`, {cause});
+  });
+  const selected = JSON.parse(stdout);
+  if (!satisfies(selected.version,engine)) throw Error(`Appium 需要 Node ${engine}，检测到 ${selected.version}`);
+  return {...selected,entry};
+}
+
 export function createDriver(tools, log = console.log) {
   let server, session, appiumLog = '';
   async function start({ deviceId, interactive = true, hybrid = true, onStage = () => {} }) {
     if (server || await occupied(14723) || await occupied(wdaPort)) throw new Error('Appium 或 WDA 端口正忙，请先结束旧会话或连接现有运行器。');
-    const appiumEnv = { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, HOME: process.env.HOME };
+    onStage('检查 Appium 运行环境');
+    const { binary, version, entry } = await appiumRuntime(tools);
+    if (binary !== process.execPath) log(`终端 Node ${process.version}，Appium 自动使用 Node ${version}`);
+    const appiumEnv = { PATH: `${dirname(binary)}:${process.env.PATH}`, HOME: process.env.HOME };
     for (const key of ['USER', 'TMPDIR', 'LANG', 'DEVELOPER_DIR', 'SHELL', 'LOGNAME', 'LC_ALL', 'SSH_AUTH_SOCK']) {
       if (process.env[key]) appiumEnv[key] = process.env[key];
     }
     appiumLog = '';
     onStage('Start Appium');
-    server = spawn(join(tools, 'node_modules/.bin/appium'), ['--address', '127.0.0.1', '--port', '14723', '--log-no-colors'], {
+    server = spawn(binary, [entry, '--address', '127.0.0.1', '--port', '14723', '--log-no-colors'], {
       env: { ...appiumEnv, APPIUM_HOME: join(tools, 'drivers') },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -65,7 +94,11 @@ export function createDriver(tools, log = console.log) {
       try {
         if ((await request('GET', '/status', null, 750)).ready) break;
       } catch (error) {
-        if (attempt >= 29 || server.exitCode !== null || !server.pid) throw error;
+        if (attempt >= 29 || server.exitCode !== null || !server.pid) {
+          const reason = appiumLog.match(/Node version must be at least [^\r\n]+|EADDRINUSE|MODULE_NOT_FOUND|EACCES|EPERM/)?.[0]
+            ?? error.cause?.code ?? error.name;
+          throw new Error(`Appium 启动失败（127.0.0.1:14723，Node ${version}，${reason}）`, { cause:error });
+        }
       }
       if (attempt >= 29) throw new Error('Appium 未能就绪');
       await delay(250);

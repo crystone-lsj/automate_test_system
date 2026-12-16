@@ -1,7 +1,7 @@
 import { request } from 'node:http';
 import { createInterface } from 'node:readline';
 
-const [socketPath, token] = process.argv.slice(2);
+const [socketPath, token, mode] = process.argv.slice(2);
 const pilotTools = [
   { name: 'observe', description: '读取当前页面和本用例当前允许的动作。', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'act', description: '执行 observe 返回的一项允许动作。每次执行后必须重新 observe。', inputSchema: {
@@ -28,7 +28,10 @@ function forward(name, args) {
 const standalone = !socketPath && !token;
 const api = standalone ? await import('./ios-mcp-server.mjs') : null;
 const client = api?.controller();
-const tools = standalone ? api.definitions : pilotTools;
+const tools = standalone ? api.definitions : mode === 'device' ? (await import('./agent/sdk-device.mjs')).deviceDefinitions : mode === 'proposal' ? pilotTools.map(tool => ({...tool,
+  description:tool.name === 'act' ? 'Propose one allowed action for the current revision. No device mutation. The runner will verify it independently.' : 'Return the current sanitized checkpoint and offered actions.',
+  annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},
+})) : pilotTools;
 const lines = createInterface({ input: process.stdin });
 const reply = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 for (const signal of ['SIGTERM','SIGINT']) process.once(signal, () => { lines.close(); process.stdin.destroy(); });

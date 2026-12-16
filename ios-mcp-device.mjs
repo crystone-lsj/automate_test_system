@@ -28,7 +28,9 @@ export function nativeElements(xml) {
 }
 
 // Self-contained script executed by Appium. Selection and click use the same DOM evaluation.
-function webSnapshot(command, target, expectedPage, expectedNode) {
+function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) {
+  const root = isolatedRoot ? document.getElementById(isolatedRoot) : document;
+  if (!root) return command === 'read' ? {page:'unavailable',nodes:[],blocked:true} : false;
   const shown = el => {
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
@@ -36,9 +38,10 @@ function webSnapshot(command, target, expectedPage, expectedNode) {
       s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
   };
   const page = location.pathname + location.hash.split('?')[0];
+  if (document.visibilityState === 'hidden') return command === 'read' ? { page, blocked:true, nodes:[] } : false;
   const clean = s => (s || '').replace(/\s+/g,' ').trim().slice(0,130);
   const controls = 'button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
-  const all = [...document.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
+  const all = [...root.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
     if (el.matches('input:not([type="search"]),textarea,script,style') || !shown(el)) return false;
     if (!el.matches(controls) && (el.childElementCount || el.closest(controls))) return false;
     return !!clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
@@ -49,7 +52,8 @@ function webSnapshot(command, target, expectedPage, expectedNode) {
     const role = el.getAttribute('role') || el.tagName.toLowerCase();
     const context = clean(el.closest('.lesson-card,.accessory-group__row,.pad-optional-card,.lesson-item,.optional-card')?.innerText);
     const hits = el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
-    return { role, label, context, x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
+    const dialog = !!el.closest('[role="dialog"],[aria-modal="true"],dialog[open],.van-dialog,.van-popup,.guide-modal,.guide-popup,.guide-mask,.school-popup');
+    return { role, label, context, dialog, x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
       clickable:el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.matches('input'),
       search:el.matches('input[type="search"]') && hits && !el.disabled && !el.readOnly };
   });
@@ -74,21 +78,30 @@ function webSnapshot(command, target, expectedPage, expectedNode) {
     el.scrollTop += (target === 'down' ? 1 : -1) * Math.round(el.clientHeight * 0.72);
     return { moved: before !== el.scrollTop, atTop: el.scrollTop <= 2, atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight-2 };
   }
-  return { page, title:document.title, nodes };
+  return { page, title:isolatedRoot ? 'Lab' : document.title, nodes };
 }
 
 const webScript = `return (${webSnapshot.toString()})(...arguments);`;
-export function deviceTools({ session, folder, caseRepo, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
-  let wdaId, snapshot, context = native, playerSeen = false;
+export function deviceTools({ session, folder, caseRepo, initialContext = native, isolatedRoot, agentOnly = false, remaining, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
+  let wdaId, snapshot, context = initialContext, playerSeen = false;
+  function budget(limit) {
+    if (!remaining) return limit;
+    const ms = Math.floor(Math.min(limit, remaining()));
+    if (ms < 100) throw Error('设备操作预算已用尽');
+    return ms;
+  }
   const begun = Date.now();
   const trace = join(folder, `mcp-${randomUUID()}.jsonl`);
   async function appium(method, route, body, timeout = 8000) {
-    try { return await call(method, `/session/${session}${route}`, body, timeout); }
+    try { return await call(method, `/session/${session}${route}`, body, budget(timeout)); }
     catch (error) { if (['TimeoutError','AbortError'].includes(error.name)) onTimeout(); throw error; }
   }
   async function wda(path, body) {
     const response = await wdaFetch(`http://127.0.0.1:${wdaPort}${path}`, { method:body?'POST':'GET',redirect:'error',
-      headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(7000) });
+      headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(budget(7000)) }).catch(error=>{
+      if (agentOnly && body) onTimeout();
+      throw error;
+    });
     const result = await response.json();
     if (!response.ok || result.value?.error) throw new Error(`WDA ${response.status} ${result.value?.error || '请求失败'}`);
     return result;
@@ -103,7 +116,8 @@ export function deviceTools({ session, folder, caseRepo, onTimeout = () => {}, c
     if (active.bundleId !== bundleId) throw new Error('请先启动「学什么」或解除系统弹窗。当前前台不属于本次测试。');
   };
   const source = () => direct('/source');
-  const web = (command, ...args) => appium('POST','/execute/sync',{script:webScript,args:[command,...args]},5500);
+  const web = (command, ...args) => appium('POST','/execute/sync',{script:webScript,
+    args:isolatedRoot ? [command,args[0]??null,args[1]??null,args[2]??null,isolatedRoot] : [command,...args]},5500);
   const views = async () => (await appium('POST','/execute/sync',{script:'mobile: getContexts',args:[{waitForWebviewMs:0}]}))
     .filter(v=>v.id?.startsWith('WEBVIEW') && (!v.bundleId || v.bundleId === bundleId))
     .map(v=>({id:v.id,title:redact(v.title),url:cleanUrl(v.url)}));
@@ -139,16 +153,17 @@ export function deviceTools({ session, folder, caseRepo, onTimeout = () => {}, c
     return progress(nativeElements(await source()));
   }
   async function observe(surface, filter = '') {
-    const state = surface === native ? {page:native, nodes:nativeElements(await source())} : await web('read');
+    const tree = surface === native ? await source() : undefined;
+    const state = surface === native ? {page:native, nodes:nativeElements(tree),blocked:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/.test(tree)} : await web('read');
     if (surface === native) {
       if (!progress(state.nodes) && state.nodes.some(n=>/专属探索|拍照上传|播放视频讲解/.test(n.label))) playerSeen=false;
     }
     const key = randomUUID().slice(0,12);
     snapshot={...state,key,surface};
     const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
-      ...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && !sensitive.test(el.label),...(el.search?{search:true}:{})}))
+      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && !sensitive.test(el.label),...(el.search?{search:true}:{})}))
       .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
-    return {surface,title:redact(state.title),page:state.page,total:elements.length,elements:elements.slice(0,100)};
+    return {surface,title:redact(state.title),page:state.page,blocked:state.blocked,total:elements.length,elements:agentOnly ? elements : elements.slice(0,100)};
   }
   async function perform(name, args) {
     if (name === 'launch_app') {
@@ -210,7 +225,9 @@ export function deviceTools({ session, folder, caseRepo, onTimeout = () => {}, c
     const search=name==='input_text';
     if (sensitive.test(el.label) || (search ? !el.search : !el.clickable)) throw new Error('该控件不允许此操作，请由业务用例处理。');
     if (view.surface === native) {
-      const fresh=nativeElements(await source());
+      const tree=await source();
+      if(agentOnly && /<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/.test(tree)) throw Error('当前界面已切换至受保护状态');
+      const fresh=nativeElements(tree);
       if (!fresh[index] || digest(fresh[index])!==digest(el)) throw new Error('控件已变化，请重新观察页面。');
       await direct('/wda/tap',{x:Math.round(el.x+el.width/2),y:Math.round(el.y+el.height/2)});
     } else {
@@ -229,6 +246,7 @@ export function deviceTools({ session, folder, caseRepo, onTimeout = () => {}, c
       const event={at:started-begun,tool:name,context:context===native?'native':'web',ok:!!result,ms:Date.now()-started,
         ...(result?.segment?{segment:result.segment}:{}), ...(result?.executed?{role:result.role,label:result.label}:{}), ...(result?.matched!==undefined?{matched:result.matched}:{}), ...(result?.durationSeconds?{currentSeconds:result.currentSeconds,durationSeconds:result.durationSeconds}:{})};
       await mkdir(folder,{recursive:true});
+      if (agentOnly) delete event.label;
       await appendFile(trace,JSON.stringify(event)+'\n',{mode:0o600});
     }
   }

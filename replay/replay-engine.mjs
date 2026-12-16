@@ -14,7 +14,7 @@ function compatible(trace, platform, id, plan, kind) {
 }
 
 // Plans are trusted case code. Paths are data: ordered actions, fixture keys, allowed routes and expected outcomes.
-export async function executeCase({ repo, platform, testCase, fixture, app, reset, offline, report, mode = 'auto' }) {
+export async function executeCase({ repo, platform, testCase, fixture, app, reset, offline, report, mode = 'auto', onStep = () => {} }) {
   const id = testCase.id;
   const store = traceStore(repo, platform, id);
   let plan = testCase.plan(app(), fixture);
@@ -52,6 +52,7 @@ export async function executeCase({ repo, platform, testCase, fixture, app, rese
     let index = 0;
     try {
       for (const step of plan) {
+        onStep({action:step.action,expected:step.expect,prior:log.events.filter(item=>item.passed).slice(-4).map(item=>item.action)});
         const saved = history?.steps[index];
         if (step.barrier && !barrier) {
           barrier = true;

@@ -11,6 +11,7 @@ const labels = { 'dismiss-guide': '关闭引导', 'dismiss-later': '暂不处理
 
 // Executed in the current WebView. Return only state flags and counts, never DOM content.
 export function inspectWeb(action, allowScroll, expected) {
+  if (document.visibilityState === 'hidden') return action ? false : {kind:'background', loading:true, actions:[]};
   const shown = el => {
     const box = el.getBoundingClientRect();
     const style = getComputedStyle(el);
@@ -171,8 +172,8 @@ export async function readRecoveryConfig(tools, env = process.env) {
   }
 }
 
-export async function createRecovery({ id, caseRepo, key, probe, remaining, localFirst = false, canUseModel = () => true, decide = chooseRecovery,
-  clock = () => performance.now(), model = defaultModel, baseUrl = officialBase }) {
+export async function createRecovery({ id, caseRepo, key, probe, remaining, takeover, localFirst = false, canUseModel = () => true, decide = chooseRecovery,
+  now = Date.now, clock = () => performance.now(), model = defaultModel, baseUrl = officialBase }) {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error('无效的用例编码');
   const dir = join(caseRepo, 'regressions', 'recovery');
   const file = join(dir, `${id}.json`);
@@ -212,9 +213,12 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, loca
     let sampleAt = 0;
     const stepId = hash(step);
     const pending = [];
+    const agent = !result && takeover?.checkpoint(step, {goal,scroll});
+    let triedLocal=false;
     return {
-      async stalled({ progress, tree, deadline = Infinity } = {}) {
+      async stalled({ progress, tree, deadline = Infinity, check } = {}) {
         if (finished) return;
+        if (Number.isFinite(deadline)) deadline=Date.now()+(deadline-now());
         if (!localFirst && disabled && !rules.length) { if (video || result) note('未启用 AI 且没有已保存的恢复规则'); return; }
         if (progress !== undefined && progress !== lastProgress) {
           lastProgress = progress;
@@ -225,10 +229,18 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, loca
         if (clock() - started < minimumIdle || clock() < sampleAt) return;
         const budget = () => Math.min(remaining(15_000), deadline - Date.now());
         if (budget() < 1200) return;
+        if (agent && triedLocal) {
+          finished=true;
+          return agent.recover({deadline,check});
+        }
         let state;
         try { state = result ? await resultProbe() : video ? await videoProbe() : await probe({ scroll, tree }); }
         catch (error) {
           if (error.webdriverError === 'invalid session id') throw error;
+          if (agent) {
+            finished=true;
+            return agent.recover({deadline,readOnly:true});
+          }
           note('AI 未介入，无法读取恢复所需的页面状态');
           finished = true;
           return;
@@ -240,6 +252,11 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, loca
           if (video) return action === 'open-lesson-video';
           return ['dismiss-guide', 'dismiss-later', 'scroll-up', 'scroll-list'].includes(action);
         });
+        if (agent && !actions.length) {
+          if (state.loading) return;
+          finished = true;
+          return agent.recover({deadline,check});
+        }
         if (!actions.length) { note(video ? 'AI 未介入，未找到与当前讲次、题号匹配的播放按钮' : 'AI 未介入，当前页面无可用的恢复动作'); started = clock(); previous = undefined; return; }
         const fingerprint = hash(JSON.stringify([state.surface, state.signature, actions]));
         if (fingerprint !== previous) { previous = fingerprint; sampleAt = clock() + 600; return; }
@@ -252,6 +269,11 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, loca
           ? ['dismiss-later', 'dismiss-guide'].find(a => actions.includes(a))
           : video && actions.includes('open-lesson-video') ? 'open-lesson-video' : undefined);
         const selected = saved?.action ?? local;
+        if (agent && !selected) {
+          if (state.loading) return;
+          finished=true;
+          return agent.recover({deadline,check});
+        }
         if (!selected && !canUseModel()) { note('本地回放未匹配安全动作，保持零模型调用'); return; }
         if (!selected && (calls >= maxCalls || disabled || available < 2200)) {
           note(`AI 未介入，${calls >= maxCalls ? '已达到本条用例请求上限' : disabled ? 'AI 不可用' : '剩余页面时间不足'}`);
@@ -278,16 +300,23 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, loca
         }
         if (!actions.includes(action) || budget() < 500) { events.push('没有可执行的恢复动作'); return; }
         const source = saved ? '本地脚本' : local ? '本地自愈' : 'AI';
-        if (!await state.execute(action)) { events.push(`${source}选择的控件已变化，取消操作`); return; }
+        if (!await state.execute(action)) {
+          events.push(`${source}选择的控件已变化，取消操作`);
+          return agent?.recover({deadline,check});
+        }
+        if (agent && selected && !video) {
+          // A guide may reveal a second obstacle. Let the caller recheck before escalation.
+          triedLocal=true;finished=false;started=clock();
+        }
         events.push(`${source}执行了「${labels[action]}」`);
         console.log(events.at(-1));
         if (!saved) pending.push({ when, step: stepId, surface: state.surface, goal, kind: state.kind, guide: state.guideType, action });
         return true;
       },
-      passed() { for (const rule of pending) learned.set(rule.when, rule); },
+      passed() { agent?.passed(); for (const rule of pending) learned.set(rule.when, rule); },
     };
   }
-  return { checkpoint, async finish(passed) {
+  return { checkpoint, exception:takeover?.exception, async finish(passed) {
     let script;
     if (passed && writable && learned.size) {
       const temp = `${file}.${randomUUID()}.tmp`;
@@ -300,6 +329,7 @@ export async function createRecovery({ id, caseRepo, key, probe, remaining, loca
         console.log(`恢复动作已写入 ${script}`);
       } catch { events.push('保存恢复脚本失败，请检查用例仓库写入权限'); }
     }
-    return { calls, tokens, events, script, model, configured: Boolean(key) };
+    const agent = await takeover?.finish();
+    return { calls:calls+(agent?.calls??0), tokens:tokens+(agent?.tokens??0), events, script, model, configured: Boolean(key), agent };
   } };
 }

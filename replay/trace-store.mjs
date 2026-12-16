@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path';
 export function traceStore(repo, platform, id) {
   if (!['ios', 'android', 'harmony'].includes(platform) || !/^[a-z0-9_-]{1,80}$/i.test(id)) throw Error('轨迹标识无效');
   function path(kind) {
-    if (!['candidates', 'verified', 'fragments', 'disabled'].includes(kind)) throw Error('未知轨迹目录');
+    if (!['candidates', 'verified', 'fragments', 'disabled', 'agent'].includes(kind)) throw Error('未知轨迹目录');
     return join('regressions', kind, platform, `${id}.json`);
   }
   async function read(kind) {

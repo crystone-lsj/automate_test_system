@@ -1,13 +1,9 @@
-import { promisify } from 'node:util';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const exec = promisify(execFile);
-const sdkLocation = new URL('./.ios-smoke-tools/codex/node_modules/@openai/codex-sdk/dist/index.js', import.meta.url);
 const serverSource = fileURLToPath(new URL('./ios-codex-mcp.mjs', import.meta.url));
 const caseId = 'hw-01';
 const searchActions = new Set(['wait-learning', 'scroll-top', 'scroll-down', 'expand-lesson', 'enter-course', 'use-fallback-course']);
@@ -16,20 +12,7 @@ const requiredSteps = ['check-startup', 'open-learning', 'enter-exercise', 'open
 const maxActions = 100;
 const blocked = message => Object.assign(new Error(message), { code: 'IOS_CODEX_BLOCKED' });
 
-export async function loadCodex() {
-  const binary = process.env.IOS_CODEX_BIN || 'codex';
-  const { Codex } = await import(sdkLocation).catch(() => {
-    throw blocked('请先运行「安装学什么测试环境.command」，安装 Codex SDK。');
-  });
-  try {
-    await exec(binary, ['login', 'status'], { timeout: 8000 });
-  } catch (error) {
-    if (error.code === 'ENOENT') throw blocked('找不到 Codex CLI，请安装并在终端运行 codex login。');
-    if (/not logged in/i.test(`${error.stdout ?? ''}\n${error.stderr ?? ''}`)) throw blocked('Codex CLI 未登录。请在终端运行 codex login 后再执行。');
-    throw blocked('无法确认 Codex CLI 登录状态，请在终端运行 codex login status。');
-  }
-  return Codex;
-}
+export { loadCodex } from './agent/sdk-runtime.mjs';
 
 const scriptFolder = (repo, kind) => join(repo, 'regressions', kind);
 const scriptName = `${caseId}.json`;
