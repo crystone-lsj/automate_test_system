@@ -71,14 +71,14 @@ for(const scenario of ['hidden','left-player','different-clock'])test(`original 
     device:{uncertain:()=>false,context:()=> 'NATIVE_APP',session:()=> 'mock',tools:()=>({invoke:async()=>({surface:'NATIVE_APP',elements:[],total:0})})}});
   const frames=[player('02:42'),player('02:43')];let tapped=false;
   const page=createAfterClassHomework({now:timing.now,setStage(){},
-    locator:{exception:(error,opts)=>recovery.exception(error,{...opts,capture:async()=>{events.push('capture');}})},
+    locator:{note:()=>{}},
     request:async()=>frames.shift()??(tapped?player(scenario==='different-clock'?'00:01':'02:43'):app+(scenario==='left-player'?xml('Button','拍照上传'):'')),
     mobile:async cmd=>{lease.assertOwner();events.push(cmd);tapped=true;}});
   if(scenario==='hidden') await page.playVideo({timeoutSeconds:10});
   else await assert.rejects(page.playVideo({timeoutSeconds:10}),/视频到片尾后/);
   const report=await recovery.finish(scenario==='hidden');
-  assert.equal(report.calls,0);assert.equal(report.agent.diagnostics[0].status,scenario==='hidden'?'recovered':'failed');
-  assert.deepEqual(events,scenario==='left-player'?['capture']:['capture','tap']);
+  assert.equal(report.calls,0);assert.equal(report.agent.records.length,0);
+  assert.deepEqual(events,scenario==='left-player'?[]:['tap']);
 });
 
 test('locked devices are reported explicitly without starting diagnosis tools',async t=>{

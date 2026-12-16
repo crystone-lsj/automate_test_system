@@ -1,3 +1,4 @@
+import { faultRuntime } from '../../agent/fault-runtime.mjs';
 import { createPageTiming } from '../../ios-page-timing.mjs';
 import { runnerRecovery } from '../../agent/runner-recovery.mjs';
 import { execFile } from 'node:child_process';
@@ -115,8 +116,10 @@ try {
       const recovery=await runnerRecovery({id,caseRepo:source,config:{...cfg,mode:sdk?'sdk':'responses'},offline,
         lease,timing,request:req,device:{session:()=>session,context:()=>context,folder,uncertain:()=>uncertain,timeout:()=>{uncertain=true;}},
         info:()=>({currentPage:'learning',previousPage:'home',origin:'script'})});
-      const page=createAfterClassHomework({now:timing.now,beginPage:timing.begin,request:req,nativeRequest,locator:{resolve:resolveTarget,note:console.log},setStage(){},
-        mobile:(name,args,t)=>req('POST','/execute/sync',{script:`mobile: ${name}`,args:[args]},t),checkpoint:recovery.checkpoint});
+      const runtime=faultRuntime({request:req,nativeRequest,recovery:()=>recovery,
+        mobile:(name,args,t)=>req('POST','/execute/sync',{script:`mobile: ${name}`,args:[args]},t)});
+      const page=runtime.instrument(createAfterClassHomework({...runtime,now:timing.now,beginPage:timing.begin,
+        locator:{resolve:resolveTarget,note:console.log},setStage(){}}));
       if(offline && !replayFrom)await launch();
       const learning=await page.openLearning();
       await js(overlay.slice(0,overlay.indexOf("show('欢迎体验"))+(sdk?

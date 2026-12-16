@@ -1,36 +1,52 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { deviceTools } from '../ios-mcp-device.mjs';
+import { deviceTools, orderTab } from '../ios-mcp-device.mjs';
 import { deviceChannel, sensitive } from './sdk-device.mjs';
 import { digest, safeScreen } from './device.mjs';
 
 const native = 'NATIVE_APP';
 const reads = new Set(['get_native_elements','get_web_elements']);
 const mutations = new Set(['click_element','input_text','scroll_page','go_back','get_playback_progress']);
-const protectedText = /相机|拍照|上传照片|重拍|提交作业|作业提交|付款码|收货地址|选择学生|切换学生|密码|验证码|登录|隐私协议|授权|支付|付款|绑定手机|正在上传|正在批改|判题中|确认提交|未能识别到题目|选择学员|切换学员|password|sign in|checkout/i;
+const protectedText = /微信支付|支付宝支付|立即支付订单|确认订单|确认支付|支付密码|去结算|银行卡|签订合同|相机|拍照|上传照片|重拍|提交作业|作业提交|付款码|收货地址|选择学生|切换学生|密码|验证码|登录|隐私协议|授权|绑定手机|正在上传|正在批改|判题中|确认提交|未能识别到题目|选择学员|切换学员|password|sign in|checkout/i;
 const key = el => digest([el.role,el.label,el.context,!!el.dialog]);
 const hash = value => typeof value==='string' && /^[a-f0-9]{24}$/.test(value);
 const replayable = s => s && hash(s.before) && hash(s.after) && s.before!==s.after && ['web','native'].includes(s.surface) &&
-  (s.action==='click_element' && hash(s.target) || s.action==='scroll_page' && ['down','up'].includes(s.direction) || s.action==='go_back');
+  (s.action==='switch_context' && hash(s.target) && ['native','web'].includes(s.to) || s.action==='click_element' && hash(s.target) || s.action==='scroll_page' && ['down','up'].includes(s.direction) || s.action==='go_back');
 const goals = {
   'clear-overlay':'Dismiss only the obstructing informational overlay. Stop immediately when the dialog is gone. Do not click the underlying navigation target.',
   learning:'Restore the 学习 page.', courses:'Restore the 全部课程 page.', profile:'Restore the 我的 page without changing accounts.',
   'find-list-item':'Reveal the obstructed course list. Do not choose a course or lesson.',
+  fault:'Recover the failed UI observation using reversible navigation, scrolling or dismissal. Stop immediately when goalReached is true. Never perform the underlying business action.',
   navigation:'Remove a reversible obstruction from the current page. Do not guess the next business action.'
 };
 
 // Borrow the runner's live driver. Neither the model nor a saved trace owns the session.
 export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertain,timeout,tools=deviceTools,settle=()=>delay(240)}) {
-  return ({goal,budget,record,scroll=false,contextInfo={}}) => {
+  return ({goal,budget,record,scroll=false,contextInfo={},faultLabel,verifyAction,route,terms=[],onBranch,maxActions=12}) => {
     const initial=context() || native;
     const api=tools({session:session(),initialContext:initial,folder,agentOnly:true,remaining:budget,onTimeout:timeout});
     let current=initial, snapshot, stopped=false, mutated=false, complete=false, reusable=true, previous, repeats=0;
     const path=[];
+    const explored=new Set();
+    const rootLabels=new Set();
+    const branches=new Set();
+    const exploring=Boolean(faultLabel && terms.length && !route);
+    const edge=(signature,target)=>`${signature}:${target}`;
+    const canExplore=el=>el.clickable && /^(Button|Link|Tab|Cell|StaticText|button|a|tab|div)$/.test(el.role)
+      && !/编辑|操作订单|清除|开通|领取|申请|分享|转发|添加|解绑|切换账号|更改|取消预约|移除|删除|退课|退班|转班|取消报名|签约|subscribe|remove|purchase|place order|erase|transfer|logout/i.test(el.label);
+
     const overlay=goal==='clear-overlay';
+    if (route && (initial!==native || sensitive.test(route.button) || !/^[\p{Script=Han}]{2,12}$/u.test(route.button) ||
+        !/^[\p{Script=Han}]{2,16}$/u.test(route.destination))) throw Error('untrusted navigation');
+    let task=route?`The host verified the empty state independently. Test one reversible navigation. Read native controls and click the unique Button labeled ${route.button} once to reach ${route.destination}. Do not tap the selected tab or a StaticText. The host will check the destination. Stop after the tap.`:goals[goal]??goals.navigation;
+    if(exploring)task=goals.fault+` Explore the unexpected screen as a graph of reversible navigation. Follow safe buttons and links related to the regression topics ${JSON.stringify(terms.slice(0,40))}. Read each destination, continue through its safe entries, backtrack from a dead end, then try a different unvisited entry. Do not repeat an edge. The host separately records new relevant destinations. Keep trying to restore the original check. Stop on goalReached or if no safe route remains.`;
     // Only stable plan identifiers belong in the prompt, never fixture values, raw labels or URLs.
     const code=value=>typeof value==='string' && /^[a-z][a-z-]{0,60}$/.test(value)?value:undefined;
     const prior=Array.isArray(contextInfo.recentSteps)?contextInfo.recentSteps.slice(-4).map(code).filter(Boolean):[];
     const plan={page:code(contextInfo.currentPage),previous:code(contextInfo.previousPage),step:code(contextInfo.activeStep),
       expected:code(contextInfo.expected),origin:code(contextInfo.origin),prior};
+    // A short static wait description is useful to the model. Do not send exception text or fixture values.
+    if (faultLabel)plan.failedObservation=/^[\p{Script=Han}「」 ，、]{1,56}$/u.test(faultLabel) ? faultLabel :
+      /^[a-zA-Z.]{1,60}$/.test(faultLabel)?faultLabel:'Restore the current page for the original UI check';
     const guard=()=>{
       if (uncertain() || stopped || budget()<150) throw Error('device unavailable');
     };
@@ -43,44 +59,128 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       const dialog=data.elements.filter(e=>e.dialog);
       let elements=dialog.length?dialog:data.elements;
       if (data.blocked || ['protected','loading'].includes(screen.kind) || elements.some(e=>protectedText.test(e.label))) throw Error('protected screen');
-      if (overlay && !dialog.length) elements=[];
+      const orders=elements.some(e=>/^(我的订单|待付款|待支付)$/.test(e.label));
+      if (!orders && elements.some(e=>/支付|付款/.test(e.label)))throw Error('protected payment surface');
+      if (overlay && !dialog.length && !exploring) elements=[];
       // Only present controls and dialog text. Never forward the full page, card content or user-entered values.
       elements=elements.filter(e=>e.dialog || e.clickable || e.search).map(e=>{
-        const forbidden=sensitive.test(`${e.label} ${e.context??''}`) || /\d{6,}|切换账号|学生管理|学员管理/.test(e.label);
+        const tab=orders && orderTab(e.label) && !e.dialog && !e.context;
+        const forbidden=(!tab && sensitive.test(`${e.label} ${e.context??''}`)) || /\d{6,}|切换账号|学生管理|学员管理/.test(e.label);
         return {...e,clickable:e.clickable&&!forbidden,search:!!e.search&&!forbidden};
       });
+      if(exploring)elements=elements.map(e=>({...e,clickable:canExplore(e) &&
+        !(e.role==='StaticText' && elements.some(other=>other.role==='Button' && other.label===e.label))}));
+      if(route) {
+        const matches=elements.filter(e=>e.role==='Button' && e.label===route.button && e.clickable && !e.dialog);
+        elements=elements.map(e=>({...e,clickable:matches.length===1 && matches[0]===e,search:false}));
+      }
       const kind=isNative?'native':'web';
       const signature=digest([kind,data.page,elements.map(e=>[key(e),e.clickable,e.search])]);
-      return {elements,signature,kind,dialog:!!dialog.length,surface:data.surface};
+      // Include read-only titles in the local oracle even when they are not clickable.
+      const markers=data.elements.filter(e=>!e.dialog && e.label && !sensitive.test(e.label));
+      return {elements,markers,signature,kind,dialog:!!dialog.length,surface:data.surface};
+    }
+    // Store a URL-path fingerprint only. WebView handles are private to a session.
+    const viewKey=view=>digest(['web',view.url?.split(/[?#]/)[0]]);
+    const nativeKey=digest(['native']);
+    async function changeContext(id,source,saved) {
+      guard();
+      if(route || record.actions.length>=maxActions)throw Error('context change unavailable');
+      let target=nativeKey;
+      if(saved)target=saved.target;
+      if(target!==nativeKey || (!saved && id!==native)) {
+        const {webviews}=await api.invoke('get_webviews');
+        const view=saved?webviews.find(v=>viewKey(v)===target):webviews.find(v=>v.id===id);
+        if(!view?.url || webviews.filter(v=>viewKey(v)===viewKey(view)).length!==1)throw Error('ambiguous WebView');
+        target=viewKey(view);id=view.id;
+      } else id=native;
+      if(current===id)return {context:current};
+      const before=await observe(current);
+      if(saved && before.signature!==saved.before)return;
+      try {current=(await api.invoke('switch_context',{id})).context;}
+      catch(error){stopped=true;timeout();throw error;}
+      const after=await observe(current);
+      record.actions.push({action:'switch_context',source,changed:before.signature!==after.signature});
+      const step={action:'switch_context',surface:before.kind,to:after.kind,target,before:before.signature,after:after.signature};
+      if(path.length && path.at(-1).after!==step.before || !replayable(step))reusable=false;
+      const ancestor=path.findIndex(s=>s.before===step.after);
+      if(ancestor>=0)path.splice(ancestor);else path.push(step);
+      return {context:current};
     }
     async function act(name,args,surface,expected,target,source) {
       const before=await observe(surface);
-      if (before.signature!==expected || complete || (overlay && !before.dialog)) throw Error('stale screen');
+      if (before.signature!==expected || complete || (overlay && !exploring && !before.dialog)) throw Error('stale screen');
+      if(exploring && !record.actions.length)for(const e of before.markers)rootLabels.add(key(e));
+      if(exploring && source==='sdk' && target && explored.has(edge(expected,target)))throw Error('already visited');
       if (target) {
         const matches=before.elements.filter(e=>key(e)===target && (name==='input_text'?e.search:e.clickable));
         if (matches.length!==1) throw Error('ambiguous target');
         args={...args,id:matches[0].id};
       }
+      if (route && (name!=='click_element' || !target || mutated)) throw Error('invalid navigation');
       if (before.dialog && name!=='click_element') throw Error('dialog only');
       guard();
+      if(record.actions.length>=maxActions)throw Error('operation limit');
+      if(target)explored.add(edge(expected,target));
       mutated=true;
       let result;
       try { result=await api.invoke(name,args); }
       catch (error) { stopped=true;timeout();throw error; }
       const entry={action:name,source,changed:false};record.actions.push(entry);
       await settle();
-      const after=await observe(surface);
+      if (route) {
+        // Use a stable destination proof, never the dynamic list of products or a WebView id.
+        entry.target=route.button;
+        const until=Date.now()+Math.min(10000,budget());
+        do {
+          guard();
+          if (await verifyAction()) {
+            complete=true;entry.changed=true;
+            path.push({action:name,surface:before.kind,before:before.signature,target,after:digest(['destination',route.destination])});
+            return {...result,goalReached:true};
+          }
+          await delay(350);
+        } while(Date.now()<until);
+        reusable=false;stopped=true;
+        return result;
+      }
+      let after;
+      try {after=await observe(surface);}
+      catch (error) {reusable=false;stopped=true;throw error;}
       entry.changed=before.signature!==after.signature;
       complete=overlay && !after.dialog;
+      if (verifyAction && current===initial && surface===initial && !stopped && !uncertain()) {
+        complete=await verifyAction();
+      }
       const step={action:name,surface:before.kind,before:before.signature,after:after.signature,
         ...(target?{target}:{}),...(name==='scroll_page'?{direction:args.direction}:{})};
-      if (!replayable(step) || current!==initial || surface!==initial || path.length && path.at(-1).after!==step.before) reusable=false;
-      path.push(step);
+      if (surface!==current || (path.length && path.at(-1).after!==step.before)) reusable=false;
+      if (entry.changed) {
+        // A return to an ancestor closes a detour. Exclude it from the repair.
+        const ancestor=path.findIndex(s=>s.before===step.after);
+        if(ancestor>=0)path.splice(ancestor);
+        else if(replayable(step))path.push(step);
+        else reusable=false;
+      }
+      if (exploring && source==='sdk' && reusable && !complete && path.length && entry.changed &&
+          !after.dialog && name==='click_element' && !branches.has(after.signature)) {
+        const novel=after.markers.filter(e=>!rootLabels.has(key(e)) && !before.markers.some(old=>key(old)===key(e)));
+        const topic=terms.find(word=>novel.some(e=>e.label.includes(word)));
+        const marker=topic && novel.find(e=>e.label.includes(topic));
+        if(marker) {
+          await settle();
+          const stable=await observe(surface);
+          if (stable.signature===after.signature && stable.markers.some(e=>key(e)===key(marker))) {
+            branches.add(after.signature);
+            await onBranch?.([...path],{type:'marker',topic,marker:key(marker)});
+          }
+        }
+      }
       const fingerprint=digest(step);
       repeats=entry.changed?0:previous===fingerprint?repeats+1:1;
       previous=fingerprint;
       if (repeats>=2) stopped=true;
-      return result;
+      return complete?{...result,goalReached:true}:result;
     }
     async function invoke(name,args={}) {
       guard();
@@ -90,7 +190,11 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
         const end=Date.now()+(name==='wait_for_element'?Math.min(args.timeoutMs??5000,budget()):0);
         do {
           const view=await observe(surface);
-          const elements=view.elements.map(({context,...e})=>e).filter(e=>!args.filter || e.label.includes(args.filter));
+          const elements=view.elements.filter(el=>!args.filter || el.label.includes(args.filter)).map(el=>{
+            const {context,...item}=el;
+            if(exploring && explored.has(edge(view.signature,key(el))))item.clickable=false;
+            return item;
+          });
           if (reads.has(name)) {
             snapshot=view;
             return {surface,total:elements.length,elements};
@@ -101,6 +205,7 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
         } while (true);
       }
       if (name==='switch_context') {
+        if(exploring)return changeContext(args.id,'sdk');
         let result;
         try {result=await api.invoke(name,args);}
         catch (error) {stopped=true;timeout();throw error;}
@@ -119,14 +224,42 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
       return act(name,args,surface,view.signature,el && key(el),'sdk');
     }
     const authorize=(name,args)=>!uncertain() && !stopped && budget()>=150 && (!complete || !mutations.has(name)) &&
-      (!overlay || ['get_device_info','get_web_elements','get_screenshot','click_element','verify_step','wait_for_element'].includes(name) && !args.native) &&
+      (!route || (!mutated && ['get_device_info','get_native_elements','click_element'].includes(name))) &&
+      (!faultLabel || name!=='input_text') &&
+      (!overlay || exploring || ['get_device_info','get_web_elements','get_screenshot','click_element','verify_step','wait_for_element'].includes(name) && !args.native) &&
       (name!=='scroll_page' || scroll) && (name!=='get_playback_progress' || goal==='lesson-video');
-    const device=deviceChannel({invoke,initialContext:initial,info:info(),authorize});
+    const device=deviceChannel({invoke,initialContext:initial,info:info(),authorize,maxActions,maxCalls:Math.max(24,maxActions*4)});
+    // If a model ends its turn on a safe, unfinished branch, continue the search
+    // locally. Only navigate through unique links/buttons. No blind coordinate taps.
+    async function continueSearch() {
+      if(!exploring || stopped || complete || current!==initial || !reusable)return;
+      const back=/^(返回|后退|Back|icon[ ._]back|上一步)$/i;
+      while(!complete && !stopped && !uncertain() && budget()>2500 && record.actions.length<maxActions) {
+        const data=await device.call(initial===native?'get_native_elements':'get_web_elements');
+        if(!data.elements || !snapshot)return;
+        const candidates=data.elements.filter(e=>e.clickable && /^(Button|Link|Tab|button|a|tab)$/.test(e.role) &&
+          data.elements.filter(other=>other.clickable && other.label===e.label).length===1);
+        const preferred=candidates.filter(e=>!back.test(e.label) && (snapshot.dialog?
+          /^(关闭|跳过|稍后再说|知道了|我知道了|下一步|继续了解)$/.test(e.label):
+          terms.some(t=>e.label.includes(t)) || /^(查看|打开|进入|展开|更多|浏览|了解|下一页|全部|前往)/.test(e.label)));
+        const target=preferred[0] ?? (path.length?candidates.find(e=>back.test(e.label)):null);
+        if(!target)return;
+        const count=record.actions.length;
+        const result=await device.call('click_element',{id:target.id});
+        if(record.actions.length>count)record.actions.at(-1).source='local-search';
+        if(result.error || !reusable)return;
+      }
+    }
     return {
-      device,
-      prompt:`Original script context (for reference only): ${JSON.stringify(plan)}. ${goals[goal]??goals.navigation} Start with ${initial===native?'get_native_elements':'get_web_elements'}({}). ${overlay?'Only the dialog is visible to you. An empty list means the dialog is gone.':''} Never select a student, login, take photos, or interact with submissions. Stop after at most 5 changes.`,
+      device,continueSearch,
+      prompt:`Original script context (for reference only): ${JSON.stringify(plan)}. ${task} Start with ${initial===native?'get_native_elements':'get_web_elements'}({}). ${overlay&&!exploring?'Only the dialog is visible to you. An empty list means the dialog is gone.':''} Never select a student, login, take photos, or interact with submissions. Stop after at most ${maxActions} changes.`,
       changed:()=>mutated,
       steps:()=>reusable&&!stopped?path:[],
+      async confirms(expect) {
+        if (expect.type==='destination')return Boolean(route && digest(['destination',route.destination])===expect.destination && await verifyAction());
+        const view=await observe(current);
+        return expect.type==='marker' && view.signature===path.at(-1)?.after && view.markers.some(e=>key(e)===expect.marker && e.label.includes(expect.topic));
+      },
       async restore() {
         if (current!==initial && !uncertain()) {
           try {await api.invoke('switch_context',{id:initial});current=initial;}
@@ -135,15 +268,17 @@ export function sdkRecoveryDevice({session,context,folder,info=()=>({}),uncertai
         if (uncertain()) throw Error('session uncertain');
       },
       async replay(steps) {
-        if (!Array.isArray(steps) || !steps.length || steps.length>5 || !steps.every(replayable)) return false;
-        if (steps.some((s,i)=>s.surface!==(initial===native?'native':'web') || !authorize(s.action,{}) ||
+        if (!Array.isArray(steps) || !steps.length || steps.length>maxActions || !steps.every(replayable)) return false;
+        if (steps.some((s,i)=>s.surface!==(i?(steps[i-1].to??steps[i-1].surface):(initial===native?'native':'web')) || !authorize(s.action,{}) ||
           i>0 && steps[i-1].after!==s.before)) return false;
         for (const step of steps) {
           const {action,direction,target,before,after}=step;
           if (!authorize(action,{})) return false;
           if (!path.length && (await observe(initial)).signature!==before) return false;
-          await act(action,direction?{direction}:{},initial,before,action==='click_element'?target:undefined,'replay');
-          if (path.at(-1).after!==after) return false;
+          if(action==='switch_context') {
+            if(!await changeContext(null,'replay',step))return false;
+          } else await act(action,direction?{direction}:{},current,before,action==='click_element'?target:undefined,'replay');
+          if (path.at(-1)?.after!==after) return false;
         }
         return true;
       }

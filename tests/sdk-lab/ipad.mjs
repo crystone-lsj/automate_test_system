@@ -9,7 +9,7 @@ import { bundleId,createDriver,request,wiredDevices } from '../../ios-device-ses
 import { deviceTools } from '../../ios-mcp-device.mjs';
 
 // A temporary isolated WebView region. The SDK never sees the host page's nodes or URLs.
-export async function prepare({folder,labels,target,complete,heading,onStage=()=>{}}) {
+export async function prepare({folder,labels,target,complete,heading,onStage=()=>{},navigationLab=false}) {
   onStage('识别 USB iPad');
   const devices=await wiredDevices();
   assert.equal(devices.length,1,'需要唯一一台 USB iPad');
@@ -72,6 +72,7 @@ export async function prepare({folder,labels,target,complete,heading,onStage=()=
       }
       document.body.append(region);
     `,labels,target,complete,heading);
+    if(navigationLab) return {close,js,webview,session,root};
     await select('NATIVE_APP');
     console.log('iPad 临时测试区已挂载');
     const labText = new Set([heading,...labels,complete,'目标不匹配']);

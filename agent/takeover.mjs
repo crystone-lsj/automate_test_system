@@ -12,23 +12,28 @@ const term = reason => Object.assign(Error(reason),{safe:true});
 // A takeover runs within the original awaited checkpoint. The model may operate the borrowed device,
 // but only the original script's passed() callback can certify and persist a recovery.
 export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),remaining,clock=Date.now,
-  sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
+  suite='ios',learning,failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
   const report={provider:config.mode??'responses',attempts:0,calls:0,tokens:0,unknownUsage:0,restored:0,replays:0,records:[]};
   const sdkMode=['sdk','auto'].includes(config.mode);
   const sdkMs=Math.min(180000,Math.max(5000,Number(config.sdkMs)||90000));
+  if(learning)report.learning=learning.changes;
   const denied=new Set();
   let saving=Promise.resolve();
   let offline=false;
-  async function runDevice({goal,scroll,record,check,note,steps}) {
+  async function runDevice({goal,scroll,record,check,note,steps,faultLabel,route,anchor}) {
     const end=clock()+sdkMs;
     const budget=()=>end-clock();
-    const host=sdkDevice({goal,budget,record,scroll,contextInfo:info()});
+    const discovered=[];
+    const host=sdkDevice({goal,budget,record,scroll,contextInfo:info(),faultLabel,route,
+      terms:learning?.terms,onBranch:(path,expect)=>discovered.push({path,expect}),
+      verifyAction:faultLabel?check:undefined});
     let sdk;
     try {
       if (steps && await host.replay(steps)) {
+        if(!host.changed())throw term('没有可验证的设备操作');
         report.replays++;
         log(`[智能接管] ${id} 已回放 MCP 操作片段`);
-        return {replay:true};
+        return {replay:true,path:host.steps()};
       }
       if (host.changed()) throw term('回放后页面不符，停止操作并交还原脚本');
       if (!sdkMode) return;
@@ -58,8 +63,21 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       if (Number.isSafeInteger(turn.tokens) && turn.tokens>=0) {report.tokens+=turn.tokens;record.tokens+=turn.tokens;}
       else report.unknownUsage++;
       record.probe=turn.verified;
-      if (!record.actions.length) throw term('SDK 未执行设备动作，继续原脚本检查');
-      return {replay:false,path:host.steps()};
+      if(!turn.verified && !uncertain() && budget()>2500 && host.continueSearch) {
+        await host.continueSearch();
+        record.probe=check?Boolean(await check()):false;
+      }
+      if (!host.changed() || !record.actions.length) throw term('SDK 未执行设备动作，继续原脚本检查');
+      const path=host.steps();
+      if(anchor && learning && !uncertain()) {
+        const prefix=(a,b)=>a.length<=b.length && a.every((step,i)=>digest(step)===digest(b[i]));
+        for(const item of discovered) {
+          if(record.probe && prefix(item.path,path))continue;
+          if(discovered.some(other=>other.path.length>item.path.length && prefix(item.path,other.path)))continue;
+          await learning.branch(anchor,item.path,item.expect);
+        }
+      }
+      return {replay:false,path};
     } finally {
       host.device.close();
       record.tools=host.device.events;
@@ -68,9 +86,10 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
   }
 
   function checkpoint(label, options={}) {
-    const goal=recoveryGoal(label,options.goal);
-    const stepId=digest([id,goal,label]);
-    const storage=traceStore(caseRepo,'ios',`${id}-${stepId}`);
+    const goal=options.automatic?options.goal:recoveryGoal(label,options.goal);
+    const owner=options.automatic?'fault':id;
+    const stepId=digest([owner,goal,options.scope??label]);
+    const storage=traceStore(caseRepo,'ios',`${owner}-${stepId}`);
     let pending,used=false;
     return {
       async recover({deadline=Infinity,check,readOnly=false}={}) {
@@ -96,14 +115,15 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
             if (readOnly || state.summary.kind==='unconfirmed') throw term('前一条命令状态不确定，已通过 WDA 只读复核，不追加点击');
             let saved;
             try {saved=await storage.read('agent');} catch {note('历史恢复片段损坏，已跳过');}
-            const compatible=saved?.caseId===id && saved.stepId===stepId;
+            const compatible=saved?.caseId===owner && saved.stepId===stepId;
             let replay = compatible && saved.version===1 && valid(saved.steps) && saved.steps[0].before===state.signature;
             const generic=compatible && saved.version===2 && saved.goal===goal;
             if (['protected','loading'].includes(state.summary.kind)) throw term('受保护页面或加载中，不执行接管');
             if (sdkDevice && sdkMode && !replay && !generic && !state.summary.actions.length && state.summary.kind==='navigation' && goal==='clear-overlay') throw term('遮挡已消失，交还原脚本核对');
             if (sdkDevice && !replay && (generic || sdkMode)) {
               const borrowedAt=clock();
-              const result=await pause(()=>runDevice({goal,scroll:!!options.scroll,record,check,note,steps:generic?saved.steps:undefined}));
+              const execute=()=>runDevice({goal,scroll:!!options.scroll,record,check,note,steps:generic?saved.steps:undefined,faultLabel:options.automatic?label:undefined,route:options.route,anchor:options.anchor});
+              const result=await (options.automatic?execute():pause(execute));
               borrowed=clock()-borrowedAt;
               if (result) {
                 record.status='awaiting-assertion';
@@ -196,9 +216,14 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         const {record,path,replay,version=1}=pending;pending=undefined;
         record.status='verified';report.restored++;
         log('[智能接管] 原步骤断言通过');
+        if (version===2 && path.length && learning && options.anchor) {
+          saving=saving.then(()=>options.route?
+            learning.branch(options.anchor,path,{type:'destination',topic:options.route.destination,destination:digest(['destination',options.route.destination])}):
+            learning.patch(options.anchor,path)).catch(()=>{record.reason='写入学习路径失败';});
+        }
         if (!path.length || replay) return;
         saving=saving.then(async()=>{
-          record.script=await storage.write('agent',{version,caseId:id,stepId,goal,steps:path});
+          record.script=await storage.write('agent',{version,caseId:owner,stepId,goal,steps:path});
           log(`[智能接管] 已保存恢复片段 ${record.script}`);
         }).catch(()=>{record.reason='无法保存恢复片段';});
       },
@@ -224,8 +249,106 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       offline=true;report.unknownUsage++;item.skip='模型诊断超时或不可用，保留原始失败';
     } finally {await client.close().catch(()=>{});}
   }
-  const exception=exceptionHandler({report,lease,observe,info,clock,pause,checkpoint,diagnose,uncertain,log});
-  return {checkpoint,exception,async finish(){
+  // Execute a declarative step at its original observation, with no network fallback.
+  // A stale starting page is a miss. After the first mutation, never try another path.
+  async function applyLearned({signature,label,check,route,branch}) {
+    const candidates=branch?[branch]:learning?.patches(signature)??[];
+    if(!candidates.length || lease.busy() || uncertain() || !sdkDevice)return;
+    return pause(()=>lease.borrow(async()=>{
+      const started=clock();
+      for(const candidate of candidates) {
+        if(candidate.anchor!==signature)continue;
+        if(branch && (branch.expect.type==='destination')!==Boolean(route))continue;
+        const record={goal:branch?'branch':'patch',stepId:candidate.key,actions:[],calls:0,tokens:0,status:'unverified'};
+        const host=sdkDevice({goal:'fault',faultLabel:label,record,scroll:true,route,terms:learning?.terms,
+          budget:()=>started+sdkMs-clock(),verifyAction:route?async()=>Boolean((await check())?.ok):undefined});
+        try {
+          const matched=await host.replay(candidate.steps);
+          if (!matched && !host.changed())continue;
+          report.records.push(record);
+          if (!matched || !host.changed() || uncertain())throw Error('学习路径发生变化，停止追加操作');
+          if(!branch)await host.restore();
+          const result=branch?{ok:await host.confirms(branch.expect)}:await check();
+          if(!result?.ok || uncertain())throw Error('学习路径的目标复核未通过');
+          record.status='verified';report.replays++;report.restored++;
+          log(`[自动学习] 已离线执行${branch?'独立分支':'原用例补步'} ${candidate.key}`);
+          return result;
+        } catch(error) {
+          if(host.changed() || branch || uncertain())throw error;
+        } finally {
+          record.durationMs=clock()-started;
+          host.device.close();await host.restore();
+        }
+      }
+    }));
+  }
+  const handled=new WeakSet();
+  // Failure scopes are created on demand, after an actual exception. Only the
+  // original predicate can supply the value used by the next line of the case.
+  async function recoverFault(error,{signature,label,check,capture,method=false,route}) {
+    if (handled.has(error) || lease.busy() || uncertain())return;
+    handled.add(error);
+    const start=clock();
+    const item={reason:method?'page-operation':'wait-failed',finding:'locator-miss',status:'failed',source:'local',calls:0,tokens:0};
+    report.diagnostics.push(item);
+    const probe=async()=>{
+      if(uncertain())return;
+      try {const result=await check();return !uncertain() && result?.ok?result:undefined;}
+      catch {return undefined;}
+    };
+    try {
+      const evidence=await capture?.();
+      if (/^evidence\/failure-\d+\.png$/.test(evidence?.screenshot)) item.screenshot=evidence.screenshot;
+      const local=!route && await lease.borrow(probe);
+      if(local){item.status='recovered';item.message='重新读取已满足原检查条件';return local;}
+      if (uncertain())return;
+      const end=clock()+10000;
+      const state=await lease.borrow(()=>observe('navigation',{budget:()=>end-clock()}));
+      const {kind,page,surface}=state.summary;
+      item.observation={kind,page,surface};
+      if (['intro','dialog'].includes(kind)) item.finding='overlay';
+      if(uncertain() || ['protected','unconfirmed','loading'].includes(kind)) {
+        item.message='页面受保护、加载中或前序命令状态不明，未追加操作';return;
+      }
+      const key=digest([suite,signature,state.signature]);
+      if (failedFaults.has(key)) {item.message='同一现场本轮已尝试恢复，跳过重复联网';return;}
+      const before=report.records.length;
+      const goal=route?'explore':surface==='web' && ['dialog','intro'].includes(kind)?'clear-overlay':sdkMode?'fault':recoveryGoal(label);
+      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature});
+      const acted=await guard.recover({check:async()=>Boolean(await probe())});
+      const record=report.records[before];
+      if(record){
+        item.source=record.actions[0]?.source??(record.calls?report.provider:'local');
+        item.stepId=record.stepId;item.calls=record.calls;item.tokens=record.tokens;
+      }
+      if(route && !acted && !uncertain() && !record?.calls && !record?.actions.length && (!sdkMode || !config.key || !canUseModel())) {
+        item.status='recovered';item.message='本地证据已核实，未联网探索，不保存导航路径';
+        return {ok:true,value:route.value};
+      }
+      if (acted && !uncertain()) {
+        const verified=await lease.borrow(probe);
+        if(verified){
+          guard.passed();await saving;
+          item.status='recovered';item.message=route?`已验证「${route.button}」进入${route.destination}，保留点击前结果，继续原用例`:'故障现场已恢复，原检查通过，继续当前用例';
+          return verified;
+        }
+        item.message='设备操作后原检查仍未通过，未保存路径';
+      }
+      if(record?.calls || record?.actions.length)failedFaults.add(key);
+      item.message??=record?.reason??'未找到已验证的恢复路径';
+    } catch {item.message='恢复过程未完成，保留原错误';}
+    finally {
+      item.durationMs=clock()-start;
+      item.message??='无法确认设备状态，未恢复';
+      log(`[故障接管] ${item.message}`);
+    }
+  }
+  const fault=(error,options)=>pause(()=>recoverFault(error,options));
+  const exception=exceptionHandler({report,lease,observe,info,clock,pause,diagnose,uncertain,log});
+  return {checkpoint,fault,applyLearned,handled:error=>handled.has(error),exception:async(error,options)=>{
+    if(handled.has(error))return false;
+    return exception(error,options);
+  },async finish(){
     await saving;
     for (const record of report.records) if (record.status==='awaiting-assertion') record.status='unverified';
     return report;

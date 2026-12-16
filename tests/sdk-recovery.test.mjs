@@ -156,8 +156,8 @@ test('a missing pre-click navigation target can trigger SDK recovery and a verif
   for(const offline of [false,true]) {
     f.index=0;
     const agent=f.agent({canUseModel:()=>!offline});
-    const ok=await agent.exception(Error('入口缺失'),{kind:'navigation-target',check:()=>f.index===2});
-    assert.equal(ok,true);
+    const result=await agent.fault(Error('入口缺失'),{signature:'navigation',label:'入口缺失',check:async()=>({ok:f.index===2})});
+    assert.equal(result.ok,true);
     const report=await agent.finish();
     assert.equal(report.diagnostics[0].status,'recovered');assert.equal(report.restored,1);
     assert.equal(report.replays,Number(offline));assert.equal(report.tokens,offline?0:42);

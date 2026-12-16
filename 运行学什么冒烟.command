@@ -131,7 +131,8 @@ try:
     errors = int(report.attrib.get('errors', '0'))
     skipped = int(report.attrib.get('skipped', '0'))
     empty = tests == 0
-    passed = exit_code == '0' and tests > 0 and failures == 0 and errors == 0 and skipped == 0
+    optional_skips = len(report.findall('testcase/skipped[@type="optional"]'))
+    passed = exit_code == '0' and tests > skipped and failures == 0 and errors == 0 and skipped == optional_skips
     details = []
     for case in report.findall('testcase'):
         outcome = next((case.find(tag) for tag in ('failure', 'error', 'skipped') if case.find(tag) is not None), None)
@@ -179,6 +180,9 @@ try:
                 proof.append(escape(f"联网接管及诊断 {agent.get('provider', '')} · {agent['attempts']} 次 · 本地片段回放 {agent['replays']} 次 · 原断言通过 {agent['restored']} 次"))
                 if agent.get('unknownUsage'):
                     proof.append(escape(f"有 {agent['unknownUsage']} 次调用的 Token 用量未知"))
+                for change in agent.get('learning', []):
+                    kind = '新增分支用例' if change['kind'] == 'branch' else '已补充原用例'
+                    proof.append(escape(f"{kind} · {change['caseId']} · {change['steps']} 步 · {change['path']}"))
                 for diagnosis in agent.get('diagnostics', []):
                     status = '已恢复' if diagnosis['status'] == 'recovered' else '保留失败'
                     details_text = ['异常诊断', status, diagnosis.get('source'), diagnosis.get('step'), diagnosis['message'], diagnosis.get('skip')]
@@ -226,7 +230,7 @@ except (OSError, ValueError, ET.ParseError):
     elapsed = '—'
     raw_link = ''
 
-label = '未执行用例' if empty else ('通过' if passed else '失败')
+label = '未执行用例' if empty else (('通过（含可选入口跳过）' if optional_skips else '通过') if passed else '失败')
 color = '#087056' if passed else '#aa2834'
 html_path.write_text(f'''<!doctype html>
 <html lang="zh-CN">
