@@ -202,13 +202,15 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
       if(typeof key!=='string')return value;
       if(typeof value!=='function')return instrument(value,`${prefix}${key}.`);
       if(value.constructor.name!=='AsyncFunction')return value;
-      return (...args)=>{
+      const tool=(...args)=>{
         const invoke=()=>value.apply(target,args);
         const method=`${prefix}${key}`;
         const parent=scope.getStore();
         if(parent?.verifying)return invoke();
         return scope.run({method},()=>run(method,invoke,invoke,true,value));
       };
+      tool.isPageTool=true;
+      return tool;
     }});
     wrapped.set(object,proxy);return proxy;
   }

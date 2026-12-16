@@ -22,6 +22,15 @@ const host={bundleId,wdaPort:8100,
   localVision:()=>async()=>['我的订单','待付款','您还没有待付款订单','去选课'].map(label=>({label,confidence:1})),
   readRecoveryConfig:async()=>({model:'mock',key:'mock',baseUrl:'https://example.invalid'}),
   async sdkSession({device}){
+    if(!device){
+      assert.equal(process.env.IOS_CODEX_MODE,'agent');
+      console.log('MOCK_SESSION_OPEN');
+      return {async close(){console.log('MOCK_SESSION_CLOSE');},async decide({planning,summary}){
+        assert.equal(planning,true);
+        const action=summary.phase==='suite'?summary.actions[1]:summary.actions[0];
+        return {action,tokens:11,inputTokens:9,outputTokens:2};
+      }};
+    }
     assert.notEqual(process.env.IOS_TRACE_OFFLINE,'1');
     return {close:async()=>{},async run({verify}){
       const data=await device.call('get_native_elements');

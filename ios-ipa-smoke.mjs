@@ -1,3 +1,5 @@
+import { executionMode, suiteAgent, runTools, interruptibleApp } from './agent/suite-agent.mjs';
+import { planningDevice } from './agent/planning-device.mjs';
 import { suiteGoals } from './agent/exploration.mjs';
 import { executionContext } from './agent/execution-context.mjs';
 import { aiScheduler } from './agent/ai-scheduler.mjs';
@@ -29,7 +31,7 @@ const listMode = ['--list-suites', '--list-regressions'].includes(process.argv[2
 const interactive = process.argv[3] === '--interactive';
 const caseRepo = resolve(process.env.IOS_TEST_CASE_REPO || fileURLToPath(new URL('./学什么测试用例仓库/', import.meta.url)));
 
-const learnedEntries=await readLearned(caseRepo);
+const learnedEntries=process.env.IOS_CODEX_MODE==='script'?[]:await readLearned(caseRepo);
 async function loadSelections() {
   const registry = join(caseRepo, 'suites.mjs');
   const { suites, startupCase, explorationEntry } = await import(pathToFileURL(registry));
@@ -169,6 +171,9 @@ const runtime=faultRuntime({request:pageRequest,mobile:pageMobile,nativeRequest,
 const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4})(\d{4})$/, '$1 $2 $3')]
   .filter(Boolean).reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
 const progress=terminalProgress({clean:safe});
+let leader;
+const navigation=planningDevice({device:borrowedDevice,lease,context:execution.current,
+  enabled:()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved});
 const xml = value => String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 
 function mobile(command, args = {}, timeout) {
@@ -394,7 +399,7 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
   console.log(`测试设备 ${device.hardwareProperties.deviceType} · ${device.deviceProperties?.osVersionNumber ?? '系统版本未知'}`);
 
   driverTimedOut = false;
-  session = await driver.start({ deviceId, interactive, hybrid: ['after-class-homework','parent-payment'].includes(baseSuite.id) || suite.id.startsWith('case:hw-'),
+  session = await driver.start({ deviceId, interactive:interactive || Boolean(leader), hybrid: ['after-class-homework','parent-payment'].includes(baseSuite.id) || suite.id.startsWith('case:hw-'),
     onStage(value) { stage = value; if (value === 'Start WebDriverAgent') console.log(value); } });
 
   stage = '核对真机已安装版本';
@@ -523,7 +528,10 @@ async function runCase(testCase,mode) {
     }
     outcome=passed?'通过':results.at(-1)?.skipped?'跳过':'失败';
     return passed;
-  } finally {progress.end(outcome);}
+  } finally {
+    leader?.end(testCase.id,outcome);
+    progress.end(outcome);
+  }
 }
 
 async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'auto') {
@@ -533,12 +541,21 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   const title = attempt === 1 ? testCase.title : `${testCase.title}（第 ${attempt} 次）`;
   execution.reset(testCase.id);
   const branch=testCase.learned;
+  let trace,activeStep,taskRequirements;
+  const director=mode==='replay' || branch?.discovery?undefined:leader;
+  const beforeTool=director?async step=>{
+    activeStep={action:step.action,expected:step.expect,prior:activeStep?.prior};
+    const selected=await director.before(step,{...navigation,ledger:execution.ledger,pause:timing.pause});
+    activeStep.action=selected;
+    activeStep.expected=step.options?.find(s=>s.action===selected)?.expect??step.expect;
+    return selected;
+  }:undefined;
+  const afterTool=(action,evidence)=>director?.complete(action,evidence);
   const startup = suite.startupCase;
   const startupOnly = testCase === startup;
   const prepareStarted = Date.now();
   let input;
   let pilot;
-  let trace,activeStep;
   replayOffline = false;
   localEvents = [];
   preservedEvidence = undefined;
@@ -546,6 +563,12 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   async function finishPilot(passed) {
     if (pilot) return pilot.finish(passed);
     const summary = recovery ? await recovery.finish(passed) : { calls: 0, tokens: 0 };
+    if(director){
+      const decisions=director.take();
+      summary.planning=decisions;
+      summary.calls+=decisions.length;
+      summary.tokens+=decisions.reduce((n,d)=>n+(d.tokens??0),0);
+    }
     if(summary.agent) {
       summary.agent.writes=execution.ledger();
       if(!branch && !startupOnly && !driverTimedOut && !paymentHandoffUnresolved){
@@ -556,7 +579,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
         }
       }
       const budget=summary.agent.budget;
-      console.log(`本轮已知用量 ${budget.tokens}/${budget.limit} tokens，跳过重复联网 ${budget.avoided} 次`);
+      console.log(`本轮已知用量 ${budget.tokens}/${budget.limit??'不限'} tokens，跳过重复联网 ${budget.avoided} 次`);
     }
     if (trace) {
       trace.calls = summary.calls;
@@ -574,7 +597,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   } catch (error) {
     const skipped = safe(`测试数据未就绪：${error.message}`);
     console.error(`跳过 ${title} · ${skipped}`);
-    results.push({ title, skipped, time: secondsSince(prepareStarted) });
+    results.push({ title, skipped, time: secondsSince(prepareStarted),codex:director?await finishPilot(false):undefined });
     process.exitCode = 1;
     return false;
   }
@@ -591,6 +614,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     }
   } else if (mode !== 'script') {
     const {goals,requirements}=await suiteGoals(caseRepo,baseSuite.id,[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)]);
+    taskRequirements=requirements;
     recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
       log:progress.activity,entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
       offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
@@ -604,6 +628,16 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   }
 
   const reuseStartup = startupPassed && !startupOnly;
+  if(director){
+    try {
+      await director.begin(testCase,{requirements:taskRequirements,startup:!reuseStartup});
+    }catch(error){
+      const codex=await finishPilot(false);
+      results.push({title,skipped:safe(error.message),time:secondsSince(prepareStarted),codex});
+      process.exitCode=1;
+      return false;
+    }
+  }
   if (!reuseStartup) {
     const startupStarted = Date.now();
     const startupTitle = startupOnly ? title : `本轮前置 · ${startup?.title ?? 'iOS 启动与登录'}`;
@@ -654,6 +688,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     } else beginPage('业务用例起始页', { expected: testCase.title });
     setStage(testCase.title);
     if(branch) {
+      if(director)await beforeTool({action:'replay-navigation',expect:'verified-destination'});
       setStage('独立回放已发现分支');
       const parent=testCase.source;
       const baseline=await runtime.runBranch(branch,async()=>{
@@ -664,18 +699,27 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
           await step.run(input);
         }
       });
+      afterTool('replay-navigation');
       if(testCase.continuation) {
+        if(director)await beforeTool({action:'run-continuation',barrier:true,expect:'business-verified'});
         setStage('执行已验证入口的公共业务流程');
         await validateContinuation(caseRepo,testCase,app,input,baseline);
+        afterTool('run-continuation');
       }
     } else if (pilot) {
       if (!app.afterClassHomework?.createRequiredPilot) throw new Error('请将用例仓库更新到支持 HW-01 Codex 试点的版本。');
       await pilot.run('business', app.afterClassHomework.createRequiredPilot(input),
         '按用例进入自我巩固，拍一张照片且只提交一次，确认返回原讲次，随拍未识别时显示原练习还未提交，点击左上角返回。');
+    } else if(director && testCase.agentTools){
+      await runTools(testCase.agentTools(app,input),{beforeTool,afterTool,input});
     } else if (testCase.plan && mode !== 'script' && process.env.IOS_TRACE_MODE !== 'off') {
       trace = {};
-      await executeCase({ repo: caseRepo, platform: 'ios', testCase, fixture: input, app: () => app,
+      const choosePath=director?(origin,steps)=>timing.pause(()=>director.path(origin,steps)):undefined;
+      await executeCase({ beforeTool,afterTool,choosePath,repo: caseRepo, platform: 'ios', testCase, fixture: input, app: () => app,
         reset: resetForCase, onStep: step=>{activeStep=step;}, offline: value => { replayOffline = value; }, report: trace, mode: process.env.IOS_TRACE_MODE });
+    } else if(director){
+      const steps=testCase.plan?.(app,input)??[{action:'run-case',expect:'case-assertions',run:()=>testCase.run(interruptibleApp(app,{beforeTool,afterTool}),input)}];
+      await runTools(steps,{beforeTool,afterTool,input});
     } else await testCase.run(app, input);
     const codex = await finishPilot(true);
     if (codex?.script) console.log(`已保存${mode === 'replay' ? '真机验证版' : '候选回归脚本'} ${codex.script}`);
@@ -718,7 +762,7 @@ function printSuiteMenu(cases) {
     const title = testCase.title.startsWith(`${code} `) ? testCase.title.slice(code.length + 1) : testCase.title;
     console.log(`  ${index + 1}. [${code}] ${title}`);
   });
-  if (cases.some(testCase => testCase.id === 'hw-01')) console.log('  HW-01 replay  回放旧版候选脚本（如已有）');
+  if (process.env.IOS_CODEX_MODE!=='script' && cases.some(testCase => testCase.id === 'hw-01')) console.log('  HW-01 replay  回放旧版候选脚本（如已有）');
 }
 
 // Run deferred discovery only from a clean start. runBranch fences every
@@ -727,7 +771,7 @@ async function drainExploration() {
   for(const [anchor,{source,topic}] of pendingEntries){
     if(paymentHandoffUnresolved || driverTimedOut || !startupPassed || !app)break;
     const budget=scheduler.summary();
-    if(budget.tokens>=budget.limit || !recoveryConfig.key || process.env.IOS_TRACE_OFFLINE==='1')break;
+    if((budget.limit!==null && budget.tokens>=budget.limit) || !recoveryConfig.key || process.env.IOS_TRACE_OFFLINE==='1')break;
     pendingEntries.delete(anchor);attemptedEntries.add(anchor);
     if(learnedEntries.some(e=>e.anchor===anchor && e.status!=='INVALID'))continue;
     const learned={anchor,discovery:true,source:source.id};
@@ -755,7 +799,7 @@ async function runInteractive() {
   try {
     while (true) {
       handoff?.ready();
-      process.stdout.write('输入用例编码或序号（回车按顺序跑全部，0 结束并生成报告）：');
+      process.stdout.write(`输入用例编码或序号（回车${leader?'由主 Agent 规划全部用例':'按顺序跑全部'}，0 结束并生成报告）：`);
       const { value, done } = await lines.next();
       if (done) return;
       if (handoff && !handoff.resume()) {
@@ -767,12 +811,9 @@ async function runInteractive() {
       if (entry && choice === 'entry') {
         await runCase(entry);
       } else if (choice === 'hw-01 replay' && cases.some(testCase => testCase.id === 'hw-01')) {
-        await runCase(cases.find(testCase => testCase.id === 'hw-01'), 'replay');
+        await runCase(cases.find(testCase => testCase.id === 'hw-01'),process.env.IOS_CODEX_MODE==='script'?'script':'replay');
       } else if (!choice || choice === 'all') {
-        for (const testCase of cases) {
-          await runCase(testCase);
-          if (paymentHandoffUnresolved) break;
-        }
+        await runSuite(cases);
       } else {
         const testCase = /^[1-9]\d*$/.test(choice) ? cases[Number(choice) - 1]
           : [...cases,...branchMenu()].find(testCase => testCase.id.toLowerCase() === choice);
@@ -788,22 +829,28 @@ async function runInteractive() {
   }
 }
 
-async function runSuite() {
-  for (const [index, testCase] of suite.cases.entries()) {
-    const passed = await runCase(testCase);
-    if (!passed && (paymentHandoffUnresolved || !suite.continueOnFailure)) {
-      for (const remaining of suite.cases.slice(index + 1)) {
-        results.push({ caseId:remaining.id,kind:'business',title: remaining.title, skipped: '前序用例未通过', time: '0' });
-      }
+async function runSuite(cases=suite.cases) {
+  const remaining=[...cases];
+  while(remaining.length){
+    const next=leader && remaining.length>1?await leader.select(remaining):remaining[0];
+    if(!next)throw Error('未选定有效用例');
+    remaining.splice(remaining.indexOf(next),1);
+    const passed=await runCase(next);
+    if(!passed && (paymentHandoffUnresolved || !suite.continueOnFailure)){
+      for(const c of remaining)results.push({caseId:c.id,kind:'business',title:c.title,skipped:'前序用例未通过',time:'0'});
       return;
     }
   }
 }
 
 try {
-  if (process.env.IOS_CODEX_MODE !== 'script') {
-    console.log(process.env.IOS_TRACE_OFFLINE === '1' || agentProvider==='off' ? '本轮已关闭模型调用。' : recoveryConfig.key ? `默认运行本地脚本，停滞时按需通过 ${agentProvider} 调用 ${recoveryConfig.model}（${new URL(recoveryConfig.baseUrl).host}）。` : '未设置 API Key，运行本地脚本和已有恢复规则。');
-  }
+  const selection=executionMode({mode:process.env.IOS_CODEX_MODE,provider:agentProvider,
+    offline:process.env.IOS_TRACE_OFFLINE==='1',key:recoveryConfig.key,limit:scheduler.summary().limit});
+  if(selection==='agent'){
+    leader=suiteAgent({suite:baseSuite,goal:process.env.IOS_AGENT_GOAL||baseSuite.title,config:recoveryConfig,scheduler,log:progress.activity});
+    console.log(`主 Agent 规划整套任务 · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
+  }else if(selection==='script')console.log('纯脚本执行，关闭模型和学习路径');
+  else console.log(!recoveryConfig.key || agentProvider==='off' || scheduler.summary().limit===0?'本轮已关闭模型调用。':'本地脚本优先，异常时接管。');
   if (interactive) await runInteractive();
   else {await runSuite();await drainExploration();}
 } catch (error) {
@@ -811,6 +858,7 @@ try {
   console.error(failure);
   process.exitCode = 1;
 } finally {
+  await leader?.close().catch(()=>console.warn('主 Agent 会话清理失败'));
   try {
     await stopDeviceApp();
   } catch (error) {

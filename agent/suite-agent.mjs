@@ -1,0 +1,151 @@
+import { sdkSession } from './provider.mjs';
+import { digest } from './device.mjs';
+
+const blocked=message=>Object.assign(Error(message),{code:'IOS_CODEX_BLOCKED'});
+const code=value=>/^[a-zA-Z0-9_.:-]{1,96}$/.test(value??'')?value:undefined;
+const safeTitle=text=>String(text??'').replace(/https?:\/\/\S+|\d{6,}|[\r\n]/g,' ').slice(0,120);
+
+export function executionMode({mode='auto',provider='sdk',offline=false,key,limit}) {
+  if(mode==='script')return 'script';
+  const available=!offline && !!key && ['sdk','auto'].includes(provider) && limit!==0;
+  if(mode==='agent' && !available)throw blocked('Agent 主导模式需要 SDK 网关密钥及联网权限');
+  if(!['agent','auto','recovery','replay'].includes(mode))throw blocked('未知 IOS_CODEX_MODE');
+  return available && ['agent','auto'].includes(mode)?'agent':'recovery';
+}
+
+// All data and executable functions stay in the host. The SDK chooses identifiers
+// from a revision-bound tool menu. A decision never supplies arguments or a verdict.
+export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=console.log,goal=suite.title}) {
+  let session,closed=false,current;
+  const history=[],pending=[];
+  const record=event=>{pending.push(event);log(`[主 Agent] ${event.phase} · ${event.action}`);};
+  async function decide(phase,actions,detail={}) {
+    if(closed)throw blocked('本轮 Agent 会话已结束');
+    const summary={suite:code(suite.id),goal:safeTitle(goal),phase,
+      history:history.slice(-12),...detail,actions:[...actions,'stop']};
+    const skip=scheduler.admit();if(skip)throw blocked(skip);
+    let turn;
+    try {
+      session??=await connect({...config,mode:'sdk'});
+      turn=await session.decide({planning:true,summary,signal:AbortSignal.timeout(120000)});
+    }catch(error){
+      scheduler.charge(null);record({phase,action:'unavailable',tokens:null});
+      throw blocked('主 Agent 未完成本轮决策，停止当前任务，未补执行脚本');
+    }
+    scheduler.charge(turn.tokens);
+    const action=summary.actions.includes(turn.action)?turn.action:'invalid';
+    record({phase,action,tokens:turn.tokens??null,inputTokens:turn.inputTokens,outputTokens:turn.outputTokens});
+    if(action==='stop'||action==='invalid')throw blocked(action==='stop'?'主 Agent 请求停止，原验收条件尚未完成':'拒绝未注册的执行动作');
+    return action;
+  }
+  return {
+    async select(cases){
+      const choices=cases.map(c=>({id:c.id,goal:safeTitle(c.title)}));
+      const action=await decide('suite',choices.map(c=>`case:${c.id}`),{pending:choices});
+      return cases.find(c=>`case:${c.id}`===action);
+    },
+    async begin(testCase,{requirements=[],steps=[],startup}){
+      current={id:testCase.id,goal:safeTitle(testCase.title),requirements:requirements.slice(0,10),
+        remaining:steps.map(code).filter(Boolean),completed:[],evidence:{},paused:false,revision:0};
+      await decide('start',[startup?'prepare-session':'resume-session'],{task:current});
+    },
+    async path(origin,steps){
+      const action=await decide('path',['reuse-path','fresh-script'],{task:current,origin,steps:steps.map(code)});
+      return action==='reuse-path';
+    },
+    async before(step,{inspect,operate,ledger=()=>({}),pause=fn=>fn()}={}){
+      const name=code(step.action);if(!current || !name)throw blocked('缺少可执行脚本工具');
+      // Yield only between atomic tools. The current closure and completed
+      // writes remain intact even when the agent changes its navigation plan.
+      const visits=new Map();let screen,last;
+      return pause(async()=>{
+        for(;;){
+          const task={...current,next:name,expected:code(step.expect),options:step.options,barrier:!!step.barrier,
+            writes:ledger(),remaining:step.remaining??current.remaining};
+          const tools=(step.ready??[name]).map(id=>`script:${id}`);
+          const actions=current.paused?['resume','replan']:[...tools,'pause','replan'];
+          if(inspect && !step.barrier)actions.push('observe');
+          if(screen && operate && !step.barrier)actions.push(...screen.actions);
+          const chosen=await decide('plan',actions,{task,screen:screen?.summary,last});
+          if(tools.includes(chosen))return chosen.slice(7);
+          const key=digest([name,screen?.signature,current.paused,chosen]);
+          visits.set(key,(visits.get(key)??0)+1);
+          if(visits.get(key)>=3)throw blocked('同一阶段重复决策且无页面进展，已停止');
+          if(chosen==='pause'){current.paused=true;continue;}
+          if(chosen==='resume'){current.paused=false;continue;}
+          if(chosen==='replan'){
+            current.revision++;current.paused=false;
+            screen=inspect && !step.barrier?await inspect():undefined;
+            last='replanned';continue;
+          }
+          if(chosen==='observe'){screen=await inspect();continue;}
+          last=await operate(chosen,screen.signature)?'performed':'stale';
+          screen=await inspect();
+        }
+      });
+    },
+    complete(action,evidence){
+      if(evidence && /^[a-z-]{2,48}$/.test(evidence))current.evidence[action]=evidence;
+      current.completed.push(action);
+      current.remaining=current.remaining.filter(a=>a!==action);
+    },
+    end(id,status){history.push({id,status,completed:current?.completed.slice(-10)??[]});current=undefined;},
+    take(){return pending.splice(0);},
+    async close(){if(!closed){closed=true;await session?.close();}}
+  };
+}
+
+// Domain scripts register capabilities, not executable strings. Once a tool
+// returns, its private closure keeps all live objects for subsequent tools.
+export async function runTools(steps,{beforeTool,afterTool,input}) {
+  if(!steps.length || new Set(steps.map(s=>s.action)).size!==steps.length ||
+    steps.some(s=>!code(s.action) || typeof s.run!=='function'))throw blocked('脚本工具缺失或重复');
+  const pending=new Map(steps.map((step,i)=>[step.action,{...step,
+    requires:step.requires??(i?[steps[i-1].action]:[])}]));
+  for(const step of pending.values())if(!Array.isArray(step.requires)||step.requires.some(id=>!pending.has(id)))
+    throw blocked('脚本工具引用了不存在的前置步骤');
+  // Check the graph before the first write, including cycles in late stages.
+  const resolved=new Set();
+  while(resolved.size<pending.size){
+    const next=[...pending.values()].find(s=>!resolved.has(s.action)&&s.requires.every(k=>resolved.has(k)));
+    if(!next)throw blocked('脚本工具存在循环依赖');
+    resolved.add(next.action);
+  }
+  while(pending.size){
+    const ready=[...pending.values()].filter(s=>s.requires.every(k=>!pending.has(k)));
+    const chosen=await beforeTool({...ready[0],ready:ready.map(s=>s.action),options:ready.map(s=>({action:s.action,expect:code(s.expect)})),remaining:[...pending.keys()],
+      barrier:ready.some(s=>s.barrier)});
+    const step=ready.find(s=>s.action===chosen);
+    if(!step)throw blocked('未满足当前步骤的前置条件');
+    const result=await step.run(input);
+    afterTool(step.action,step.summarize?.(result));
+    pending.delete(step.action);
+  }
+}
+
+// Legacy run(app, fixture) cases keep their JS call stack, including local
+// variables and try/finally. Only awaited public page methods yield control.
+export function interruptibleApp(app,{beforeTool,afterTool}) {
+  const wrappers=new WeakMap();
+  function wrap(object,prefix=''){
+    if(!object || typeof object!=='object' || Object.getPrototypeOf(object)!==Object.prototype)return object;
+    if(wrappers.has(object))return wrappers.get(object);
+    const proxy=new Proxy(object,{get(target,key){
+      const value=Reflect.get(target,key);
+      if(typeof key!=='string')return value;
+      const action=prefix+key;
+      if(typeof value!=='function')return wrap(value,action+'.');
+      if(value.constructor.name!=='AsyncFunction' && !value.isPageTool)return value;
+      return async(...args)=>{
+        const barrier=/submit|photo|camera|video|handoff|launchUnpaid|verifyNew|withOrder|login/i.test(action);
+        await beforeTool({action,expect:'original-page-check',barrier});
+        const result=await value.apply(target,args);
+        afterTool(action);
+        return result;
+      };
+    }});
+    wrappers.set(object,proxy);
+    return proxy;
+  }
+  return wrap(app);
+}

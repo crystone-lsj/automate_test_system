@@ -14,7 +14,7 @@ function compatible(trace, platform, id, plan, kind) {
 }
 
 // Plans are trusted case code. Paths are data: ordered actions, fixture keys, allowed routes and expected outcomes.
-export async function executeCase({ repo, platform, testCase, fixture, app, reset, offline, report, mode = 'auto', onStep = () => {} }) {
+export async function executeCase({ repo, platform, testCase, fixture, app, reset, offline, report, mode = 'auto', onStep = () => {}, beforeTool, afterTool, choosePath }) {
   const id = testCase.id;
   const store = traceStore(repo, platform, id);
   let plan = testCase.plan(app(), fixture);
@@ -41,6 +41,10 @@ export async function executeCase({ repo, platform, testCase, fixture, app, rese
       } catch { report.warnings.push(`${kind} 轨迹不可读或与当前断言不匹配，已跳过`); }
     }
   }
+  if(history && choosePath && !await choosePath(origin,history.steps.map(s=>s.action))){
+    history=undefined;origin=undefined;
+    report.warnings.push('主 Agent 选择按当前脚本重新执行');
+  }
   report.origin = origin ?? 'script';
   if (history) offline(true);
   console.log(`${id} · ${origin ? '本地回放 ' + origin : '录制原始脚本'}`);
@@ -53,6 +57,7 @@ export async function executeCase({ repo, platform, testCase, fixture, app, rese
     try {
       for (const step of plan) {
         onStep({action:step.action,expected:step.expect,prior:log.events.filter(item=>item.passed).slice(-4).map(item=>item.action)});
+        await beforeTool?.({action:step.action,expect:step.expect,barrier:!!step.barrier,remaining:plan.slice(index).map(s=>s.action)});
         const saved = history?.steps[index];
         if (step.barrier && !barrier) {
           barrier = true;
@@ -66,6 +71,7 @@ export async function executeCase({ repo, platform, testCase, fixture, app, rese
           }
           return route;
         }, route => describe(step, route));
+        afterTool?.(step.action);
         index++;
       }
     } catch (error) {

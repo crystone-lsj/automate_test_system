@@ -35,8 +35,16 @@ def dashboard(report):
         budget = agent.get('budget') or {}
         totals['avoided'] = max(totals['avoided'],budget.get('avoided',0))
         totals['limit'] = max(totals['limit'],budget.get('limit') or 0)
+        if 'limit' in budget and budget['limit'] is None:
+            totals['unlimited'] = 1
         def add(section, *values):
             sections[section].append(' · '.join(str(v) for v in (code, *values) if v))
+        for turn in recovery.get('planning', []):
+            add('Agent 接管记录','主 Agent',turn['phase'],turn['action'])
+            totals['inputTokens'] += turn.get('inputTokens') or 0
+            totals['outputTokens'] += turn.get('outputTokens') or 0
+            if turn.get('tokens') is None:
+                totals['unknownUsage'] += 1
         for item in agent.get('records', []):
             actions = item.get('actions', [])
             path = ' → '.join(a.get('target') or a.get('direction') or a['action'] for a in actions)
@@ -69,7 +77,7 @@ def dashboard(report):
     remainder = max(0, totals['tokens']-totals['inputTokens']-totals['outputTokens'])
     return summary + f'''<section><h2>模型消耗统计</h2>
     <p>联网 {totals['calls']} 次 · 本地回放 {totals['replays']} 次 · 避免重复联网 {totals['avoided']} 次</p>
-    <p>已知用量 {totals['tokens']:,} tokens · 预算 {totals['limit'] or '未记录'}<br>输入 {totals['inputTokens']:,} · 输出 {totals['outputTokens']:,} · 未拆分 {remainder:,} · 用量未知 {totals['unknownUsage']} 次</p></section><h2>逐例执行证据</h2>'''
+    <p>已知用量 {totals['tokens']:,} tokens · 预算 {'不限' if totals['unlimited'] else totals['limit'] or '未记录'}<br>输入 {totals['inputTokens']:,} · 输出 {totals['outputTokens']:,} · 未拆分 {remainder:,} · 用量未知 {totals['unknownUsage']} 次</p></section><h2>逐例执行证据</h2>'''
 
 xml_path, html_path = map(Path, sys.argv[1:3])
 ipa_name, exit_code = sys.argv[3:5]
@@ -133,7 +141,7 @@ try:
                 proof.append(escape(f"定位接管 · {search.get('surface','未确认页面')} · {search['target']} · 滚动 {len(search['actions'])} 次 · {search['status']}"))
             budget = agent.get('budget')
             if budget:
-                proof.append(escape(f"本轮累计已知用量 {budget.get('tokens','—')}/{budget.get('limit','—')} tokens · 跳过重复联网 {budget.get('avoided',0)} 次"))
+                proof.append(escape(f"本轮累计已知用量 {budget.get('tokens','—')}/{'不限' if budget.get('limit') is None else budget['limit']} tokens · 跳过重复联网 {budget.get('avoided',0)} 次"))
             if agent.get('records') or agent.get('diagnostics'):
                 proof.append(escape(f"联网接管及诊断 {agent.get('provider', '')} · {agent['attempts']} 次 · 本地片段回放 {agent['replays']} 次 · 原断言通过 {agent['restored']} 次"))
                 if agent.get('unknownUsage'):
