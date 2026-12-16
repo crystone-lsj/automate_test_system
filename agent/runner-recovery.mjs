@@ -7,7 +7,7 @@ import { sdkRecoveryDevice } from './sdk-recovery.mjs';
 import { createTakeover } from './takeover.mjs';
 
 // One fault handler per case. Paths and failed attempts can be shared within a suite.
-export function runnerRecovery({id,caseRepo,config,lease,timing,device,info,offline=false,suite='ios',failedFaults,scheduler,connect,accountScope,log=console.log,entries=[],titles=[],requirements=[],branch}) {
+export function runnerRecovery({id,caseRepo,config,lease,timing,device,info,offline=false,suite='ios',failedFaults,scheduler,connect,visualFallback,accountScope,log=console.log,entries=[],titles=[],requirements=[],branch}) {
   const searches=[],queue=[],sampled=new Set();
   const mode=config.mode??'sdk';
   const settings={...config,mode,...(offline?{key:undefined}:{})};
@@ -16,7 +16,7 @@ export function runnerRecovery({id,caseRepo,config,lease,timing,device,info,offl
   const takeover=mode==='off'?undefined:createTakeover({
     knowledge:knowledgeStore(caseRepo,()=>({...info?.(),account:accountScope?.()})),
     id,caseRepo,lease,log,info:()=>({...info?.(),requirements,goals:titles.slice(0,8),
-      covered:entries.filter(e=>e.suite===suite && e.kind==='branch').map(e=>e.expect.topic).slice(0,12)}),suite,learning,failedFaults,scheduler,connect,uncertain:device.uncertain,config:settings,
+      covered:entries.filter(e=>e.suite===suite && e.kind==='branch').map(e=>e.expect.topic).slice(0,12)}),suite,learning,failedFaults,scheduler,connect,visualFallback,uncertain:device.uncertain,config:settings,
     remaining:timing.remaining,pause:timing.pause,observe,sdkDevice:sdkRecoveryDevice({...device,log}),
     canUseModel:()=>!offline && !device.uncertain(),
   });

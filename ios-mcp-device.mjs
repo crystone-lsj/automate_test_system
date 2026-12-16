@@ -1,3 +1,4 @@
+import {visualDOM} from './agent/visual-surface.mjs';
 import { mcpSegments } from './replay/mcp-segments.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
@@ -300,5 +301,21 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     snapshot=undefined;
     return appium('POST','/execute/sync',{script:`return (${webTarget.toString()})(...arguments);`,args:[target,direction??null,page??null]},5500);
   }
-  return {invoke,trace,inspectTarget};
+  // Host-only. The model has no direct transport for coordinate or JS execution.
+  async function visual(op,...args){
+    if(!agentOnly)throw Error('视觉操作需要独占会话');
+    await assertApp();
+    if(op==='tree')return source();
+    if(op==='image'){
+      const value=(await wda('/screenshot')).value;
+      await assertApp();
+      if(typeof value!=='string'||!value.startsWith('iVBOR'))throw Error('截图不可用');
+      return Buffer.from(value,'base64');
+    }
+    if(op==='drag')return direct('/wda/dragfromtoforduration',args[0]);
+    if(op==='nativeTap')return direct('/wda/tap',args[0]);
+    if(!['read','click','scroll'].includes(op)||context===native)throw Error('无效视觉操作');
+    return appium('POST','/execute/sync',{script:`return (${visualDOM.toString()})(...arguments)`,args:[isolatedRoot??null,op,...args]},7000);
+  }
+  return {invoke,trace,inspectTarget,visual};
 }

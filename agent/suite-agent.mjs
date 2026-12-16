@@ -1,3 +1,4 @@
+import {acceptsAction,visualCommand} from './visual-actions.mjs';
 import { sdkSession } from './provider.mjs';
 import { digest } from './device.mjs';
 
@@ -19,7 +20,7 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
   let session,closed=false,current;
   const history=[],pending=[];
   const record=event=>{pending.push(event);log(`[主 Agent] ${event.phase} · ${event.action}`);};
-  async function decide(phase,actions,detail={}) {
+  async function decide(phase,actions,detail={},image) {
     if(closed)throw blocked('本轮 Agent 会话已结束');
     const summary={suite:code(suite.id),goal:safeTitle(goal),phase,
       history:history.slice(-12),...detail,actions:[...actions,'stop']};
@@ -27,14 +28,14 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
     let turn;
     try {
       session??=await connect({...config,mode:'sdk'});
-      turn=await session.decide({planning:true,summary,signal:AbortSignal.timeout(120000)});
+      turn=await session.decide({planning:true,summary,image,signal:AbortSignal.timeout(120000)});
     }catch(error){
       scheduler.charge(null);record({phase,action:'unavailable',tokens:null});
       throw blocked('主 Agent 未完成本轮决策，停止当前任务，未补执行脚本');
     }
     scheduler.charge(turn.tokens);
-    const action=summary.actions.includes(turn.action)?turn.action:'invalid';
-    record({phase,action,tokens:turn.tokens??null,inputTokens:turn.inputTokens,outputTokens:turn.outputTokens});
+    const action=acceptsAction(summary,turn.action)?turn.action:'invalid';
+    record({phase,action,surface:summary.screen?.surface,visual:image?(summary.screen?.crop?'crop':'full'):undefined,tokens:turn.tokens??null,inputTokens:turn.inputTokens,outputTokens:turn.outputTokens});
     if(action==='stop'||action==='invalid')throw blocked(action==='stop'?'主 Agent 请求停止，原验收条件尚未完成':'拒绝未注册的执行动作');
     return action;
   }
@@ -53,12 +54,40 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
       const action=await decide('path',['reuse-path','fresh-script'],{task:current,origin,steps:steps.map(code)});
       return action==='reuse-path';
     },
-    async before(step,{inspect,operate,ledger=()=>({}),pause=fn=>fn()}={}){
+    async recover({inspect,operate,check,target,step}){
+      if(!current)return;
+      const name=/^(微信支付|支付宝支付|去选课|去结算)$/.test(target?.text)?target.text:undefined;
+      const visited=new Map();
+      let frame=await inspect(),last;
+      while(frame?.image){
+        const actions=[...frame.actions,'observe','recheck'];
+        const action=await decide('plan',actions,{task:{...current,next:code(step),target:name,
+          intent:'Restore missing control by reversible navigation. Use recheck when ready. Never submit.'},screen:frame.summary,last},frame.image);
+        const command=visualCommand(action);
+        const key=digest([frame.signature,command?.op??action]);
+        if((visited.get(key)??0)>=2)return;
+        visited.set(key,(visited.get(key)??0)+1);
+        if(command?.op==='crop'){
+          frame=await inspect([command.x,command.y,command.w,command.h]);continue;
+        }
+        if(!['observe','recheck'].includes(action)){
+          last=await operate(action,frame.signature)?'performed':'stale';
+          pending.at(-1).outcome=last;
+        }
+        const verified=await check();
+        if(verified?.ok)return verified;
+        if(action==='recheck')return;
+        frame=await inspect();
+      }
+    },
+    async before(step,{inspect,operate,autoObserve=false,ledger=()=>({}),pause=fn=>fn()}={}){
       const name=code(step.action);if(!current || !name)throw blocked('缺少可执行脚本工具');
       // Yield only between atomic tools. The current closure and completed
       // writes remain intact even when the agent changes its navigation plan.
       const visits=new Map();let screen,last;
       return pause(async()=>{
+        if(autoObserve && inspect && !step.barrier)screen=await inspect();
+        const route=[];
         for(;;){
           const task={...current,next:name,expected:code(step.expect),options:step.options,barrier:!!step.barrier,
             writes:ledger(),remaining:step.remaining??current.remaining};
@@ -66,9 +95,10 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
           const actions=current.paused?['resume','replan']:[...tools,'pause','replan'];
           if(inspect && !step.barrier)actions.push('observe');
           if(screen && operate && !step.barrier)actions.push(...screen.actions);
-          const chosen=await decide('plan',actions,{task,screen:screen?.summary,last});
+          const chosen=await decide('plan',actions,{task,screen:screen?.summary,last,route:route.slice(-10)},screen?.image);
           if(tools.includes(chosen))return chosen.slice(7);
-          const key=digest([name,screen?.signature,current.paused,chosen]);
+          const command=visualCommand(chosen);
+          const key=digest([name,screen?.signature,current.paused,command?.op??chosen]);
           visits.set(key,(visits.get(key)??0)+1);
           if(visits.get(key)>=3)throw blocked('同一阶段重复决策且无页面进展，已停止');
           if(chosen==='pause'){current.paused=true;continue;}
@@ -79,8 +109,20 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
             last='replanned';continue;
           }
           if(chosen==='observe'){screen=await inspect();continue;}
+          if(command?.op==='crop'){
+            screen=await inspect([command.x,command.y,command.w,command.h]);last='crop';continue;
+          }
+          const prior=screen.summary?.page??screen.signature;
           last=await operate(chosen,screen.signature)?'performed':'stale';
           screen=await inspect();
+          pending.at(-1).outcome=last;
+          const destination=screen?.summary?.page??screen?.signature;
+          if(destination && last==='performed'){
+            if(!route.length)route.push(prior);
+            const index=route.indexOf(destination);
+            if(index>=0)route.splice(index+1);else route.push(destination);
+            if(destination===prior)last='same-page';
+          }
         }
       });
     },

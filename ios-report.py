@@ -40,7 +40,7 @@ def dashboard(report):
         def add(section, *values):
             sections[section].append(' · '.join(str(v) for v in (code, *values) if v))
         for turn in recovery.get('planning', []):
-            add('Agent 接管记录','主 Agent',turn['phase'],turn['action'])
+            add('Agent 接管记录','主 Agent',turn['phase'],turn.get('surface'),turn.get('visual'),turn['action'],turn.get('outcome'))
             totals['inputTokens'] += turn.get('inputTokens') or 0
             totals['outputTokens'] += turn.get('outputTokens') or 0
             if turn.get('tokens') is None:

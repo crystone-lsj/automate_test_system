@@ -14,7 +14,7 @@ const term = reason => Object.assign(Error(reason),{safe:true});
 // A takeover runs within the original awaited checkpoint. The model may operate the borrowed device,
 // but only the original script's passed() callback can certify and persist a recovery.
 export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),remaining,clock=Date.now,
-  suite='ios',learning,knowledge,scheduler=aiScheduler(),failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
+  suite='ios',learning,knowledge,visualFallback,scheduler=aiScheduler(),failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
   const report={provider:config.mode??'responses',attempts:0,calls:0,tokens:0,unknownUsage:0,restored:0,replays:0,records:[]};
   function charge(turn){
     scheduler.charge(turn.tokens);
@@ -392,6 +392,19 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
           return verified;
         }
         item.message='设备操作后原检查仍未通过，未保存路径';
+      }
+      // Only a failed read and a recovery session that made no changes can
+      // yield to the suite's visual planner. Its check is the original predicate.
+      if(visualFallback && !method && !route && !acted && !uncertain() && record?.calls &&
+         !record.actions.length && !record.tools?.some(t=>['click_element','go_back','input_text','scroll_page'].includes(t.tool)) &&
+         ['UI_STALLED','UI_WAIT_TIMEOUT'].includes(error.code)){
+        failedFaults.add(failureKey);
+        const restored=await visualFallback({target,check:()=>lease.borrow(probe)});
+        if(restored?.ok && !uncertain()){
+          failedFaults.delete(failureKey);
+          item.status='recovered';item.source='visual';item.message='主 Agent 视觉恢复后原定位复核通过';
+          return restored;
+        }
       }
       if(record?.calls || record?.actions.length){
         failedFaults.add(failureKey);

@@ -1,3 +1,4 @@
+import { imageFilter } from './agent/visual-image.mjs';
 import { executionMode, suiteAgent, runTools, interruptibleApp } from './agent/suite-agent.mjs';
 import { planningDevice } from './agent/planning-device.mjs';
 import { suiteGoals } from './agent/exploration.mjs';
@@ -172,7 +173,8 @@ const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4}
   .filter(Boolean).reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
 const progress=terminalProgress({clean:safe});
 let leader;
-const navigation=planningDevice({device:borrowedDevice,lease,context:execution.current,
+const navigation=planningDevice({device:borrowedDevice,lease,context:execution.current,log:progress.activity,
+  render:process.env.IOS_AGENT_VISION==='0'?undefined:imageFilter({tools,work}),
   enabled:()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved});
 const xml = value => String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 
@@ -616,6 +618,8 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const {goals,requirements}=await suiteGoals(caseRepo,baseSuite.id,[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)]);
     taskRequirements=requirements;
     recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
+      visualFallback:director && !branch && navigation.autoObserve?
+        options=>director.recover({...navigation,...options,step:activeStep?.action}):undefined,
       log:progress.activity,entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
       offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
       config:{...recoveryConfig,mode:agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
