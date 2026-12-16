@@ -64,28 +64,15 @@ fi
 export IOS_TEST_CASE_REPO=${IOS_TEST_CASE_REPO:A}
 
 typeset -a runner_options
+task_dir=
 if [[ -z ${IOS_TEST_SUITE:-} ]]; then
-  suite_lines=$("$node_bin" "$project_dir/ios-ipa-smoke.mjs" --list-regressions) || exit 2
-  if [[ -z "$suite_lines" ]]; then
-    print -u2 '用例仓库没有可运行的回归套件。'
-    exit 2
-  fi
-  typeset -a suite_ids suite_titles
-  while IFS=$'\t' read -r suite_id suite_title; do
-    suite_ids+=("$suite_id")
-    suite_titles+=("$suite_title")
-  done <<< "$suite_lines"
-  print '选择回归套件'
-  for (( i = 1; i <= ${#suite_ids}; i++ )); do
-    printf '  %s. %s\n' "$i" "${suite_titles[i]}"
-  done
-  IFS= read -r 'choice?输入编号（回车选第一项）：' || exit 1
-  choice=${choice:-1}
-  if [[ ! "$choice" =~ '^[1-9][0-9]{0,3}$' ]] || (( choice > ${#suite_ids} )); then
-    print -u2 '请输入菜单中的编号。'
-    exit 2
-  fi
-  IOS_TEST_SUITE=${suite_ids[choice]}
+  cd "$project_dir"
+  task_dir=$(/usr/bin/mktemp -d "$project_dir/.ios-smoke-tools/task.XXXXXX")
+  trap 'rm -f "$task_dir/task.json"; rmdir "$task_dir"' EXIT
+  export IOS_BUSINESS_TASK="$task_dir/task.json"
+  "$node_bin" "$project_dir/analysis/terminal.mjs" "$IOS_BUSINESS_TASK" || exit 2
+  [[ -f "$IOS_BUSINESS_TASK" ]] || exit 0
+  IOS_TEST_SUITE=$("$node_bin" -p 'JSON.parse(require("node:fs").readFileSync(process.env.IOS_BUSINESS_TASK,"utf8")).suite')
   runner_options+=(--interactive)
 fi
 
@@ -94,7 +81,7 @@ if ! mkdir "$lock_dir" 2>/dev/null; then
   print -u2 '已有一轮测试在运行，请等它结束后再启动。'
   exit 1
 fi
-trap 'rmdir "$lock_dir"' EXIT
+trap 'rmdir "$lock_dir"; if [[ -n ${task_dir:-} ]]; then rm -f "$task_dir/task.json"; rmdir "$task_dir"; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

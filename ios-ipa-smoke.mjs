@@ -1,3 +1,5 @@
+import { createBusiness } from './analysis/workspace.mjs';
+import { clean as cleanEvidence } from './analysis/readers.mjs';
 import { imageFilter } from './agent/visual-image.mjs';
 import { executionMode, suiteAgent, runTools, interruptibleApp } from './agent/suite-agent.mjs';
 import { planningDevice } from './agent/planning-device.mjs';
@@ -172,7 +174,7 @@ const runtime=faultRuntime({request:pageRequest,mobile:pageMobile,nativeRequest,
 const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4})(\d{4})$/, '$1 $2 $3')]
   .filter(Boolean).reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
 const progress=terminalProgress({clean:safe});
-let leader;
+let leader,business;
 const navigation=planningDevice({device:borrowedDevice,lease,context:execution.current,log:progress.activity,
   render:process.env.IOS_AGENT_VISION==='0'?undefined:imageFilter({tools,work}),
   enabled:()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved});
@@ -543,7 +545,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   const title = attempt === 1 ? testCase.title : `${testCase.title}（第 ${attempt} 次）`;
   execution.reset(testCase.id);
   const branch=testCase.learned;
-  let trace,activeStep,taskRequirements;
+  let trace,activeStep,taskRequirements,analysisResult;
   const director=mode==='replay' || branch?.discovery?undefined:leader;
   const beforeTool=director?async step=>{
     activeStep={action:step.action,expected:step.expect,prior:activeStep?.prior};
@@ -568,6 +570,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     if(director){
       const decisions=director.take();
       summary.planning=decisions;
+      if(business)summary.business={...await business.report(),analysis:analysisResult};
       summary.calls+=decisions.length;
       summary.tokens+=decisions.reduce((n,d)=>n+(d.tokens??0),0);
     }
@@ -741,7 +744,16 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     if (error.code==='IOS_PAYMENT_HANDOFF') {
       paymentHandoffUnresolved=true;
       preservedEvidence={screenshotError:'支付跳转或人工返回未确认，不采集外部 App 画面'};
-    } else await handleException(error);
+    } else {
+      await handleException(error);
+      if(director && business && !driverTimedOut && !paymentHandoffUnresolved && !['IOS_CODEX_BLOCKED','RESTORE_FAILED'].includes(error.code)){
+        try{
+          const screen=await timing.pause(()=>navigation.inspect());
+          analysisResult=await director.analyze({failure:cleanEvidence(safe(error.message)).slice(0,160),screen});
+          console.log(`[业务分析] ${analysisResult} · 仅供复查，保留原断言结果`);
+        }catch{analysisResult='INSUFFICIENT_EVIDENCE';}
+      }
+    }
     const skipped = ['IOS_TEST_BLOCKED', 'IOS_CODEX_BLOCKED'].includes(error.code);
     console.error(skipped ? `跳过 ${title} · ${message}` : message);
     const time = secondsSince(caseStarted);
@@ -851,7 +863,10 @@ try {
   const selection=executionMode({mode:process.env.IOS_CODEX_MODE,provider:agentProvider,
     offline:process.env.IOS_TRACE_OFFLINE==='1',key:recoveryConfig.key,limit:scheduler.summary().limit});
   if(selection==='agent'){
-    leader=suiteAgent({suite:baseSuite,goal:process.env.IOS_AGENT_GOAL||baseSuite.title,config:recoveryConfig,scheduler,log:progress.activity});
+    const task=process.env.IOS_BUSINESS_TASK?JSON.parse(await readFile(process.env.IOS_BUSINESS_TASK,'utf8')):{};
+    business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
+    for(const item of business.catalog())console.log(`[业务资料] ${item.kind} · ${item.revision??''} ${item.status??'已加载'} ${item.count??''}`);
+    leader=suiteAgent({suite:baseSuite,business,goal:cleanEvidence(process.env.IOS_AGENT_GOAL||business.goal||baseSuite.title),config:recoveryConfig,scheduler,log:progress.activity});
     console.log(`主 Agent 规划整套任务 · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
   }else if(selection==='script')console.log('纯脚本执行，关闭模型和学习路径');
   else console.log(!recoveryConfig.key || agentProvider==='off' || scheduler.summary().limit===0?'本轮已关闭模型调用。':'本地脚本优先，异常时接管。');

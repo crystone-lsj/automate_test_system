@@ -136,6 +136,19 @@ try:
         if recovery:
             proof.append(escape(f"AI 回合 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
             proof.extend(escape(item) for item in recovery.get('events', []))
+            business = recovery.get('business') or {}
+            if business:
+                proof.append(escape('业务目标 · ' + (business.get('goal') or {}).get('goal','')))
+                for src in business.get('sources',[]):
+                    proof.append(escape('资料 · ' + ' · '.join(str(src[k]) for k in ['kind','name','revision','status'] if src.get(k))))
+                for query in business.get('queries',[]):
+                    proof.append(escape(f"证据查询 · {query['scope']} · {query['count']} 项 · {', '.join(query['refs'])}"))
+                for item in business.get('evidence',[]):
+                    proof.append(escape('本轮关联 · ' if item.get('correlated') else '未确认关联 · ') + escape(str(item.get('operation',item.get('status','')))))
+                if business.get('explanation'):
+                    proof.append(escape(business['explanation']))
+                if business.get('analysis'):
+                    proof.append(escape('Agent 诊断建议 · '+business['analysis']+' · 保留原断言'))
             agent = recovery.get('agent') or {}
             for search in agent.get('searches', []):
                 proof.append(escape(f"定位接管 · {search.get('surface','未确认页面')} · {search['target']} · 滚动 {len(search['actions'])} 次 · {search['status']}"))

@@ -1,3 +1,4 @@
+import {clean as cleanBusiness} from '../analysis/readers.mjs';
 import {acceptsAction,visualCommand} from './visual-actions.mjs';
 import { sdkSession } from './provider.mjs';
 import { digest } from './device.mjs';
@@ -16,7 +17,7 @@ export function executionMode({mode='auto',provider='sdk',offline=false,key,limi
 
 // All data and executable functions stay in the host. The SDK chooses identifiers
 // from a revision-bound tool menu. A decision never supplies arguments or a verdict.
-export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=console.log,goal=suite.title}) {
+export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,log=console.log,goal=suite.title}) {
   let session,closed=false,current;
   const history=[],pending=[];
   const record=event=>{pending.push(event);log(`[主 Agent] ${event.phase} · ${event.action}`);};
@@ -27,7 +28,7 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
     const skip=scheduler.admit();if(skip)throw blocked(skip);
     let turn;
     try {
-      session??=await connect({...config,mode:'sdk'});
+      session??=await connect({...config,business,mode:'sdk'});
       turn=await session.decide({planning:true,summary,image,signal:AbortSignal.timeout(120000)});
     }catch(error){
       scheduler.charge(null);record({phase,action:'unavailable',tokens:null});
@@ -37,6 +38,7 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
     const action=acceptsAction(summary,turn.action)?turn.action:'invalid';
     record({phase,action,surface:summary.screen?.surface,visual:image?(summary.screen?.crop?'crop':'full'):undefined,tokens:turn.tokens??null,inputTokens:turn.inputTokens,outputTokens:turn.outputTokens});
     if(action==='stop'||action==='invalid')throw blocked(action==='stop'?'主 Agent 请求停止，原验收条件尚未完成':'拒绝未注册的执行动作');
+    if(phase==='diagnosis')business?.explain?.(cleanBusiness(turn.explanation).slice(0,1200));
     return action;
   }
   return {
@@ -46,13 +48,19 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
       return cases.find(c=>`case:${c.id}`===action);
     },
     async begin(testCase,{requirements=[],steps=[],startup}){
-      current={id:testCase.id,goal:safeTitle(testCase.title),requirements:requirements.slice(0,10),
+      current={id:testCase.id,goal:safeTitle(testCase.title),business:business?.begin(testCase),requirements:requirements.slice(0,10),
         remaining:steps.map(code).filter(Boolean),completed:[],evidence:{},paused:false,revision:0};
       await decide('start',[startup?'prepare-session':'resume-session'],{task:current});
     },
     async path(origin,steps){
       const action=await decide('path',['reuse-path','fresh-script'],{task:current,origin,steps:steps.map(code)});
       return action==='reuse-path';
+    },
+    async analyze({failure,screen}){
+      if(!business||!current)return;
+      const report=await business.report();
+      const actions=['NORMAL_VARIANT','NEW_SCENARIO','SCRIPT_ERROR','LOCATOR_ERROR','TEST_DATA_ERROR','FRONTEND_DEFECT','BACKEND_DEFECT','BRIDGE_ERROR','ENVIRONMENT_ERROR','REQUIREMENT_CONFLICT','INSUFFICIENT_EVIDENCE'];
+      return decide('diagnosis',actions,{task:current,failure,screen:screen?.summary,evidence:report.evidence.slice(-8)},screen?.image);
     },
     async recover({inspect,operate,check,target,step}){
       if(!current)return;
@@ -81,6 +89,7 @@ export function suiteAgent({suite,config,scheduler,connect=sdkSession,log=consol
       }
     },
     async before(step,{inspect,operate,autoObserve=false,ledger=()=>({}),pause=fn=>fn()}={}){
+      business?.step(step.action);
       const name=code(step.action);if(!current || !name)throw blocked('缺少可执行脚本工具');
       // Yield only between atomic tools. The current closure and completed
       // writes remain intact even when the agent changes its navigation plan.
