@@ -18,13 +18,13 @@ export function executionMode({mode='auto',provider='sdk',offline=false,key,limi
 // All data and executable functions stay in the host. The SDK chooses identifiers
 // from a revision-bound tool menu. A decision never supplies arguments or a verdict.
 export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,log=console.log,goal=suite.title}) {
-  let session,closed=false,current;
+  let session,closed=false,current,memory;
   const history=[],pending=[];
   const record=event=>{pending.push(event);log(`[主 Agent] ${event.phase} · ${event.action}`);};
   async function decide(phase,actions,detail={},image) {
     if(closed)throw blocked('本轮 Agent 会话已结束');
     const summary={suite:code(suite.id),goal:safeTitle(goal),phase,
-      history:history.slice(-12),...detail,actions:[...actions,'stop']};
+      history:history.slice(-12),memory:memory?.context(),...detail,actions:[...actions,'stop']};
     const skip=scheduler.admit();if(skip)throw blocked(skip);
     let turn;
     try {
@@ -42,12 +42,14 @@ export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,l
     return action;
   }
   return {
+    bindMemory(store){memory=store;business?.bindMemory?.(store);},
     async select(cases){
       const choices=cases.map(c=>({id:c.id,goal:safeTitle(c.title)}));
       const action=await decide('suite',choices.map(c=>`case:${c.id}`),{pending:choices});
       return cases.find(c=>`case:${c.id}`===action);
     },
     async begin(testCase,{requirements=[],steps=[],startup}){
+      memory?.begin(testCase.id);
       current={id:testCase.id,goal:safeTitle(testCase.title),business:business?.begin(testCase),requirements:requirements.slice(0,10),
         remaining:steps.map(code).filter(Boolean),completed:[],evidence:{},paused:false,revision:0};
       await decide('start',[startup?'prepare-session':'resume-session'],{task:current});
@@ -80,6 +82,7 @@ export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,l
         }
         if(!['observe','recheck'].includes(action)){
           last=await operate(action,frame.signature)?'performed':'stale';
+          memory?.attempt(frame.summary,action,last);
           pending.at(-1).outcome=last;
         }
         const verified=await check();
@@ -93,6 +96,7 @@ export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,l
       const name=code(step.action);if(!current || !name)throw blocked('缺少可执行脚本工具');
       // Yield only between atomic tools. The current closure and completed
       // writes remain intact even when the agent changes its navigation plan.
+      memory?.tool(name,false);
       const visits=new Map();let screen,last;
       return pause(async()=>{
         if(autoObserve && inspect && !step.barrier)screen=await inspect();
@@ -105,7 +109,7 @@ export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,l
           if(inspect && !step.barrier)actions.push('observe');
           if(screen && operate && !step.barrier)actions.push(...screen.actions);
           const chosen=await decide('plan',actions,{task,screen:screen?.summary,last,route:route.slice(-10)},screen?.image);
-          if(tools.includes(chosen))return chosen.slice(7);
+          if(tools.includes(chosen)){memory?.tool(chosen.slice(7),step.barrier);return chosen.slice(7);}
           const command=visualCommand(chosen);
           const key=digest([name,screen?.signature,current.paused,command?.op??chosen]);
           visits.set(key,(visits.get(key)??0)+1);
@@ -121,6 +125,7 @@ export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,l
           if(command?.op==='crop'){
             screen=await inspect([command.x,command.y,command.w,command.h]);last='crop';continue;
           }
+          const source=screen.summary;
           const prior=screen.summary?.page??screen.signature;
           last=await operate(chosen,screen.signature)?'performed':'stale';
           screen=await inspect();
@@ -132,15 +137,17 @@ export function suiteAgent({suite,config,scheduler,business,connect=sdkSession,l
             if(index>=0)route.splice(index+1);else route.push(destination);
             if(destination===prior)last='same-page';
           }
+          memory?.attempt(source,chosen,last,destination);
         }
       });
     },
     complete(action,evidence){
       if(evidence && /^[a-z-]{2,48}$/.test(evidence))current.evidence[action]=evidence;
+      memory?.complete(action);
       current.completed.push(action);
       current.remaining=current.remaining.filter(a=>a!==action);
     },
-    end(id,status){history.push({id,status,completed:current?.completed.slice(-10)??[]});current=undefined;},
+    end(id,status){memory?.end(id,status,current?.evidence);history.push({id,status,completed:current?.completed.slice(-10)??[]});current=undefined;},
     take(){return pending.splice(0);},
     async close(){if(!closed){closed=true;await session?.close();}}
   };

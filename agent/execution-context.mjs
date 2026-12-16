@@ -2,7 +2,7 @@ import { digest } from './device.mjs';
 
 // Titles are for the terminal and reports. Only script-owned IDs and policy
 // metadata are returned to the recovery and model layers.
-export function executionContext(suiteId) {
+export function executionContext(suiteId,onWrite) {
   let caseId, page={}, previousPage, history=[], writes=new Map();
   function current() {return {...page,previousPage,history:[...history]};}
   return {
@@ -22,8 +22,10 @@ export function executionContext(suiteId) {
     async once(key,operation) {
       if(writes.has(key))throw Object.assign(Error('本条用例已发起该业务操作，禁止重复执行'),{code:'WRITE_FENCED'});
       writes.set(key,'unknown');
+      onWrite?.(key,'unknown');
       const result=await operation();
       writes.set(key,'confirmed');
+      onWrite?.(key,'confirmed');
       return result;
     },
     ledger:()=>Object.fromEntries(writes),

@@ -86,8 +86,13 @@ export async function createBusiness({repo,tools,suite,task={},offline=false,rec
     return {currentEvents:proven.length,orderInList:overlaps?'matched':orders.length&&lists.length?'not-seen-in-captured-pages':'unknown'};
   }
   const installed=suite.cases.map(c=>({id:c.id,title:clean(c.title)}));
-  const scopes=['all','requirements','rules','cases','ios','h5','network','logs','design'];
-  const workspace={goal:taskGoal,catalog:()=>catalog,
+  let recall=()=>[];
+  const scopes=['memory','all','requirements','rules','cases','ios','h5','network','logs','design'];
+  const workspace={goal:taskGoal,
+    memoryRules:goals.memoryRules??[],
+    revision:hash(JSON.stringify([goals,taskGoal,docs.map(d=>[d.name,d.revision,hash(d.lines.join('\n'))])])),
+    bindMemory(store){recall=store.recall;},
+    catalog:()=>catalog,
     begin(test){
       caseId=test.id;stepId=undefined;explanation=undefined;start=Date.now();queries.length=0;
       const key=test.source?.id??caseId;
@@ -109,8 +114,9 @@ export async function createBusiness({repo,tools,suite,task={},offline=false,rec
     async query({scope='all',keyword='',path,line=1}={}){
       if(!scopes.includes(scope)||typeof keyword!=='string'||keyword.length>100||typeof path!=='string'&&path!==undefined||!Number.isInteger(line)||line<1)throw Error('查询参数无效');
       const term=keyword.trim().toLowerCase();
-      if(!term && !path && !['rules','network','logs','cases'].includes(scope))throw Error('需要查询关键词或已知相对文件名');
+      if(!term && !path && !['memory','rules','network','logs','cases'].includes(scope))throw Error('需要查询关键词或已知相对文件名');
       let rows=[];
+      if(!path && ['memory','all'].includes(scope))rows.push(...recall(term));
       if(scope==='all'||scope==='cases')rows.push(...installed.filter(c=>!path&&JSON.stringify(c).toLowerCase().includes(term)));
       if(scope==='rules')rows.push(...rules.filter(r=>r.text.toLowerCase().includes(term)));
       if(['all','requirements','design'].includes(scope))for(const doc of docs){

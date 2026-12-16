@@ -136,6 +136,11 @@ try:
         if recovery:
             proof.append(escape(f"AI 回合 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
             proof.extend(escape(item) for item in recovery.get('events', []))
+            memory = recovery.get('memory') or {}
+            if memory:
+                proof.append(escape(f"任务记忆 · {'中断恢复' if memory.get('resumed') else '正常执行'} · 此前结束 {len(memory.get('finished', []))} 条 · 已尝试动作 {len(memory.get('attempts', []))} 次"))
+                for rule in memory.get('rules', []):
+                    proof.append(escape(f"已验证经验 · {rule['source']} · {rule['observed']} · {rule['text']}"))
             business = recovery.get('business') or {}
             if business:
                 proof.append(escape('业务目标 · ' + (business.get('goal') or {}).get('goal','')))
