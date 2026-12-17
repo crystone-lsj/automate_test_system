@@ -7,6 +7,7 @@ import { deviceTools } from '../../ios-mcp-device.mjs';
 import { createPageTiming } from '../../ios-page-timing.mjs';
 import { exclusiveDevice } from '../../agent/device.mjs';
 import { faultRuntime } from '../../agent/fault-runtime.mjs';
+import { runMonitor } from '../../agent/run-monitor.mjs';
 import { runnerRecovery } from '../../agent/runner-recovery.mjs';
 import { loadCodex } from '../../agent/sdk-runtime.mjs';
 import { poll } from '../../学什么测试用例仓库/pages/poll.mjs';
@@ -51,7 +52,10 @@ try {
     };
     const request=async()=>{lease.assertOwner();return source();};
     const device={session:()=> 'simulator',context:()=> 'NATIVE_APP',folder,uncertain:()=>false,timeout:()=>{},tools:opts=>deviceTools({...opts,wdaFetch})};
-    const recovery=await runnerRecovery({id:offline?'second':'first',suite:'local',caseRepo:folder,lease,timing,device,request,offline,
+    const monitor=runMonitor();
+    monitor.start({action:'check-account'});monitor.complete('check-account');
+    monitor.start({action:'read-orders',expect:'pending-orders'});
+    const recovery=await runnerRecovery({info:()=>({monitor:monitor.snapshot()}),discoverOnSuccess:false,id:offline?'second':'first',suite:'local',caseRepo:folder,lease,timing,device,request,offline,
       config:{key:'synthetic',model:'gpt-6-sol',baseUrl:'https://offline.invalid/v1',Codex:LocalSDK}});
     const runtime=faultRuntime({request,recovery:()=>recovery});
     const result=await poll(runtime.request,Date.now,5)(async()=> (await runtime.request('GET','/source')).includes('还没有') && [],'未识别待支付列表或空态',5);
@@ -59,6 +63,9 @@ try {
     const report=await recovery.finish(true);reports.push(report);
     assert.equal(report.agent.restored,1);assert.equal(report.calls,offline?0:1);
     assert.equal(report.agent.replays,Number(offline));
+    const record=report.agent.records[0];
+    assert.equal(record.monitor.current.action,'read-orders');
+    assert.equal(record.exploration.length,2);
   }
   await writeFile(join(folder,'result.json'),JSON.stringify({model:'local-simulated',device:'simulated',reports},null,2));
   console.log('PASS SDK/CLI → MCP → 原检查 → 跨用例离线回放',folder);

@@ -14,7 +14,7 @@ const term = reason => Object.assign(Error(reason),{safe:true});
 // A takeover runs within the original awaited checkpoint. The model may operate the borrowed device,
 // but only the original script's passed() callback can certify and persist a recovery.
 export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),remaining,clock=Date.now,
-  suite='ios',learning,knowledge,visualFallback,scheduler=aiScheduler(),failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
+  suite='ios',learning,knowledge,visualFallback,diagnose:plannerDiagnosis,scheduler=aiScheduler(),failedFaults=new Set(),sdkDevice,uncertain=()=>false,connect=sdkSession,pause=run=>run(),provider=decisionProvider,log=console.log,canUseModel=()=>true}) {
   const report={provider:config.mode??'responses',attempts:0,calls:0,tokens:0,unknownUsage:0,restored:0,replays:0,records:[]};
   function charge(turn){
     scheduler.charge(turn.tokens);
@@ -37,7 +37,9 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     const end=clock()+sdkMs;
     const budget=()=>end-clock();
     const discovered=[];
-    const host=sdkDevice({goal,budget,record,scroll,contextInfo:info(),faultLabel,route,
+    const contextInfo=info();
+    if(contextInfo.monitor)record.monitor=contextInfo.monitor;
+    const host=sdkDevice({goal,budget,record,scroll,contextInfo,faultLabel,route,
       terms:learning?.terms,onBranch:(path,expect)=>discovered.push({path,expect}),
       verifyAction:faultLabel?check:undefined});
     let sdk;
@@ -263,7 +265,8 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     if (offline || !config.key || !canUseModel() || report.attempts>=limit.attempts) {
       item.skip=report.attempts>=limit.attempts?'接管次数已用尽':'离线、未配置密钥或模型不可用';return;
     }
-    const skip=scheduler.admit(faultIdentity(info(),item.reason,signature??summary));
+    const diagnosisKey=faultIdentity(info(),item.reason,signature??summary);
+    const skip=scheduler.admit(diagnosisKey);
     if(skip){item.skip=skip;item.detail??=skip;return;}
     log(`[异常诊断] ${id} · ${item.reason} · 只读分析，不执行设备操作`);
     const client=provider({...config,mode:sdkMode?'sdk':'responses'});
@@ -323,7 +326,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
   const handled=new WeakSet();
   // Failure scopes are created on demand, after an actual exception. Only the
   // original predicate can supply the value used by the next line of the case.
-  async function recoverFault(error,{signature,label,check,capture,method=false,route,target}) {
+  async function recoverFault(error,{signature,label,check,capture,method=false,route,target,confirmed=false}) {
     if (handled.has(error) || lease.busy() || uncertain())return;
     handled.add(error);
     const start=clock();
@@ -337,7 +340,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     try {
       const evidence=await capture?.();
       if (/^evidence\/failure-\d+\.png$/.test(evidence?.screenshot)) item.screenshot=evidence.screenshot;
-      const local=!route && await lease.borrow(probe);
+      const local=!confirmed && !route && await lease.borrow(probe);
       if(local){item.status='recovered';item.message='重新读取已满足原检查条件';return local;}
       if (uncertain())return;
       const end=clock()+10000;
@@ -397,7 +400,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       // yield to the suite's visual planner. Its check is the original predicate.
       if(visualFallback && !method && !route && !acted && !uncertain() && record?.calls &&
          !record.actions.length && !record.tools?.some(t=>['click_element','go_back','input_text','scroll_page'].includes(t.tool)) &&
-         ['UI_STALLED','UI_WAIT_TIMEOUT'].includes(error.code)){
+         ['UI_STALLED','UI_WAIT_TIMEOUT','UI_MISMATCH','UI_UNSTABLE','ERR_ASSERTION','OPERATION_FEEDBACK'].includes(error.code)){
         failedFaults.add(failureKey);
         const restored=await visualFallback({target,check:()=>lease.borrow(probe)});
         if(restored?.ok && !uncertain()){
@@ -419,7 +422,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     }
   }
   const fault=(error,options)=>pause(()=>recoverFault(error,options));
-  const exception=exceptionHandler({report,lease,observe,info,clock,pause,diagnose,uncertain,log});
+  const exception=exceptionHandler({report,lease,observe,info,clock,pause,diagnose,uncertain,log,incident:plannerDiagnosis});
   async function explore(options) {
     const index=report.diagnostics.length;
     log(`[可选导航] ${options.route.button} · ${options.existing?'复核已有路径':'检查历史路径'}`);

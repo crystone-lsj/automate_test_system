@@ -42,6 +42,15 @@ export async function prepare({folder,labels,target,complete,heading,onStage=()=
     let opened=false;
     for(let i=0;i<10;i++) {
       const data=await api.invoke('get_native_elements',{filter:'学习'});
+      if(navigationLab && i===4 && !data.blocked && !data.elements.length){
+        const screen=await api.invoke('get_native_elements',{});
+        if(!screen.blocked && screen.total===0 && !(await api.invoke('get_webviews')).webviews.length){
+          onStage('启动后无可见控件及 WebView，重启一次');
+          for(const script of ['mobile: terminateApp','mobile: launchApp'])await req('POST','/execute/sync',{script,args:[{bundleId}]});
+          await delay(2500);
+          continue;
+        }
+      }
       const tabs=data.elements.filter(e=>e.label==='学习'&&e.role==='Button'&&e.clickable);
       if(!data.blocked && tabs.length===1){await api.invoke('click_element',{id:tabs[0].id});opened=true;break;}
       await delay(350);

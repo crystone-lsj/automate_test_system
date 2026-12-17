@@ -23,7 +23,7 @@ export function localVision({ tools, work, screenshot, note = () => {}, remainin
     }
     return path;
   }
-  return async function recognize(method = 'ocr') {
+  return async function recognize(method = 'ocr', {assertion=false}={}) {
     if (failed.has(method)) return [];
     const file = join(work, `local-${randomUUID()}.png`);
     try {
@@ -36,7 +36,8 @@ export function localVision({ tools, work, screenshot, note = () => {}, remainin
       if (method !== 'ocr') return boxes ? [{ ...boxes, method: 'template' }] : [];
       // A dimmed heading is a page anchor only. Require two agreeing readings at lower confidence.
       const title = item => item.label.replace(/\s+/g, '');
-      return boxes.filter(item => item.confidence >= 0.75 || (item.confidence >= .5 && /^第\d+讲专属探索$/.test(title(item)) &&
+      return boxes.filter(item => item.confidence >= 0.75 ||
+        (assertion && item.confidence>=.5 && /[¥￥]|应付款|应付金额/.test(item.label)) || (item.confidence >= .5 && /^第\d+讲专属探索$/.test(title(item)) &&
         boxes.some(other => other !== item && other.confidence >= .5 && title(other) === title(item) && Math.abs(other.y - item.y) > .025)))
         .map(item => ({ ...item, method }));
     } catch {

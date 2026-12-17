@@ -1,3 +1,9 @@
+import {withFrame} from './agent/visual-frame.mjs';
+import {pageStability,guardedQuery,stableRead,nativeReadiness} from './agent/page-stability.mjs';
+import {informational} from './agent/operation-feedback.mjs';
+import {assertionDevice,reviewAssertion} from './agent/assertion-review.mjs';
+import {runMonitor} from './agent/run-monitor.mjs';
+import {reviewLogin} from './agent/startup-review.mjs';
 import { taskMemory } from './agent/task-memory.mjs';
 import { createBusiness } from './analysis/workspace.mjs';
 import { clean as cleanEvidence } from './analysis/readers.mjs';
@@ -116,6 +122,13 @@ let deviceId;
 let failure;
 let stage = 'Read IPA metadata';
 const timing = createPageTiming();
+const stability=pageStability({onToast:async()=>{
+  noteLocal('预期交互：等待临时提示自动消失，继续核对原步骤');
+  await captureEvent('临时提示');
+},onModal:key=>captureEvent('页面弹窗',key),onNativeDialog:()=>captureEvent('原生弹窗'),report:entry=>{
+  timing.stability(entry);
+  if(entry.status==='timeout' || entry.ms>=1200)console.log(`[页面稳定] ${entry.surface} · ${entry.status} · ${entry.attempts} 次观察 · ${entry.ms} ms`);
+}});
 let evidenceId = 0;
 let currentContext;
 let driverTimedOut = false;
@@ -142,11 +155,14 @@ async function nativeRequest(route, body) {
     wdaSession = (await directWda('/status', null, 1800)).sessionId;
     if (!wdaSession) throw new Error('无法读取本轮 WDA 会话');
   }
-  return (await directWda(`/session/${encodeURIComponent(wdaSession)}${route}`, body, timing.remaining(5500))).value;
+  const read=async()=> (await directWda(`/session/${encodeURIComponent(wdaSession)}${route}`, body, timing.remaining(5500))).value;
+  if(route==='/source' && !body && shouldSettle())return stability.native(read,timing.remaining(15000));
+  return read();
 }
 
 const lease=exclusiveDevice();
 const borrowedDevice={session:()=>session,context:()=>currentContext,uncertain:()=>driverTimedOut,
+  foreground:async()=> (await directWda('/wda/activeAppInfo')).value?.bundleId===bundleId,
   folder:dirname(report),timeout:()=>{driverTimedOut=true;},info:()=>({type:buildInfo?.device,os:buildInfo?.os})};
 let recovery;
 let replayOffline = false;
@@ -169,17 +185,20 @@ const attemptedEntries=new Set();
 let memory,taskCases,memoryScope;
 const execution=executionContext(baseSuite.id,(key,state)=>memory?.write(key,state));
 const scheduler=aiScheduler();
-const runtime=faultRuntime({request:pageRequest,mobile:pageMobile,nativeRequest,recovery:()=>recovery,
-  enabled:()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved,
-  context:execution.current,once:execution.once,onException:handleException});
+const runtime=faultRuntime({request:pageRequest,readRequest:pageRead,mobile:pageMobile,nativeRequest,recovery:()=>recovery,
+  enabled:()=>!!session && (startupPassed || !!startupDirector) && !driverTimedOut && !paymentHandoffUnresolved,
+  context:execution.current,once:execution.once,resolveWrite:execution.resolveWrite,onException:handleException,onEvidence:captureEvent,
+  onReview:(ok,round=2)=>noteLocal(ok?`页面核对 ${round}/2 通过，继续原步骤`:'页面复查 2/2 仍不符合预期，进入异常处理')});
 
 const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4})(\d{4})$/, '$1 $2 $3')]
   .filter(Boolean).reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
 const progress=terminalProgress({clean:safe});
-let leader,business;
+let leader,business,startupDirector,monitor;
+const proactiveAgent=process.env.IOS_AGENT_PROACTIVE==='1';
+const renderFrame=process.env.IOS_AGENT_VISION==='0'?undefined:imageFilter({tools,work});
 const navigation=planningDevice({device:borrowedDevice,lease,context:execution.current,log:progress.activity,
-  render:process.env.IOS_AGENT_VISION==='0'?undefined:imageFilter({tools,work}),
-  enabled:()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved});
+  render:renderFrame,
+  enabled:()=>!!session && (startupPassed || !!startupDirector) && !driverTimedOut && !paymentHandoffUnresolved});
 const xml = value => String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 
 function mobile(command, args = {}, timeout) {
@@ -188,8 +207,10 @@ function mobile(command, args = {}, timeout) {
 }
 
 function beginPage(title, options) {
+  stability.invalidate();
   execution.begin(title,options);
   memory?.page(execution.current());
+  monitor?.page(execution.current());
   timing.begin(title, options);
   stage = title;
   progress.step(title);
@@ -201,27 +222,63 @@ function setStage(name, expected) {
   progress.step(name);
 }
 
+function shouldSettle(){
+  const {phase,intent}=execution.current();
+  return !driverTimedOut && !paymentHandoffUnresolved && !['manual','handoff','submission'].includes(phase) && intent!=='manual';
+}
+async function pageRead(method,route,body,timeout=15000){
+  if(!shouldSettle() || !currentContext?.startsWith('WEBVIEW') || route!=='/execute/sync' || body?.script?.startsWith('mobile:'))
+    return pageRequest(method,route,body,timeout);
+  const query=guardedQuery(body);
+  return stability.web(()=>deviceCommand(method,route,query,timeout),currentContext,timing.remaining(15000));
+}
+runtime.request.stableRead=(read,key,timeout=15000)=>stability.confirm(read,key,timing.remaining(timeout));
 async function pageRequest(method, route, body, timeout = 15_000) {
+  const call=()=>deviceCommand(method,route,body,timeout);
+  if(method==='GET' && route==='/source' && shouldSettle() && !currentContext?.startsWith('WEBVIEW'))return stability.native(call,timing.remaining(15000));
+  if(method==='POST' && route!=='/elements' && route!=='/context' && !['mobile: getContexts','mobile: activeAppInfo'].includes(body?.script))stability.invalidate();
+  return call();
+}
+async function deviceCommand(method, route, body, timeout = 15_000) {
   lease.assertOwner();
   const maximum = timing.remaining(timeout);
   const start = performance.now();
-  let label;
-  if (route === '/context' && method === 'POST') label = '切换上下文';
+  let label,failed=true;
+  if (/^\/element\/[^/]+\/(click|clear|value)$/.test(route)) {
+    const op={click:'点击',clear:'清空',value:'输入'}[route.split('/').at(-1)];
+    label=execution.current().pageId==='password-login'?`${stage} · ${op}`:op;
+  } else if(route==='/alert/text')label='读取系统弹窗';
+  else if(body?.script?.startsWith('mobile:') && body.script!=='mobile: getContexts')label='原生操作';
+  else if (route === '/context' && method === 'POST') label = '切换上下文';
   else if (route === '/contexts' || body?.script === 'mobile: getContexts') label = '查找 WebView';
   else if (['/source', '/execute/sync'].includes(route) && !body?.script?.startsWith('mobile:')) label = '读取页面';
   else if (route === '/elements' || route.endsWith('/displayed') || route.endsWith('/enabled')) label = '查询控件';
   try {
-    const value = await request(method, `/session/${session}${route}`, body, maximum);
+    let value;
+    try {
+      value=await request(method,`/session/${session}${route}`,body,maximum);
+    } catch(error) {
+      if(method!=='GET' || route!=='/alert/text' || !['TimeoutError','AbortError'].includes(error.name))throw error;
+      noteLocal('读取系统弹窗超时，重新查询一次');
+      const retry=timing.remaining(10000);
+      value=await request(method,`/session/${session}${route}`,body,retry);
+    }
+    failed=false;
     if (route === '/context' && method === 'POST') currentContext = body.name;
     return value;
   } catch (error) {
     if (['TimeoutError', 'AbortError'].includes(error.name) || error.webdriverError === 'invalid session id') {
       driverTimedOut = true;
-      console.warn(`${label ?? '设备命令'}超时或会话失效，下条用例前检查连接。`);
+      console.warn(`${label ?? '设备命令'}超时或会话失效，操作结果待复核。`);
     }
     throw error;
   } finally {
-    if (label) timing.command(label, performance.now() - start);
+    monitor?.command(method,route,performance.now()-start,failed);
+    if (label) {
+      const elapsed=performance.now()-start;
+      timing.command(label,elapsed);
+      if(elapsed>=3000)console.log(`[慢命令] ${label} · ${(elapsed/1000).toFixed(1)} 秒`);
+    }
   }
 }
 
@@ -231,31 +288,94 @@ function observePage({ title, url, state }) {
   timing.observe({ title: safe(title ?? ''), url: safe(cleanPageUrl(url)), state: state ? safe(state) : undefined });
 }
 
+// Report frames stay local. Never let a capture failure change a business result.
+let timeline=[], lastEvent;
+function resetFrames(){timeline=[];lastEvent=undefined;}
+function frameInfo(reason){
+  return {reason,stage:safe(stage),time:new Date().toTimeString().slice(0,8)};
+}
+async function requireApp(){
+  if(!session || !bundleId || paymentHandoffUnresolved || !await borrowedDevice.foreground())
+    throw Error('未确认学什么在前台，已跳过截图');
+}
+async function captureFrame(kind,reason){
+  const frame=frameInfo(reason);
+  try{
+    await requireApp();
+    let data;
+    try{
+      data=(await directWda('/screenshot')).value;
+      if(!data || typeof data!=='string')throw Error('空截图');
+      frame.source='WebDriverAgent';
+    }catch(error){
+      if(kind==='event' || driverTimedOut)throw error;
+      await requireApp();
+      data=await request('GET',`/session/${session}/screenshot`,null,6000);
+      frame.source='Appium';
+    }
+    if(!data || typeof data!=='string')throw Error('空截图');
+    await requireApp();
+    const folder=join(dirname(report),'evidence');
+    await mkdir(folder,{recursive:true});
+    const file=`${kind}-${++evidenceId}.png`;
+    await writeFile(join(folder,file),Buffer.from(data,'base64'),{mode:0o600});
+    frame.screenshot=`evidence/${file}`;
+  }catch(error){frame.error=safe(error.message);}
+  return frame;
+}
+async function captureEvent(reason,key=''){
+  if(!session || !shouldSettle())return;
+  const id=JSON.stringify([stage,reason,key]);
+  if(lastEvent===id)return;
+  lastEvent=id;
+  timeline.push(await timing.exclude(()=>captureFrame('event',reason)));
+}
+async function finalEvidence(evidence={}){
+  const final=await timing.exclude(()=>captureFrame('final','结束页面'));
+  const result={...evidence,final,timeline};
+  resetFrames();
+  return result;
+}
+
+async function settledEvidence(evidence,folder){
+  if(!shouldSettle() || !startupPassed || lease.busy() || !await borrowedDevice.foreground())return;
+  const deadline=performance.now()+15000;
+  const initial=currentContext||'NATIVE_APP';
+  const api=deviceTools({session,folder,agentOnly:true,initialContext:initial,remaining:()=>deadline-performance.now(),onTimeout:borrowedDevice.timeout});
+  await lease.borrow(async()=>{
+    try{
+      await stableRead(()=>withFrame(api,initial,[],frame=>{
+        if(frame.loading)return;
+        const key=frame.web?frame.state:nativeReadiness(frame.tree);
+        return key && digest([frame.page,key]);
+      }),{surface:'失败取证',key:key=>key,report:event=>{evidence.stability=event;}});
+      if(!shouldSettle())return;
+      await requireApp();
+      const pixels=await api.visual('image');
+      await requireApp();
+      const file=`stable-${++evidenceId}.png`;
+      await writeFile(join(folder,file),pixels,{mode:0o600});
+      evidence.stableScreenshot=`evidence/${file}`;
+      timeline.push({...frameInfo('页面稳定后'),screenshot:evidence.stableScreenshot});
+      console.log('[页面稳定] 已保留异常首帧和稳定后的截图');
+    }catch(error){
+      if(error.code==='RESTORE_FAILED')borrowedDevice.timeout();
+      evidence.stability??={status:'unavailable'};
+    }
+  });
+}
+
 async function failureEvidence(screenshotOnly = false) {
   const evidence = { screenshot: '', page: undefined };
   if (!session) return evidence;
   const prefix = `/session/${session}`;
-  try {
-    let data;
-    try {
-      data = (await directWda('/screenshot')).value;
-      if (typeof data !== 'string' || !data.length) throw new Error('空截图');
-      evidence.source = 'WebDriverAgent';
-    } catch (error) {
-      evidence.wdaError = safe(error.message);
-      data = await request('GET', `${prefix}/screenshot`, null, 6000);
-      evidence.source = 'Appium';
-    }
-    if (typeof data !== 'string' || !data.length) throw new Error('空截图');
-    const folder = join(dirname(report), 'evidence');
-    await mkdir(folder, { recursive: true });
-    const file = `failure-${++evidenceId}.png`;
-    await writeFile(join(folder, file), Buffer.from(data, 'base64'));
-    evidence.screenshot = `evidence/${file}`;
-    console.log(`已通过 ${evidence.source} 保存失败截图`);
-  } catch (error) {
-    evidence.screenshotError = [evidence.wdaError && `WDA ${evidence.wdaError}`, safe(error.message)].filter(Boolean).join(' · ');
-  }
+  const frame=await captureFrame('failure','异常首帧');
+  timeline.push(frame);
+  if(!frame.screenshot)return {...evidence,screenshotError:frame.error};
+  evidence.screenshot=frame.screenshot;
+  evidence.source=frame.source;
+  console.log(`已通过 ${frame.source} 保存失败截图`);
+  if(!screenshotOnly)await settledEvidence(evidence,join(dirname(report),'evidence')).catch(()=>{evidence.stability={status:'unavailable'};});
   try {
     if (screenshotOnly || driverTimedOut) return evidence;
     if (currentContext?.startsWith('WEBVIEW')) {
@@ -284,7 +404,7 @@ async function handleException(error, options={}) {
       return preservedEvidence;
     }});
     // A later failure must not inherit evidence from a recovered step.
-    if (restored) preservedEvidence=undefined;
+    if (restored){preservedEvidence=undefined;await captureEvent('异常恢复后');}
     return restored;
   } catch {console.warn('异常诊断未完成，保留原错误');return false;}
 }
@@ -444,10 +564,21 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
   installedOnce = true;
   let screenReader;
   const app = createApp({
-    now: timing.now, firstStudent: baseSuite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
+    now: timing.now, preferFirstStudent:baseSuite.id==='parent-payment', firstStudent: baseSuite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
     request:runtime.request, mobile:runtime.mobile, nativeRequest:runtime.nativeRequest,
     phone, password, beginPage, setStage, observePage,
-    locator: { resolve: resolveTarget, recognize, note: noteLocal, async confirmSession() {
+    locator: { resolve: resolveTarget, recognize, note: noteLocal,
+      startupDecision:(action,state)=>startupDirector && timing.pause(()=>startupDirector.startup(action,state)),
+      async reviewLogin(parse,applied){
+        if(!driver.alive() || !session || paymentHandoffUnresolved)return;
+        const original=session;
+        const result=await timing.pause(()=>reviewLogin({parse,applied,bundleId,read:(route,body,timeout)=>{
+          lease.assertOwner();
+          return request(body?'POST':'GET',`/session/${original}${route}`,body,timeout);
+        }}));
+        if(result && session===original && driver.alive()){driverTimedOut=false;return result;}
+      },
+      async confirmSession() {
       if (await request('GET', `/session/${session}/context`, null, 5500) !== 'NATIVE_APP') throw Error('未确认原生会话');
       driverTimedOut = false;
     }, async preserve() {
@@ -553,16 +684,25 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   const title = attempt === 1 ? testCase.title : `${testCase.title}（第 ${attempt} 次）`;
   execution.reset(testCase.id);
   const branch=testCase.learned;
-  let trace,activeStep,taskRequirements,analysisResult;
+  let trace,activeStep,taskRequirements,analysisResult,assertionRecord,assertionScreen;
   const director=mode==='replay' || branch?.discovery?undefined:leader;
+  monitor=director?runMonitor():undefined;
   const beforeTool=director?async step=>{
     activeStep={action:step.action,expected:step.expect,prior:activeStep?.prior};
-    const selected=await director.before(step,{...navigation,ledger:execution.ledger,pause:timing.pause});
+    const selected=proactiveAgent?await director.before({...step,noExplore:!!branch},{...navigation,ledger:execution.ledger,pause:timing.pause}):step.action;
     activeStep.action=selected;
     activeStep.expected=step.options?.find(s=>s.action===selected)?.expect??step.expect;
+    if(!proactiveAgent){
+      business?.step(selected);
+      memory?.tool(selected,step.barrier);
+    }
+    monitor.start({...step,action:selected,expect:activeStep.expected});
     return selected;
   }:undefined;
-  const afterTool=(action,evidence)=>director?.complete(action,evidence);
+  const afterTool=(action,evidence)=>{
+    monitor?.complete(action,evidence);
+    director?.complete(action,evidence);
+  };
   const startup = suite.startupCase;
   const startupOnly = testCase === startup;
   const prepareStarted = Date.now();
@@ -570,6 +710,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   let pilot;
   replayOffline = false;
   localEvents = [];
+  resetFrames();
   preservedEvidence = undefined;
   recovery = undefined;
   async function finishPilot(passed) {
@@ -578,13 +719,17 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     if(director){
       const decisions=director.take();
       summary.planning=decisions;
-      if(memory)summary.memory=memory.context();
+      summary.monitor=monitor.snapshot(execution.ledger());
+      if(assertionRecord)summary.assertionReview=assertionRecord;
+      summary.coverage=director.coverage();
+      if(memory)summary.memory=structuredClone(memory.context());
       if(business)summary.business={...await business.report(),analysis:analysisResult};
       summary.calls+=decisions.length;
       summary.tokens+=decisions.reduce((n,d)=>n+(d.tokens??0),0);
     }
     if(summary.agent) {
       summary.agent.writes=execution.ledger();
+      summary.agent.operations=execution.operations();
       if(!branch && !startupOnly && !driverTimedOut && !paymentHandoffUnresolved){
         for(const entry of summary.agent.pendingExplorations??[]){
           if(attemptedEntries.has(entry.anchor) || pendingEntries.has(entry.anchor))continue;
@@ -630,19 +775,117 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const {goals,requirements}=await suiteGoals(caseRepo,baseSuite.id,[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)]);
     taskRequirements=requirements;
     recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
+      discoverOnSuccess:proactiveAgent,
+      onTransition:director?.transition,
+      diagnose:director && !branch?async item=>{
+        if(assertionRecord?.classification)return assertionRecord.classification;
+        progress.activity(`[异常接管] ${item.reason} · 按当前设备状态开放已授权能力`);
+        const snapshot=monitor.snapshot(execution.ledger());
+        const canControl=session && !driverTimedOut && !paymentHandoffUnresolved &&
+          !Object.values(execution.ledger()).includes('unknown') && execution.current().caseId===testCase.id;
+        const detail={failure:item.reason,review:assertionRecord,monitor:snapshot};
+        if(canControl){
+          const tools=planningDevice({device:borrowedDevice,lease,context:execution.current,render:renderFrame,log:progress.activity,
+            enabled:()=>!!session && !driverTimedOut && !paymentHandoffUnresolved && !Object.values(execution.ledger()).includes('unknown')});
+          analysisResult=await director.incident({...tools,...detail,screen:assertionScreen});
+        }else analysisResult=await director.analyze(detail);
+        return analysisResult;
+      }:undefined,
       visualFallback:director && !branch && navigation.autoObserve?
         options=>director.recover({...navigation,...options,step:activeStep?.action}):undefined,
       log:progress.activity,entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
       offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
-      config:{...recoveryConfig,mode:agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
+      config:{...recoveryConfig,mode:director?'sdk':agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
       info:()=>{
         const steps=(testCase.source??testCase).plan?.(app,input)??[];
         const next=steps.findIndex(step=>step.action===activeStep?.action)+1;
         return {...execution.info({activeStep,build:buildInfo?.build,origin:replayOffline?'replay':'script'}),
-          remaining:steps.slice(next,next+6).map(step=>step.action)};
+          monitor:monitor?.snapshot(execution.ledger()),
+          remaining:monitor?.snapshot().remaining??steps.slice(next,next+6).map(step=>step.action)};
       }});
   }
 
+  if(recovery && !branch){
+    // No model, screenshot or extra device request on a passing predicate.
+    recovery.interaction=async(tree,dismissed)=>{
+      if(lease.busy() || !shouldSettle())return false;
+      const enabled=()=>(startupPassed || !!startupDirector) && shouldSettle() && execution.current().caseId===testCase.id &&
+        !Object.values(execution.ledger()).includes('unknown');
+      if(!enabled())return false;
+      if(currentContext==='NATIVE_APP' && /<XCUIElementTypeAlert\b[^>]*visible="true"/.test(tree??'')){
+        noteLocal('预期交互：检测到原生弹窗');
+        return timing.pause(()=>lease.borrow(async()=>{
+          if(!await borrowedDevice.foreground())return false;
+          const readAlert=async()=>{
+            const message=await pageRequest('GET','/alert/text',null,4000);
+            const labels=await pageMobile('alert',{action:'getButtons'},4000);
+            return {message,count:labels.length,label:labels[0]};
+          };
+          try{
+            const dialog=await readAlert();
+            const key=digest(dialog);
+            if(!informational(dialog) || !enabled() || dismissed.has(key))return false;
+            const fresh=await readAlert();
+            if(!informational(fresh) || fresh.label!==dialog.label || fresh.message!==dialog.message || !await borrowedDevice.foreground())return false;
+            dismissed.add(key);
+            await pageMobile('alert',{action:'accept',buttonLabel:fresh.label},5000);
+            noteLocal('预期交互：已关闭原生信息提示，重新核对原步骤');return true;
+          }catch(error){if(error.webdriverError==='no such alert')return true;throw error;}
+        }));
+      }
+      if(!stability.modal(currentContext))return false;
+      const local=assertionDevice({device:borrowedDevice,lease,context:execution.current,enabled});
+      return timing.pause(async()=>{
+        const frame=await local.capture();
+        if(!frame?.modal)return false;
+        noteLocal('预期交互：发现页面弹窗，暂停当前查找');
+        if(!frame.canDismiss || dismissed.has(frame.state))return false;
+        dismissed.add(frame.state);
+        const closed=await local.dismiss(frame.state);
+        if(closed){stability.invalidate();noteLocal('预期交互：已关闭信息提示，重新核对原步骤');}
+        return closed;
+      });
+    };
+  }
+  // The order oracle may gather additional evidence without replaying checkout.
+  runtime.request.reviewAssertion=director && !branch && business?async({allowedPage,assess})=>{
+    const eligible=()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved &&
+      execution.current().caseId===testCase.id && execution.current().stepId==='pending-orders-after' &&
+      ['pending','confirmed'].includes(execution.ledger()['place-order']) && !Object.values(execution.ledger()).includes('unknown');
+    if(assertionRecord || !eligible() || lease.busy())return false;
+    await captureEvent('待付款断言复核前');
+    assertionRecord={kind:'orders',result:'unverified',frames:[],decisions:[]};
+    const device=assertionDevice({device:borrowedDevice,lease,context:execution.current,enabled:eligible,render:renderFrame,allowedPage});
+    progress.activity('[断言复核] 重新读取待付款订单及脱敏画面，核对原断言');
+    try {
+      return await timing.pause(()=>reviewAssertion({device,assess,record:assertionRecord,log:progress.activity,
+        query:async()=>{
+          const sourceCounts=[];
+          let links={};
+          for(const [scope,keyword] of [['network','Order'],['logs','Order'],['ios','detailModel.ShortName'],['h5','ShortClassName'],['cases','hasNewUnpaid']]){
+            const result=await business.query({scope,keyword}).catch(()=>undefined);
+            if(result?.correlations)links=result.correlations;
+            sourceCounts.push({scope,count:result?.results.length??0});
+          }
+          assertionRecord.sources=sourceCounts;assertionRecord.orderInList=links.orderInList??'unknown';
+          return {...links,sourceCounts};
+        },
+        decide:async options=>{
+          assertionScreen={image:options.image,summary:options.screen};
+          const decision=await director.reviewEvidence({...options,monitor:monitor.snapshot(execution.ledger())});
+          if(decision.startsWith('classify:')){
+            analysisResult=decision.slice(9);
+            assertionRecord.classification=analysisResult;
+            return 'finish-review';
+          }
+          return decision;
+        }
+      }));
+    } catch {noteLocal('订单复核未完成，保留原始断言失败');return false;}
+  }:undefined;
+  if(proactiveAgent && director && recovery && !branch && process.env.IOS_AGENT_EXPLORE!=='0'){
+    recovery.planCoverage=(step,state)=>timing.pause(()=>director.explore({...navigation,step,state,ledger:execution.ledger}));
+  }
   const reuseStartup = startupPassed && !startupOnly;
   if(director){
     try {
@@ -668,13 +911,16 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       await pageRequest('POST', '/context', { name: 'NATIVE_APP' }, 30_000);
       const initialTree = await launchNativeApp({ allowStartupAlert: true });
       const prepare = () => startup ? startup.run(app, { initialTree }) : app.prepareForBusinessTests({ initialTree });
-      if (pilot) {
-        await pilot.run('startup', startupController(prepare), '核对启动后的隐私、系统授权与登录，使用运行器的本机登录工具。');
-      } else await prepare();
+      startupDirector=director;
+      try {
+        if (pilot) {
+          await pilot.run('startup', startupController(prepare), '核对启动后的隐私、系统授权与登录，使用运行器的本机登录工具。');
+        } else await prepare();
+      } finally {startupDirector=undefined;}
       startupPassed = true;
       preparedDevice = deviceId;
       results.push({ kind:'startup', title: startupTitle, time: secondsSince(startupStarted), pages: pageTimings(),
-        codex: startupOnly ? await finishPilot(true) : undefined });
+        evidence:await finalEvidence(),codex: startupOnly ? await finishPilot(true) : undefined });
       console.log(`用例通过 ${startupTitle}`);
     } catch (error) {
       if(error.code==='TASK_MEMORY')throw error;
@@ -684,7 +930,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       const time = secondsSince(startupStarted);
       const pages = pageTimings();
       const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
-      results.push({ kind:'startup', title: startupTitle, failure, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
+      results.push({ kind:'startup', title: startupTitle, failure, time, pages, evidence: await finalEvidence(preservedEvidence ?? await failureEvidence()), codex });
       if (!startupOnly) {
         console.error(`跳过 ${title} · 启动与登录检查失败`);
         results.push({ title, skipped: '启动与登录检查失败', time: '0' });
@@ -735,16 +981,17 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       await runTools(testCase.agentTools(app,input),{beforeTool,afterTool,input});
     } else if (testCase.plan && mode !== 'script' && process.env.IOS_TRACE_MODE !== 'off') {
       trace = {};
-      const choosePath=director?(origin,steps)=>timing.pause(()=>director.path(origin,steps)):undefined;
+      const choosePath=director && proactiveAgent?(origin,steps)=>timing.pause(()=>director.path(origin,steps)):undefined;
       await executeCase({ beforeTool,afterTool,choosePath,repo: caseRepo, platform: 'ios', testCase, fixture: input, app: () => app,
         reset: resetForCase, onStep: step=>{activeStep=step;}, offline: value => { replayOffline = value; }, report: trace, mode: process.env.IOS_TRACE_MODE });
     } else if(director){
       const steps=testCase.plan?.(app,input)??[{action:'run-case',expect:'case-assertions',run:()=>testCase.run(interruptibleApp(app,{beforeTool,afterTool}),input)}];
       await runTools(steps,{beforeTool,afterTool,input});
     } else await testCase.run(app, input);
+    const evidence=await finalEvidence();
     const codex = await finishPilot(true);
     if (codex?.script) console.log(`已保存${mode === 'replay' ? '真机验证版' : '候选回归脚本'} ${codex.script}`);
-    results.push({ title, time: secondsSince(caseStarted), pages: pageTimings(), codex });
+    results.push({ title, time: secondsSince(caseStarted), pages: pageTimings(), evidence, codex });
     console.log(`用例通过 ${title}`);
     return true;
   } catch (error) {
@@ -752,31 +999,29 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     if (error.code==='IOS_OPTIONAL_ABSENT' || branch?.discovery && !driverTimedOut && !paymentHandoffUnresolved && error.code!=='IOS_PAYMENT_HANDOFF') {
       const codex=await finishPilot(false);
       console.log(`跳过 ${title} · ${message}`);
-      results.push({title,skipped:message,optional:true,time:secondsSince(caseStarted),pages:pageTimings(),codex});
+      results.push({title,skipped:message,optional:true,time:secondsSince(caseStarted),pages:pageTimings(),evidence:await finalEvidence(),codex});
       return false;
     }
     if (error.code==='IOS_PAYMENT_HANDOFF') {
       paymentHandoffUnresolved=true;
       preservedEvidence={screenshotError:'支付跳转或人工返回未确认，不采集外部 App 画面'};
+      await handleException(error);
     } else {
       await handleException(error);
-      if(director && business && !driverTimedOut && !paymentHandoffUnresolved && !['IOS_CODEX_BLOCKED','RESTORE_FAILED'].includes(error.code)){
-        try{
-          const screen=await timing.pause(()=>navigation.inspect());
-          analysisResult=await director.analyze({failure:cleanEvidence(safe(error.message)).slice(0,160),screen});
-          console.log(`[业务分析] ${analysisResult} · 仅供复查，保留原断言结果`);
-        }catch{analysisResult='INSUFFICIENT_EVIDENCE';}
-      }
+
     }
     const skipped = ['IOS_TEST_BLOCKED', 'IOS_CODEX_BLOCKED'].includes(error.code);
     console.error(skipped ? `跳过 ${title} · ${message}` : message);
     const time = secondsSince(caseStarted);
+    if(preservedEvidence?.screenshot && !preservedEvidence.stableScreenshot && !preservedEvidence.stability){
+      await settledEvidence(preservedEvidence,join(dirname(report),'evidence')).catch(()=>{preservedEvidence.stability={status:'unavailable'};});
+    }
     const pages = pageTimings();
     const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
     const category=driverTimedOut || error.webdriverError==='invalid session id'?'environment':
       ['ERR_ASSERTION','HW_TOPIC_UNRECOGNIZED'].includes(error.code)?'business':
-      error.code==='IOS_PAYMENT_HANDOFF'?'handoff':'execution';
-    results.push({ title,category, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: preservedEvidence ?? await failureEvidence(), codex });
+      error.code==='IOS_PAYMENT_HANDOFF'?'handoff':error.code==='OPERATION_FEEDBACK'?'feedback':'execution';
+    results.push({ title,category, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: await finalEvidence(preservedEvidence ?? await failureEvidence()), codex });
     process.exitCode = 1;
     if (error.webdriverError === 'invalid session id' || !driver.alive()) {
       await stopDeviceApp().catch(error => console.error(safe(`清理设备会话失败：${error.message}`)));
@@ -830,7 +1075,7 @@ async function runInteractive() {
   try {
     while (true) {
       handoff?.ready();
-      process.stdout.write(`输入用例编码或序号（回车${leader?'由主 Agent 规划全部用例':'按顺序跑全部'}，0 结束并生成报告）：`);
+      process.stdout.write(`输入用例编码或序号（回车${proactiveAgent && leader?'由主 Agent 规划全部用例':'按顺序跑全部'}，0 结束并生成报告）：`);
       const { value, done } = await lines.next();
       if (done) return;
       if (handoff && !handoff.resume()) {
@@ -892,7 +1137,7 @@ async function runSuite(cases=suite.cases,resume=false) {
     results.push(result);
   }
   while(remaining.length){
-    const next=remaining.find(c=>c.id===interrupted)??(leader && remaining.length>1?await leader.select(remaining):remaining[0]);
+    const next=remaining.find(c=>c.id===interrupted)??(proactiveAgent && leader && remaining.length>1?await leader.select(remaining):remaining[0]);
     if(!next)throw Error('未选定有效用例');
     const passed=await runCase(next);
     remaining.splice(remaining.indexOf(next),1);
@@ -911,8 +1156,8 @@ try {
     const task=process.env.IOS_BUSINESS_TASK?JSON.parse(await readFile(process.env.IOS_BUSINESS_TASK,'utf8')):{};
     business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
     for(const item of business.catalog())console.log(`[业务资料] ${item.kind} · ${item.revision??''} ${item.status??'已加载'} ${item.count??''}`);
-    leader=suiteAgent({suite:baseSuite,business,goal:cleanEvidence(process.env.IOS_AGENT_GOAL||business.goal||baseSuite.title),config:recoveryConfig,scheduler,log:progress.activity});
-    console.log(`主 Agent 规划整套任务 · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
+    leader=suiteAgent({suite:baseSuite,business,proactive:proactiveAgent,exploration:process.env.IOS_AGENT_EXPLORE!=='0',goal:cleanEvidence(process.env.IOS_AGENT_GOAL||business.goal||baseSuite.title),config:recoveryConfig,scheduler,log:progress.activity});
+    console.log(`${proactiveAgent?'主 Agent 规划整套任务':'脚本执行 · 本地监控 · 异常时 SDK + MCP 接管'} · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
   }else if(selection==='script')console.log('纯脚本执行，关闭模型和学习路径');
   else console.log(!recoveryConfig.key || agentProvider==='off' || scheduler.summary().limit===0?'本轮已关闭模型调用。':'本地脚本优先，异常时接管。');
   if (interactive) await runInteractive();

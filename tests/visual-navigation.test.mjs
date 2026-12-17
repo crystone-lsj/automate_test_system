@@ -89,6 +89,33 @@ test('5.2 visual fault recovery accepts only a fresh host predicate result',asyn
     assert.equal(image.toString(),'masked');return {action:'point:300:350'};
   }})});
   await planner.begin({id:'fault'},{startup:true});
-  const result=await planner.recover({...f.nav,check:async()=>({ok:f.calls.at(-1)[0]==='click',value:'fresh-id'})});
+  const result=await planner.recover({...f.nav,check:async()=>({ok:f.calls.some(([operation])=>operation==='click'),value:'fresh-id'})});
   assert.deepEqual(result,{ok:true,value:'fresh-id'});await planner.close();
+});
+
+test('settling skips transient frames and loading skeletons before requiring two stable observations',async()=>{
+  const {waitForStableFrame}=await import('../agent/planning-device.mjs');
+  const frame=(state,loading=false,back=false)=>({summary:{state,loading},actions:back?['back']:[]});
+  const original=frame('origin'), destination=frame('course-list',false,true);
+  const frames=[original,undefined,frame('course-list',true,true),frame('course-list'),destination,destination];
+  let elapsed=0;
+  const result=await waitForStableFrame(async(_,settings)=>{
+    assert.equal(settings.structureOnly,true);
+    return frames.shift();
+  },{previous:original,requireBack:true,clock:()=>elapsed,sleep:async ms=>{elapsed+=ms;}});
+  assert.equal(result,destination);
+  assert.equal(elapsed,2500);
+  assert.equal(frames.length,0);
+  assert.equal(await waitForStableFrame(async()=>frame('course-list',true,true),{
+    previous:original,timeout:1500,clock:()=>elapsed,sleep:async ms=>{elapsed+=ms;},
+  }),undefined);
+});
+
+test('assertion evidence is observable without creating navigation capabilities',async()=>{
+  const f=fixture();
+  const nav=planningDevice({device:{context:()=>f.current,session:()=>1,uncertain:()=>false,tools:()=>f.api},context:()=>({phase:'assertion'}),enabled:()=>true,log:()=>{},lease:exclusiveDevice(),render:async()=>({image:Buffer.from('masked'),lines:[{}]})});
+  assert.equal(await nav.inspect(),undefined);
+  const frame=await nav.inspect(null,{assertion:true});assert.equal(frame.image.toString(),'masked');assert.equal(frame.summary.ocrLines,1);
+  assert.equal(frame.actions,undefined);assert.equal(await nav.operate('tap:0',frame.signature),false);
+  assert.ok(!f.calls.some(([name])=>['nativeTap','click','drag'].includes(name)));
 });

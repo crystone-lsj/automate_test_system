@@ -22,7 +22,8 @@ test('AT-01/19 display labels do not control recovery or leak into the model con
     assert.deepEqual(await runtime.request.attempt(title,async()=>{await runtime.request('GET','/source');throw Error(title);},async()=>false),[]);
   }
   assert.equal(ids.size,1);
-  for(const phase of ['handoff','manual','submission','assertion'])assert.equal(canResume({phase}),false);
+  for(const phase of ['handoff','manual','submission'])assert.equal(canResume({phase}),false);
+  assert.equal(canResume({phase:'assertion',intent:'observe'}),true);
 });
 
 test('AT-02 native, web and OCR stop on the first conclusive evidence, including empty values',async()=>{
@@ -36,7 +37,7 @@ test('AT-02 native, web and OCR stop on the first conclusive evidence, including
   assert.equal((await observePage('orders',{})).status,'UNKNOWN');
 });
 
-test('AT-06 five different parent cases reuse one diagnosis; changed evidence reopens admission',async()=>{
+test('AT-06 different parent cases reuse one diagnosis; changed evidence reopens admission',async()=>{
   const scheduler=aiScheduler(20),context=executionContext(parent.id);
   let calls=0;
   async function run(id,signature) {
@@ -48,7 +49,7 @@ test('AT-06 five different parent cases reuse one diagnosis; changed evidence re
     return agent.finish();
   }
   for(const {id} of parent.cases)await run(id,'same');
-  assert.equal(calls,1);assert.equal(scheduler.summary().avoided,4);
+  assert.equal(calls,1);assert.equal(scheduler.summary().avoided,parent.cases.length-1);
   await run('changed','different');assert.equal(calls,2);
   const last=await run('other','changed-again');assert.equal(last.calls,0);assert.match(last.diagnostics[0].skip,/预算/);
   assert.notEqual(faultIdentity({build:'a'},'error','same'),faultIdentity({build:'b'},'error','same'));

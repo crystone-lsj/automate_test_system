@@ -83,13 +83,13 @@ test('5.4 production runner survives process exit and runs only the interrupted 
   writeFileSync(join(tools,'app.mjs'),`export function createApp(){return {prepareForBusinessTests:async()=>{}}}`);
   writeFileSync(join(tools,'suites.mjs'),`export const suites=[{id:'demo',title:'演示回归',cases:['first','second'].map(id=>({id,title:id,account:{phone:'fake',password:'dummy'},run:async()=>{
     console.log('RUN-'+id);
-    if(id==='first'&&!process.env.IOS_AGENT_RESUME)process.exit(73);
+    if(id==='second'&&!process.env.IOS_AGENT_RESUME)process.exit(73);
   }}))}];`);
   writeFileSync(join(tools,'isolate.mjs'),`import {registerHooks} from 'node:module';
     registerHooks({load(url,ctx,next){const mod=next(url,ctx);if(url.endsWith('/agent/task-memory.mjs'))return {...mod,source:String(mod.source).replace("join(tools,'task-memory'", "join(process.env.HOME,'task-memory'")};return mod;}});`);
   const run=resume=>spawnSync(process.execPath,['--import','./tests/phase48/mock-host.mjs','--import',join(tools,'isolate.mjs'),'ios-ipa-smoke.mjs','--installed'],{encoding:'utf8',env:{PATH:process.env.PATH,HOME:tools,IOS_TEST_SUITE:'demo',IOS_CODEX_MODE:'agent',IOS_TEST_CASE_REPO:tools,IOS_SMOKE_REPORT_PATH:join(tools,'test.xml'),IOS_AGENT_RESUME:resume},timeout:15000});
-  const interrupted=run('');assert.equal(interrupted.status,73,interrupted.stderr);assert.match(interrupted.stdout,/RUN-second/);
-  const resumed=run('1');assert.equal(resumed.status,0,resumed.stderr);assert.match(resumed.stdout,/已结束 1 条/);assert.match(resumed.stdout,/RUN-first/);assert.doesNotMatch(resumed.stdout,/RUN-second/);
+  const interrupted=run('');assert.equal(interrupted.status,73,interrupted.stderr);assert.match(interrupted.stdout,/RUN-first/);
+  const resumed=run('1');assert.equal(resumed.status,0,resumed.stderr);assert.match(resumed.stdout,/已结束 1 条/);assert.match(resumed.stdout,/RUN-second/);assert.doesNotMatch(resumed.stdout,/RUN-first|MOCK_SESSION_OPEN/);
 });
 
 test('5.4 previously unknown read-only page sequence is searchable without a registered rule',t=>{

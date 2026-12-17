@@ -13,18 +13,20 @@ function classify(error) {
   if (/BSErrorCodeDescription=Locked|reason: Locked|device was not, or could not be, unlocked/i.test(error?.message)) return 'device-locked';
   if (['TypeError','ReferenceError','RangeError','SyntaxError'].includes(error?.name))return 'script';
   if (error?.code==='IOS_PAYMENT_HANDOFF')return 'handoff';
+  if (error?.code==='UI_UNSTABLE')return 'page-unstable';
   if (error?.code==='RESTORE_FAILED')return 'restore';
   if (error?.code==='HW_TOPIC_UNRECOGNIZED') return 'topic-unrecognized';
   if (error?.webdriverError==='invalid session id') return 'session-lost';
   if (/TimeoutError|AbortError/.test(error?.name) || /超时|超过 \d+ 秒|耗时 \d+/.test(error?.message)) return 'timeout';
+  if (error?.code==='OPERATION_FEEDBACK')return 'operation-feedback';
   if (error?.code==='ERR_ASSERTION') return 'assertion';
   if (error?.code==='WEBVIEW_UNAVAILABLE') return 'webview-unavailable';
   if (/控件|未找到|定位/.test(error?.message)) return 'locator';
   return 'exception';
 }
 
-// The caller retains its continuation. A top-level catch has no continuation and can only diagnose.
-export function exceptionHandler({report,lease,observe,info,clock,pause,diagnose,uncertain,log}) {
+// After stack unwinding the Agent may investigate, but cannot claim a pass.
+export function exceptionHandler({report,lease,observe,info,clock,pause,diagnose,uncertain,log,incident}) {
   const seen=new WeakSet();
   report.diagnostics=[];
   return async function exception(error,{capture,startup=false}={}) {
@@ -40,6 +42,12 @@ export function exceptionHandler({report,lease,observe,info,clock,pause,diagnose
       if (/^evidence\/failure-\d+\.png$/.test(evidence?.screenshot)) item.screenshot=evidence.screenshot;
       const context=info();
       item.step=identifier(context.activeStep);
+      if(incident){
+        item.source='sdk';
+        const result=await pause(()=>incident({...item,startup}));
+        item.detail=`主 Agent 异常复核 · ${result??'INSUFFICIENT_EVIDENCE'}`;
+        return false;
+      }
       if (reason==='device-locked') {
         item.finding='driver';item.detail='设备已锁屏，iOS 拒绝启动应用。解锁后重新执行';return false;
       }

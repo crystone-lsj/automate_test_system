@@ -4,13 +4,13 @@ import { deviceTools } from '../ios-mcp-device.mjs';
 
 // Search only moves the viewport. Each success is a fresh result from the script's
 // predicate. Never return an MCP handle or a previous WebDriver element.
-export async function searchTarget({device,target,check,log=console.log,settle=()=>delay(350),maxMoves=8,ms=28000}) {
+export async function searchTarget({device,target,check,log=console.log,settle=()=>delay(350),maxMoves=8,ms=28000,round}) {
   const initial=device.context()||'NATIVE_APP';
   const end=Date.now()+ms;
   const api=(device.tools??deviceTools)({session:device.session(),folder:device.folder,initialContext:initial,
     agentOnly:true,remaining:()=>end-Date.now(),onTimeout:device.timeout});
   const name=/^(微信支付|支付宝支付)$/.test(target.text)?target.text:'目标控件';
-  const trace={target:name,actions:[],status:'未确认'};
+  const trace={target:name,round,actions:[],status:'未确认'};
   const finish=(status,result)=>{
     trace.status=status;
     log(`[定位接管] ${name} · ${status} · 滚动 ${trace.actions.length} 次`);
@@ -35,7 +35,8 @@ export async function searchTarget({device,target,check,log=console.log,settle=(
         log(`[页面识别] ${trace.surface} · 查找${name}`);
       }
       if(root!==state.page)return finish('页面已切换，停止滚动');
-      const hit=await check();
+      // The caller already inspected this viewport for this round.
+      const hit=round && !trace.actions.length?undefined:await check();
       if(hit?.ok)return finish('原定位复核通过',hit);
       if(!active())break;
       if(state.disabled)return finish('目标已渲染但不可用');
@@ -47,7 +48,7 @@ export async function searchTarget({device,target,check,log=console.log,settle=(
       if(state.found && state.direction)direction=state.direction;
       if(!state.found && (state.scrollable===false || web && (direction==='down'?state.atBottom:state.atTop))) {
         if(web && state.scrollable && direction==='down' && !initialTop){direction='up';stuck=0;}
-        else if(++missing<2){await settle();continue;}
+        else if(!round && ++missing<2){await settle();continue;}
         else return finish(web?'已检查当前 DOM 和滚动范围，未匹配目标':'未找到可滚动的原生列表');
       } else missing=0;
       if(stuck>=2){

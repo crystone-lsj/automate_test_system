@@ -1,3 +1,4 @@
+import {setTimeout as delay} from 'node:timers/promises';
 import { discoverEntries } from './exploration.mjs';
 import { actionPolicy } from './action-policy.mjs';
 import { canResume } from './execution-context.mjs';
@@ -7,19 +8,21 @@ import { digest } from './device.mjs';
 
 // Preserve the failed read in its caller's stack. Never restart a case or replay a
 // preceding click. The command fence also applies to nested page-object calls.
-const skipCodes=new Set(['WRITE_FENCED','RESTORE_FAILED','IOS_OPTIONAL_ABSENT','IOS_TEST_BLOCKED','IOS_CODEX_BLOCKED','IOS_PAYMENT_HANDOFF','HW_TOPIC_UNRECOGNIZED','TRACE_MISS','ERR_ASSERTION']);
+const skipCodes=new Set(['WRITE_FENCED','RESTORE_FAILED','IOS_OPTIONAL_ABSENT','IOS_TEST_BLOCKED','IOS_CODEX_BLOCKED','IOS_PAYMENT_HANDOFF','HW_TOPIC_UNRECOGNIZED','TRACE_MISS']);
 const readable=(method,path)=>method==='GET' || method==='POST' && ['/elements','/element'].includes(path);
 const retryable=error=>error instanceof Error && !skipCodes.has(error.code) &&
   !['TypeError','SyntaxError','ReferenceError','RangeError','AbortError','TimeoutError'].includes(error.name) &&
   (!error.webdriverError || ['no such element','stale element reference','no such window'].includes(error.webdriverError));
 
-export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>true,context=()=>({}),once,onException}) {
+export function faultRuntime({request,readRequest=request,mobile,nativeRequest,recovery,enabled=()=>true,context=()=>({}),once,resolveWrite,onException,onEvidence=async()=>{},onReview=()=>{}}) {
   const scope=new AsyncLocalStorage();
   let reads=0,writes=0,latestTree;
   const command=(fn,canRead)=>(...args)=>{
     if (canRead(...args)) reads++;
     else {
       if(scope.getStore()?.verifying) {
+        // Switching the driver context is needed to inspect a different WebView.
+        if(fn===request && args[0]==='POST' && args[1]==='/context')return fn(...args);
         scope.getStore().blocked=true;
         throw Error('复核期间禁止重复设备写入');
       }
@@ -38,7 +41,7 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
         }
         throw Error('分支前置命令无法安全复用，停止执行');
       }
-      writes++;
+      if(!(fn===request && args[0]==='POST' && args[1]==='/context'))writes++;
     }
     if(args[0]==='GET' && args[1]==='/source' || fn===nativeRequest && args[0]==='/source' && !args[1]){
       const revision=reads;
@@ -49,16 +52,42 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
     }
     return fn(...args);
   };
+  // Re-read only a predicate. A read-only probe cannot replay its enclosing
+  // tool, dismiss a dialog or issue a second business command.
+  const confirmed=new WeakSet();
   const send=command(request,readable);
+  send.checkTwice=()=>!playback && !scope.getStore()?.verifying && enabled() && canResume(context());
+  send.confirmPage=async probe=>{
+    await delay(300);
+    if(!enabled())throw Object.assign(Error('设备状态变化，停止复查'),{code:'RESTORE_FAILED'});
+    return scope.run({verifying:true,blocked:false},async()=>{
+      const result=await probe();
+      if(scope.getStore().blocked)throw Object.assign(Error('复查期间禁止写入'),{code:'WRITE_FENCED'});
+      return result;
+    });
+  };
+  send.reviewResult=onReview;
+  send.confirmedFailure=error=>{if(error instanceof Error)confirmed.add(error);return error;};
   const readMobile=command(mobile,name=>['activeAppInfo','getContexts'].includes(name));
   send.observe=observePage;
   send.searchable=()=>enabled() && !playback && canResume(context()) && Boolean(recovery()?.search);
-  send.once=(key,operation)=>{
+  send.once=(key,operation,options)=>{
     if(playback || scope.getStore()?.verifying)throw Object.assign(Error('只读复核或分支回放禁止业务写入'),{code:'WRITE_FENCED'});
-    return once?once(key,operation):operation();
+    return once?once(key,operation,options):operation();
   };
+  const live=()=>!playback && !scope.getStore()?.verifying && enabled();
+  if(resolveWrite)send.resolveWrite=(...args)=>{
+    if(!live())throw Object.assign(Error('复核期间不得改变写入记录'),{code:'WRITE_FENCED'});
+    return resolveWrite(...args);
+  };
+  send.feedback=async options=>{
+    if(!live() || !canResume(context()))return false;
+    await onEvidence('业务提示处理前');
+    return recovery()?.feedback?.resolve(options)??false;
+  };
+  send.feedbackPassed=async operation=>{if(live())await recovery()?.feedback?.success(operation);};
   // Only trusted, observation-only DOM queries use this transport. Arbitrary JS counts as a write.
-  send.read=command(request,(method,path)=>method==='POST' && path==='/execute/sync');
+  send.read=command(readRequest,(method,path)=>method==='POST' && path==='/execute/sync');
   // A separately selected branch follows only the trusted parent's navigation
   // prefix. Never continue into its payment, submission or other business writes.
   let playback;
@@ -104,17 +133,24 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
       return {signature,label,check,method,route,target};
     };
     let tried=false,applied=false,searched=false;
+    const dismissed=new Set();
     let sampleAt=Date.now()+2500,previousScreen;
     // Only observe a wait which is still failing. Two equal, non-loading
     // screens identify an unexpected stop without registering the page.
-    async function onMiss() {
+    async function onMiss(round) {
       if(reads===startReads || !safe())return;
-      if(target && !searched && send.searchable()) {
+      if(round?.round===1)await onEvidence('首次检查未通过');
+      if(round?.allowDialog && !playback && current.interaction && await current.interaction(latestTree?.revision>startReads?latestTree.tree:undefined,dismissed)){
+        searched=false;
+        return {interaction:true};
+      }
+      if(target && (!searched || round) && send.searchable()) {
         searched=true;
-        const found=await current.search(optionsFor());
+        const found=await current.search({...optionsFor(),round:round?.round});
         if(found.result?.ok)return found.result;
         if(!safe())throw Object.assign(Error(found.trace.status),{code:'RESTORE_FAILED'});
       }
+      if(round)return;
       if(!tried){
         const saved=await learned(optionsFor());
         if(saved?.ok)return saved;
@@ -122,7 +158,7 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
       if(playback || !current.sample || Date.now()<sampleAt)return;
       const screen=await current.sample();
       sampleAt=Date.now()+1200;
-      if(screen && screen===previousScreen)throw Object.assign(Error(label),{code:'UI_STALLED'});
+      if(screen?.obstruction || screen && screen===previousScreen)throw Object.assign(Error(label),{code:'UI_STALLED'});
       previousScreen=screen;
     }
     async function learned(options) {
@@ -145,6 +181,7 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
     try {
       if (method && playback?.entry.anchor===base)await learned(optionsFor());
       let result=await execute(method?undefined:onMiss);
+      if(!playback && current.discoverOnSuccess===false)return result?.status==='MATCHED'?result.value:result;
       if(result?.status!=='MATCHED'){
         if(method || !safe() || !current.terms?.length || !site || reads===startReads)return result;
         const observation=latestTree?.revision>startReads?{tree:latestTree.tree}:await current.webObservation?.(site);
@@ -154,6 +191,10 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
       if(!safe() || reads===startReads)return result.value;
       if(playback?.entry.expect?.type==='destination' && result.resetAfterRead && result.state==='list')
         throw Object.assign(Error('空态导航的前置条件不满足，已跳过'),{code:'IOS_OPTIONAL_ABSENT'});
+      if(!playback && current.planCoverage && result.resetAfterRead){
+        await current.planCoverage(site,result.state);
+        return result.value;
+      }
       const candidates=result.route?[result.route]:discoverEntries({...result,terms:current.terms,mobile:readMobile,
         read:()=>send('GET','/source',null,8000)});
       const matches=candidates.filter(r=>!target?.text || r.button!==target.text).map(route=>({route,existing:current.findBranch?.(route)}));
@@ -182,8 +223,22 @@ export function faultRuntime({request,mobile,nativeRequest,recovery,enabled=()=>
       }
       return result.value;
     } catch(error) {
-      if(error===playback?.finished || applied || current.handled(error) || !retryable(error) || !safe() || reads===startReads)throw error;
+      if(error===playback?.finished || method && confirmed.has(error) || applied || current.handled(error) || !retryable(error) || !safe() || reads===startReads)throw error;
       const options=optionsFor();
+      // Recheck only pure reads. A completed action is never invoked again.
+      if(!confirmed.has(error)){
+        await onEvidence('原步骤复查前');
+        if(!playback && current.interaction && await current.interaction(latestTree?.revision>startReads?latestTree.tree:undefined,dismissed)){
+          const first=await options.check().catch(()=>({ok:false}));
+          if(first.ok)return first.value;
+        }
+        await delay(300);
+        const second=await options.check().catch(()=>({ok:false}));
+        onReview(!!second.ok);
+        if(second.ok)return second.value;
+        confirmed.add(error);
+      }
+      options.confirmed=confirmed.has(error);
       const saved=tried?undefined:await learned(options);
       if(saved?.ok)return saved.value;
       if(playback)throw error;

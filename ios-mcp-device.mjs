@@ -83,7 +83,8 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
     el.scrollTop += (target === 'down' ? 1 : -1) * Math.round(el.clientHeight * 0.72);
     return { moved: before !== el.scrollTop, atTop: el.scrollTop <= 2, atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight-2 };
   }
-  return { page, title:isolatedRoot ? 'Lab' : document.title, nodes };
+  const loading=[...root.querySelectorAll('[aria-busy="true"],.van-loading,.van-skeleton,[class*="skeleton" i]')].some(shown);
+  return { page, title:isolatedRoot ? 'Lab' : document.title, nodes, loading };
 }
 
 // Serialized in the active app WebView. A local script supplies the selector,
@@ -208,7 +209,8 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
       hasWebView:/<XCUIElementTypeWebView\b[^>]*visible="true"/.test(tree),
       scrollable:/<XCUIElementType(?:ScrollView|Table|CollectionView)\b[^>]*visible="true"/.test(tree),
     }:{};
-    return {...hints,surface,title:redact(state.title),page:state.page,blocked:state.blocked,total:elements.length,elements:agentOnly ? elements : elements.slice(0,100)};
+    const loading=state.loading || tree && /<XCUIElementTypeActivityIndicator\b[^>]*visible="true"/.test(tree);
+    return {...hints,...(loading?{loading:true}:{}),surface,title:redact(state.title),page:state.page,blocked:state.blocked,total:elements.length,elements:agentOnly ? elements : elements.slice(0,100)};
   }
   async function perform(name, args) {
     if (name === 'launch_app') {

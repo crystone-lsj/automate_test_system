@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 
 def dashboard(report):
     counts, totals = Counter(), Counter()
-    sections = {name: [] for name in ['Agent 接管记录', '自主探索记录', '自动学习成果', '安全拦截记录']}
+    sections = {name: [] for name in ['Agent 接管记录', '预期交互', '自主探索记录', '自动学习成果', '安全拦截记录']}
     for case in report.findall('testcase'):
         name = case.get('name', '')
         code = case.get('code') or name
@@ -39,8 +39,11 @@ def dashboard(report):
             totals['unlimited'] = 1
         def add(section, *values):
             sections[section].append(' · '.join(str(v) for v in (code, *values) if v))
+        for event in recovery.get('events', []):
+            if event.startswith('预期交互'):
+                add('预期交互', event)
         for turn in recovery.get('planning', []):
-            add('Agent 接管记录','主 Agent',turn['phase'],turn.get('surface'),turn.get('visual'),turn['action'],turn.get('outcome'))
+            add('Agent 接管记录','主 Agent',turn['phase'],turn.get('surface'),turn.get('visual'),turn['action'],turn.get('outcome'),f"{turn['elapsedMs']/1000:.2f} 秒" if 'elapsedMs' in turn else None)
             totals['inputTokens'] += turn.get('inputTokens') or 0
             totals['outputTokens'] += turn.get('outputTokens') or 0
             if turn.get('tokens') is None:
@@ -48,9 +51,14 @@ def dashboard(report):
         for item in agent.get('records', []):
             actions = item.get('actions', [])
             path = ' → '.join(a.get('target') or a.get('direction') or a['action'] for a in actions)
+            if item.get('trigger') == 'expected-interaction':
+                add('预期交互', item.get('source'), path, item.get('status'))
+                for denial in item.get('denials', []):
+                    add('安全拦截记录',denial.get('tool'),denial.get('reason'))
+                continue
             add('Agent 接管记录', item.get('trigger') or item.get('goal'), (item.get('observation') or {}).get('surface'),
                 item.get('status'), f'{len(actions)} 次动作', path, item.get('reason'))
-            if item.get('goal') in ['branch','explore'] or item.get('extension'):
+            if item.get('goal') in ['branch','explore','feedback'] or item.get('extension') or item.get('exploration'):
                 add('自主探索记录', path, item.get('extension'), item.get('status'))
             for denial in item.get('denials', []):
                 level = denial.get('level')
@@ -58,26 +66,52 @@ def dashboard(report):
         for item in agent.get('pendingExplorations', []):
             add('自主探索记录',item.get('topic'),'已排队')
         for item in agent.get('learning', []):
-            add('自动学习成果',item.get('kind'),item.get('caseId'),item.get('topic'),item.get('status'),f"{item['steps']} 步")
+            add('自动学习成果',item.get('kind'),item.get('caseId'),item.get('topic'),item.get('status'),f"{item.get('steps', 0)} 步")
         for item in agent.get('diagnostics', []):
             if not item.get('stepId'):
                 add('Agent 接管记录',item.get('reason'),item.get('status'),item.get('message'))
     n = counts['business']
     ratio = f"{counts['通过']/n:.1%}" if n else '—'
-    groups = {'business':'业务断言','environment':'环境','execution':'执行','handoff':'支付交接','unclassified':'未分类'}
+    groups = {'business':'业务断言','feedback':'操作反馈','environment':'环境','execution':'执行','handoff':'支付交接','unclassified':'未分类'}
     breakdown = ' · '.join(f"{v} {counts['failure-'+k]}" for k,v in groups.items() if counts['failure-'+k]) or '无'
     # Failure category and test kind have separate counters (both can be business).
     summary = f'''<section><h2>测试执行概览</h2>
     <div class="metrics"><div>业务通过率<b>{ratio}</b></div><div>业务用例<b>{n}</b></div><div>通过<b>{counts['通过']}</b></div><div>失败<b>{counts['失败']}</b></div><div>跳过<b>{counts['跳过']}</b></div></div>
     <p>前置 {counts['startup']} · 独立导航 {counts['navigation']} · 独立探索 {counts['exploration']}，均不计入业务通过率。</p>
     <p>失败分类 · {breakdown}</p></section>'''
+    summary += '<details><summary>Agent 活动与模型消耗</summary>'
     for title, rows in sections.items():
         content = ''.join('<li>'+escape(row)+'</li>' for row in rows)
         summary += f'<details><summary>{title} · {len(rows)}</summary><ul>{content or "<li>无记录</li>"}</ul></details>'
     remainder = max(0, totals['tokens']-totals['inputTokens']-totals['outputTokens'])
     return summary + f'''<section><h2>模型消耗统计</h2>
     <p>联网 {totals['calls']} 次 · 本地回放 {totals['replays']} 次 · 避免重复联网 {totals['avoided']} 次</p>
-    <p>已知用量 {totals['tokens']:,} tokens · 预算 {'不限' if totals['unlimited'] else totals['limit'] or '未记录'}<br>输入 {totals['inputTokens']:,} · 输出 {totals['outputTokens']:,} · 未拆分 {remainder:,} · 用量未知 {totals['unknownUsage']} 次</p></section><h2>逐例执行证据</h2>'''
+    <p>已知用量 {totals['tokens']:,} tokens · 预算 {'不限' if totals['unlimited'] else totals['limit'] or '未记录'}<br>输入 {totals['inputTokens']:,} · 输出 {totals['outputTokens']:,} · 未拆分 {remainder:,} · 用量未知 {totals['unknownUsage']} 次</p></section></details><h2>逐例执行证据</h2>'''
+
+def gallery(evidence):
+    seen = set()
+
+    def card(item):
+        path = item.get('screenshot') or ''
+        caption = escape(' · '.join(filter(None, [item.get('reason'), item.get('stage'), item.get('time')])))
+        if not re.fullmatch(r'evidence/(?:failure|stable|event|final)-[0-9]+\.png', path):
+            return f'<p>{caption} · {escape(item["error"])}</p>' if item.get('error') else ''
+        if path in seen:
+            return ''
+        seen.add(path)
+        return (f'<figure><a href="{path}" target="_blank" rel="noopener">'
+                f'<img loading="lazy" src="{path}" alt="{caption}">{caption}</a></figure>')
+
+    final = card(evidence['final']) if evidence.get('final') else ''
+    events = list(evidence.get('timeline') or [])
+    for field, name in [('screenshot', '异常首帧'), ('stableScreenshot', '页面稳定后')]:
+        events.append({'reason': name, 'screenshot': evidence.get(field)})
+    before = len(seen)
+    frames = ''.join(card(item) for item in events)
+    count = len(seen) - before
+    return (f'<div class="frames final">{final}</div>' if final else '') + (
+        f'<details><summary>过程截图 · 异常与疑似异常 · {count} 张</summary><div class="frames">{frames}</div></details>' if frames else '')
+
 
 xml_path, html_path = map(Path, sys.argv[1:3])
 ipa_name, exit_code = sys.argv[3:5]
@@ -97,9 +131,13 @@ try:
     details = []
     for case in report.findall('testcase'):
         outcome = next((case.find(tag) for tag in ('failure', 'error', 'skipped') if case.find(tag) is not None), None)
-        outcome_label = '通过' if outcome is None else {'failure': '失败', 'error': '错误', 'skipped': '跳过'}[outcome.tag]
-        outcome_message = '' if outcome is None else ' · ' + outcome.attrib.get('message', '')
-        headline = escape(f"{outcome_label} · {case.attrib.get('name', '')}{outcome_message}")
+        status = 'pass' if outcome is None else outcome.tag
+        outcome_label = {'pass': '✅ 通过', 'failure': '❌ 失败', 'error': '❌ 错误', 'skipped': '⏭️ 跳过'}[status]
+        message = '' if outcome is None else outcome.get('message', '')
+        headline = (f'<h3><span class="status {status}">{outcome_label}</span>'
+                    f'<span>{escape(case.get("name", ""))}</span></h3>')
+        if message:
+            headline += f'<p class="reason">{escape(message)}</p>'
         try:
             diagnostic = json.loads(case.findtext('system-out', '{}'))
         except ValueError:
@@ -124,6 +162,11 @@ try:
                 proof.append(escape('截图采集失败 ' + evidence['screenshotError']))
             if re.fullmatch(r'evidence/failure-\d+\.png', screenshot):
                 proof.append(f'<a href="{escape(screenshot)}">查看失败现场截图</a>')
+            stable = evidence.get('stableScreenshot', '')
+            if re.fullmatch(r'evidence/stable-\d+\.png', stable):
+                proof.append(f'<a href="{escape(stable)}">查看稳定后截图</a>')
+            elif evidence.get('stability'):
+                proof.append(escape('未取得稳定截图 · ' + evidence['stability']['status']))
         codex = diagnostic.get('codex') or {}
         replay = codex.get('trace')
         if replay:
@@ -136,6 +179,39 @@ try:
         if recovery:
             proof.append(escape(f"AI 回合 {recovery['calls']} 次 · 已报告用量 {recovery['tokens']} tokens"))
             proof.extend(escape(item) for item in recovery.get('events', []))
+            for op in (recovery.get('agent') or {}).get('operations', []):
+                proof.append(escape(f"业务操作 {op['attempt']} · {op['key']} · 设备 {op['command']} · 业务 {op['outcome']}"))
+            review = recovery.get('assertionReview') or {}
+            if review.get('kind') == 'page':
+                proof.append(escape(f"断言取证 · {len(review['frames'])} 次观察 · {', '.join(review['decisions']) or '未滚动'}"))
+                for frame in review['frames']:
+                    proof.append(escape(f"{frame['surface']} · {frame['controls']} 个控件 · OCR {frame['ocrLines']} 行"))
+            elif review:
+                proof.append(escape(f"订单断言复核 · {review['result']} · 接口关联 {review.get('orderInList','unknown')} · {', '.join(review.get('decisions', []))}"))
+                for i, frame in enumerate(review['frames'], 1):
+                    proof.append(escape(f"复核 {i} · 目标 {'、'.join(frame.get('expectedTitles',[]))} · 应付 ¥{frame['expectedCents']/100:,.2f} · 下单前 {frame['before']} 笔 · 匹配 {frame['beforeMatches']} 笔 · 两种识别一致 {frame['aligned']}"))
+                    for source in ['original','native','ocr']:
+                        for card in frame.get(source, []):
+                            proof.append(escape(f"{source} · {'、'.join(card.get('titles',[]))} · ¥{card['cents']/100:,.2f} · 金额匹配 {card['amountMatches']} · 课程 {', '.join(card['courses'])}"))
+            monitor = recovery.get('monitor') or {}
+            if monitor:
+                proof.append(escape(f"本地监控 · 设备命令 {monitor['commands']} 次 · 最近完成 {' → '.join(monitor['completed']) or '暂无'}"))
+            for record in (recovery.get('agent') or {}).get('records', []):
+                observed = record.get('monitor') or {}
+                if observed:
+                    step = (observed.get('current') or {}).get('action') or '页面检查'
+                    proof.append(escape(f"故障交接 · {step} · 前序 {' → '.join(observed['completed']) or '暂无'} · 探索 {len(record.get('exploration', []))} 步"))
+            coverage = recovery.get('coverage') or {}
+            if coverage:
+                proof.append(escape(f"自主探索 · 导航记录 {len(coverage['edges'])} 条 · 未验证入口 {len(coverage['gaps'])} 个 · 已返回 {coverage['restored']} 次"))
+                for edge in coverage['edges']:
+                    proof.append(escape(f"导航 · {edge['from'][:8]} → {edge['to'][:8]} · {edge['action']} · {edge['result']}"))
+                for variant in coverage.get('unobserved', []):
+                    proof.append(escape(f"未观测数据条件 · {variant['action']} · {variant['value']}"))
+                for gap in coverage['gaps']:
+                    proof.append(escape(f"未验证入口 · {gap['entry']}"))
+                for scenario in coverage['scenarios']:
+                    proof.append(escape(f"候选场景 · {' → '.join(scenario['path'])} · {scenario['requirement']} · 待业务验证"))
             memory = recovery.get('memory') or {}
             if memory:
                 proof.append(escape(f"任务记忆 · {'中断恢复' if memory.get('resumed') else '正常执行'} · 此前结束 {len(memory.get('finished', []))} 条 · 已尝试动作 {len(memory.get('attempts', []))} 次"))
@@ -156,7 +232,8 @@ try:
                     proof.append(escape('Agent 诊断建议 · '+business['analysis']+' · 保留原断言'))
             agent = recovery.get('agent') or {}
             for search in agent.get('searches', []):
-                proof.append(escape(f"定位接管 · {search.get('surface','未确认页面')} · {search['target']} · 滚动 {len(search['actions'])} 次 · {search['status']}"))
+                round_label = f"第 {search['round']}/2 轮检查" if search.get('round') else '定位接管'
+                proof.append(escape(f"{round_label} · {search.get('surface','未确认页面')} · {search['target']} · 滚动 {len(search['actions'])} 次 · {search['status']}"))
             budget = agent.get('budget')
             if budget:
                 proof.append(escape(f"本轮累计已知用量 {budget.get('tokens','—')}/{'不限' if budget.get('limit') is None else budget['limit']} tokens · 跳过重复联网 {budget.get('avoided',0)} 次"))
@@ -165,8 +242,10 @@ try:
                 if agent.get('unknownUsage'):
                     proof.append(escape(f"有 {agent['unknownUsage']} 次调用的 Token 用量未知"))
                 for change in agent.get('learning', []):
-                    kind = '新增分支用例' if change['kind'] == 'branch' else '已补充原用例'
-                    proof.append(escape(f"{kind} · {change['caseId']} · {change['steps']} 步 · {change['path']}"))
+                    kind = {'branch': '新增分支用例', 'patch': '已补充原用例', 'feedback': '交互处理经验'}.get(change.get('kind'), '学习记录')
+                    fields = [kind, change.get('caseId'), change.get('topic'), change.get('status'),
+                              f"{change['steps']} 步" if 'steps' in change else '', change.get('path')]
+                    proof.append(escape(' · '.join(str(value) for value in fields if value)))
                 for diagnosis in agent.get('diagnostics', []):
                     status = '已恢复' if diagnosis['status'] == 'recovered' else '保留失败'
                     optional = diagnosis.get('reason') == 'exploration'
@@ -202,11 +281,16 @@ try:
             if page.get('pausedMs'):
                 heading += f" · 接管另计 {page['pausedMs'] / 1000:.2f} 秒"
             parts = [f'{name} {ms / 1000:.2f} 秒' for name, ms in page.get('commands', {}).items()]
+            stats = page.get('stability')
+            if stats:
+                parts.append(f"页面稳定检查 {stats['checks']} 次 · 采样 {stats['reads']} 次 · 耗时 {stats['ms']/1000:.2f} 秒 · 超时 {stats['timeouts']} 次")
             parts.extend(f"{step['label']} {step['elapsedMs'] / 1000:.2f} 秒" for step in page.get('steps', []))
             rows.append(f"<li>{escape(heading)}<div>{escape(' · '.join(parts))}</div></li>")
-        trace = '<details><summary>页面和步骤耗时</summary><ul>' + ''.join(rows) + '</ul></details>' if rows else ''
-        proof_html = '<div class="evidence">' + '<br>'.join(proof) + '</div>' if proof else ''
-        details.append(f'<div class="case"><p>{headline}</p>{proof_html}{trace}</div>')
+        trace = (f'<details><summary>执行过程 · {len(rows)} 个页面阶段</summary><ol>'
+                 + ''.join(rows) + '</ol></details>') if rows else ''
+        proof_html = ('<details><summary>证据查询</summary><ul class="evidence">'
+                      + ''.join(f'<li>{item}</li>' for item in proof) + '</ul></details>') if proof else ''
+        details.append(f'<article class="case">{headline}{gallery(evidence)}{trace}{proof_html}</article>')
     detail = ''.join(details) or '<p>没有用例结果。</p>'
     suite_title = report.attrib.get('name', '—')
     count = f'{tests} 条用例，{failures} 条失败，{errors} 条错误，{skipped} 条跳过'
@@ -223,6 +307,8 @@ except (OSError, ValueError, ET.ParseError):
     raw_link = ''
 
 label = '未执行用例' if empty else (('通过（含可选入口跳过）' if optional_skips else '通过') if passed else '失败')
+if not empty:
+    label = ('✅ ' if passed else '❌ ') + label
 color = '#087056' if passed else '#aa2834'
 html_path.write_text(f'''<!doctype html>
 <html lang="zh-CN">
@@ -244,8 +330,22 @@ strong {{ color: {color}; font-size: 21px; }}
 dl {{ display: grid; grid-template-columns: 6em 1fr; gap: 8px 16px; margin: 24px 0; }}
 dt {{ color: #515d70; }} dd {{ margin: 0; overflow-wrap: anywhere; }}
 p {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
-.case {{ border-top: 1px solid #e6e9ef; padding-bottom: 12px; }}
+.case {{ border:1px solid #dce3ed; border-radius:12px; padding:16px; margin:14px 0; }}
+.case h3 {{ display:flex; align-items:baseline; gap:12px; font-size:17px; margin:0 0 12px; overflow-wrap:anywhere; }}
+.status {{ flex:none; padding:3px 9px; border-radius:7px; font-size:15px; background:#eef2f7; color:#475569; }}
+.pass {{ color:#086448; background:#e6f7ef; }}
+.failure,.error {{ color:#a82033; background:#fff0f1; }}
+.reason {{ margin:8px 0 12px; color:#515d70; font-size:15px; }}
+.case details {{ border-top:1px solid #e6e9ef; padding:9px 0; margin:0; font-size:14px; }}
+.case summary {{ color:#34506f; font-size:15px; }}
+.case li {{ margin:6px 0; }} .case ol,.case ul {{ padding-left:24px; }}
+.final.frames {{ grid-template-columns:min(100%,310px); }}
+.final.frames img {{ height:280px; }}
 .evidence, details {{ margin: 8px 0; overflow-wrap: anywhere; }}
+.frames {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr)); gap:12px; margin:12px 0; }}
+.frames figure {{ background:#f1f5fb; border-radius:10px; margin:0; padding:10px; font-size:14px; overflow-wrap:anywhere; }}
+.frames img {{ display:block; width:100%; height:225px; object-fit:contain; margin-bottom:8px; }}
+.frames a {{ color:#195788; text-decoration:none; }} .frames a:hover {{ text-decoration:underline; }}
 details li div {{ color: #515d70; }}
 @media (max-width: 760px) {{ main {{ margin: 16px; padding: 20px; }} }}
 </style>
@@ -258,7 +358,7 @@ details li div {{ color: #515d70; }}
 <dt>套件</dt><dd>{escape(suite_title)}</dd>
 <dt>结果</dt><dd>{escape(count)}</dd>
 <dt>耗时</dt><dd>{escape(elapsed)}</dd>
-<dt>完成时间</dt><dd>{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}</dd>
+<dt>完成时间</dt><dd>{(datetime.fromtimestamp(xml_path.stat().st_mtime).astimezone() if xml_path.exists() else datetime.now().astimezone()).strftime('%Y-%m-%d %H:%M:%S %Z')}</dd>
 </dl>
 {overview}
 {detail}

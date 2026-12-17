@@ -52,6 +52,12 @@ export function createPageTiming(clock = () => performance.now()) {
     if (current) current.commands[label] = (current.commands[label] ?? 0) + elapsed;
   }
 
+  function stability(entry){
+    if(!current)return;
+    const stats=current.stability??={checks:0,reads:0,ms:0,timeouts:0};
+    stats.checks++;stats.reads+=entry.attempts;stats.ms+=entry.ms;
+    if(entry.status==='timeout')stats.timeouts++;
+  }
   function observe(page) {
     if (current) current.observed = page;
   }
@@ -59,6 +65,7 @@ export function createPageTiming(clock = () => performance.now()) {
   function snapshot() {
     const now = clock();
     return pages.map(page => ({
+      ...(page.stability?{stability:{...page.stability}}:{}),
       title: page.title, expected: page.expected, observed: page.observed,
       elapsedMs: (page.finished ?? now) - page.started - page.paused, pausedMs:page.paused, timeoutMs: page.timeout, commands: { ...page.commands },
       steps: page.steps.map(item => ({ label: item.label, elapsedMs: (item.finished ?? page.finished ?? now) - item.started - item.paused })),
@@ -71,5 +78,5 @@ export function createPageTiming(clock = () => performance.now()) {
     step = undefined;
   }
 
-  return { now, pause, begin, stage, remaining, command, observe, snapshot, clear };
+  return { now, pause, exclude:run=>frozen===undefined?pause(run):run(), begin, stage, remaining, command, observe, snapshot, clear, stability };
 }

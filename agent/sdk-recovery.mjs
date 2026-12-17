@@ -1,3 +1,4 @@
+import {stableRead} from './page-stability.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { deviceTools } from '../ios-mcp-device.mjs';
 import { deviceChannel, sensitive } from './sdk-device.mjs';
@@ -21,7 +22,7 @@ const goals = {
 };
 
 // Borrow the runner's live driver. Neither the model nor a saved trace owns the session.
-export function sdkRecoveryDevice({session,context,folder,log=console.log,info=()=>({}),uncertain,timeout,tools=deviceTools,settle=()=>delay(240)}) {
+export function sdkRecoveryDevice({session,context,folder,log=console.log,onTransition,info=()=>({}),uncertain,timeout,tools=deviceTools,settle=()=>delay(240)}) {
   return ({goal,budget,record,scroll=false,contextInfo={},faultLabel,verifyAction,route,terms=[],onBranch,verifiedEntry=false,maxActions=12}) => {
     const initial=context() || native;
     const api=tools({session:session(),initialContext:initial,folder,agentOnly:true,remaining:budget,onTimeout:timeout});
@@ -30,9 +31,9 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
     const explored=new Set();
     const rootLabels=new Set();
     const branches=new Set();
-    const exploring=Boolean(faultLabel && terms.length && !route);
+    const exploring=Boolean(faultLabel && !route && (terms.length || contextInfo.monitor));
     const edge=(signature,target)=>`${signature}:${target}`;
-    const canExplore=el=>el.clickable && /^(Button|Link|Tab|Cell|StaticText|button|a|tab|div|radio|RadioButton)$/.test(el.role);
+    const canExplore=el=>el.clickable && /^(Button|Link|Tab|Cell|StaticText|button|a|tab|link|course-card|div|radio|RadioButton)$/.test(el.role);
 
     const overlay=goal==='clear-overlay';
     if (route && ((route.surface==='web')!==(initial!==native) || sensitive.test(route.button) || !/^[\p{Script=Han}]{2,12}$/u.test(route.button) ||
@@ -47,12 +48,16 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
     // A short static wait description is useful to the model. Do not send exception text or fixture values.
     if (faultLabel)plan.failedObservation=/^[\p{Script=Han}「」 ，、]{1,56}$/u.test(faultLabel) ? faultLabel :
       /^[a-zA-Z.]{1,60}$/.test(faultLabel)?faultLabel:'Restore the current page for the original UI check';
+    if(contextInfo.monitor){
+      plan.handoff=contextInfo.monitor;
+      task+=` The script is suspended. Use the handoff log as past observations only. Never repeat completed writes. Inspect current native and WebView state and choose reversible actions. Stop when the original host check succeeds.`;
+    }
     if(contextInfo.goals?.length)plan.regression={goals:contextInfo.goals,requirements:contextInfo.requirements,
       knownBranches:contextInfo.covered,remaining:contextInfo.remaining,permission:'reversible navigation only'};
     const guard=()=>{
       if (uncertain() || stopped || budget()<150) throw Error('device unavailable');
     };
-    async function observe(surface) {
+    async function observe(surface,settling=false) {
       guard();
       const isNative=surface===native;
       if (!isNative && (await api.invoke('get_native_elements')).blocked) throw Error('protected native surface');
@@ -60,7 +65,11 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
       const screen=safeScreen(data,goal).summary;
       const dialog=data.elements.filter(e=>e.dialog);
       let elements=dialog.length?dialog:data.elements;
-      if (data.blocked || ['protected','loading'].includes(screen.kind) || elements.some(e=>protectedText.test(e.label))) throw Error('protected screen');
+      if (data.blocked || screen.kind==='protected' || elements.some(e=>protectedText.test(e.label)))throw Error('protected screen');
+      if (data.loading || screen.kind==='loading'){
+        if(settling)return;
+        throw Error('loading screen');
+      }
       const checkout=elements.some(e=>/确认订单|确认支付|立即付[款费]|立即支付|去结算|支付方式|微信支付|支付宝支付/.test(e.label)) &&
         !elements.some(e=>e.label==='我的订单');
       if (overlay && !dialog.length && !exploring) elements=[];
@@ -84,6 +93,18 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
       const markers=data.elements.filter(e=>!e.dialog && e.label && !sensitive.test(e.label));
       return {elements,markers,signature,kind,dialog:!!dialog.length,surface:data.surface};
     }
+    async function stableObservation(surface){
+      if(!exploring)return observe(surface);
+      return stableRead(()=>observe(surface,true),{surface:'SDK',key:view=>view?.signature,
+        timeout:Math.min(15000,budget()-150),sleep:settle});
+    }
+    function transition(step){
+      const edge={...step,changed:step.before!==step.after};
+      if(exploring){
+        (record.exploration??=[]).push(edge);
+        onTransition?.(edge);
+      }
+    }
     // Store a URL-path fingerprint only. WebView handles are private to a session.
     const viewKey=view=>digest(['web',view.url?.split(/[?#]/)[0]]);
     const nativeKey=digest(['native']);
@@ -103,9 +124,10 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
       if(saved && before.signature!==saved.before)return;
       try {current=(await api.invoke('switch_context',{id})).context;}
       catch(error){stopped=true;timeout();throw error;}
-      const after=await observe(current);
+      const after=await stableObservation(current);
       record.actions.push({action:'switch_context',source,changed:before.signature!==after.signature});
       const step={action:'switch_context',surface:before.kind,to:after.kind,target,before:before.signature,after:after.signature};
+      transition(step);
       if(path.length && path.at(-1).after!==step.before || !replayable(step))reusable=false;
       const ancestor=path.findIndex(s=>s.before===step.after);
       if(ancestor>=0)path.splice(ancestor);else path.push(step);
@@ -152,7 +174,7 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
         return result;
       }
       let after;
-      try {after=await observe(surface);}
+      try {after=await stableObservation(surface);}
       catch (error) {reusable=false;stopped=true;throw error;}
       entry.changed=before.signature!==after.signature;
       entry.to=after.kind;
@@ -163,6 +185,7 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,info=(
       }
       const step={action:name,surface:before.kind,before:before.signature,after:after.signature,
         ...(target?{target}:{}),...(name==='scroll_page'?{direction:args.direction}:{})};
+      transition(step);
       if (surface!==current || (path.length && path.at(-1).after!==step.before)) reusable=false;
       if (entry.changed) {
         // A return to an ancestor closes a detour. Exclude it from the repair.

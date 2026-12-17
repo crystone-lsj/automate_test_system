@@ -25,7 +25,7 @@ for(const mode of ['online','offline']) {
   await access('.ios-smoke-tools/one-click.lock').then(()=>{throw Error('已有运行器会话');},e=>{if(e.code!=='ENOENT')throw e;});
   const report=join(repo,mode+'.xml');
   const env={...process.env,IOS_TEST_SUITE:'parent-payment',IOS_TEST_CASE_REPO:repo,IOS_SMOKE_REPORT_PATH:report,
-    IOS_CODEX_MODE:'recovery',IOS_AGENT_PROVIDER:'sdk',IOS_TRACE_OFFLINE:mode==='offline'?'1':'0'};
+    IOS_CODEX_MODE:'recovery',IOS_AGENT_PROACTIVE:'1',IOS_AGENT_PROVIDER:'sdk',IOS_TRACE_OFFLINE:mode==='offline'?'1':'0'};
   const proc=spawn(process.execPath,['ios-ipa-smoke.mjs','--installed'],{env,stdio:'inherit'});
   assert.equal(await new Promise((res,rej)=>proc.on('error',rej).on('close',res)),0);
   const xml=(await readFile(report,'utf8')).replaceAll('&quot;','"');

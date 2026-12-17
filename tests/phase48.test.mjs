@@ -18,7 +18,7 @@ test('AT-01/03/04/05/11/20 production runner loads parent page, learns with mock
   for(const offline of ['0','1']){
     const report=join(dir,offline+'.xml'),html=join(dir,offline+'.html');
     const {stdout}=await exec(process.execPath,['--import','./tests/phase48/mock-host.mjs','ios-ipa-smoke.mjs','--installed'],{
-      env:{PATH:process.env.PATH,HOME:dir,IOS_CODEX_MODE:'recovery',IOS_TEST_SUITE:'parent-payment',IOS_TEST_CASE_REPO:dir,IOS_SMOKE_REPORT_PATH:report,IOS_TRACE_OFFLINE:offline},timeout:20000});
+      env:{PATH:process.env.PATH,HOME:dir,IOS_CODEX_MODE:'recovery',IOS_AGENT_PROACTIVE:'1',IOS_TEST_SUITE:'parent-payment',IOS_TEST_CASE_REPO:dir,IOS_SMOKE_REPORT_PATH:report,IOS_TRACE_OFFLINE:offline},timeout:20000});
     assert.match(stdout,/下单前 · 记录待付款订单/);assert.match(stdout,/已记录 0 笔/);
     const xml=(await readFile(report,'utf8')).replaceAll('&quot;','"');
     assert.match(xml,/kind="business" code="cart-from-home"/);

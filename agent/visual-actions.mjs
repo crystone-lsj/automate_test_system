@@ -14,7 +14,7 @@ export function visualCommand(action) {
 export function acceptsAction(summary,action){
   if(summary.actions.includes(action))return true;
   const command=visualCommand(action);
-  return Boolean(command && summary.phase==='plan' && summary.screen?.capabilities?.includes(command.op));
+  return Boolean(command && ['plan','incident'].includes(summary.phase) && summary.screen?.capabilities?.includes(command.op));
 }
 export const inside=([x,y,w,h],px,py)=>px>=x&&py>=y&&px<x+w&&py<y+h;
 export function resolvePoint(rows,x,y){

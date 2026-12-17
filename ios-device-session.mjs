@@ -115,7 +115,7 @@ export function createDriver(tools, log = console.log) {
       ...(hybrid ? {
         'appium:webviewConnectRetries': 2,
         'appium:webviewConnectTimeout': 5000,
-        'appium:waitForIdleTimeout': 2,
+        'appium:waitForIdleTimeout': 0.5,
         pageLoadStrategy: 'eager',
       } : {}),
       // Own the WDA process for this run so deleting the session stops XCTest.

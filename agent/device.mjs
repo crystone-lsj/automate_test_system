@@ -57,7 +57,7 @@ export function safeScreen(observation, goal, {readOnly=false,scroll=false}={}) 
   const scoped=dialog.length ? dialog : elements;
   const intro=scoped.some(el=>guide.test(el.label));
   const protectedPage=observation.blocked || (intro && scoped.some(el=>danger.test(el.label))) || scoped.some(el=>danger.test(el.label) && (el.dialog || !web && !el.clickable && /验证码|隐私|密码|确认提交|支付密码|退出登录/.test(el.label)));
-  const loading=texts.some(t=>/^(上传中|批改中|判题中|加载中|正在加载|正在上传)[.。…]*$/.test(t));
+  const loading=observation.loading || texts.some(t=>/^(上传中|批改中|判题中|加载中|正在加载|正在上传)[.。…]*$/.test(t));
   const targets=new Map();
   const add=(action,el)=>targets.set(action,targets.has(action)?null:el);
   if (!readOnly && !protectedPage && !loading) {

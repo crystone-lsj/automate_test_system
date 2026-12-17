@@ -56,10 +56,17 @@ export function composeFrame(tree,web,viewId,choices=[]){
   }
   const surface=!web?'native':rows.some(r=>r.source==='native')||frame[3]<height*.9?'mixed':'web';
   const page=digest([surface,viewId,web?.page,web?.heading,nativeRows.filter(r=>r.role==='NavigationBar').map(r=>r.label)]);
+  // Stable for a push/pop that recreates a WebView, distinct for native pages
+  // with identical titles. Never export raw headings, URLs or view handles.
+  const state=digest([surface,web?.page,web?.heading,web?.modal,web?.scroll,
+    nativeRows.filter(r=>r.role==='NavigationBar').map(r=>r.label),
+    rows.map(r=>[r.source,r.role,r.label,r.effect,r.selected,r.rect])]);
   const signature=digest([page,size,frame,web?.key,rows,web?null:nativeRows.map(r=>[r.label,r.x,r.y,r.width,r.height])]);
   const controls=rows.slice(0,90).map((r,id)=>({id,source:r.source,role:r.role,rect:r.rect,selected:r.selected,
     label:r.effect && !privateLine(r.label)?redact(r.label).slice(0,36):undefined,allowed:r.effect??false}));
-  return {surface,width,height,page,frame,signature,controls,rows,mask,web,viewId,tree};
+  const loading=web?.loading===true || nativeRows.some(row=>/^(加载中|正在加载|Loading)[.。…]*$/i.test(row.label)) ||
+    /<XCUIElementTypeActivityIndicator\b[^>]*visible="true"/.test(tree);
+  return {surface,width,height,page,state,loading,frame,signature,controls,rows,mask,web,viewId,tree};
 }
 
 // Acquire the foreground DOM only. Never leave the script in a different context.

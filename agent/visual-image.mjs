@@ -9,17 +9,17 @@ export const protectedText=s=>/输入密码|支付密码|验证码登录|付款�
 export function imageFilter({tools,work}){
   let pixels;
   const recognize=localVision({tools,work,screenshot:async()=>pixels});
-  return async function render(raw,{aspect,mask=[],crop=null}){
+  return async function render(raw,{aspect,mask=[],crop=null,assertion=false}){
     pixels=raw.toString('base64');
     let lines;
-    try{lines=await recognize('ocr');}finally{pixels=undefined;}
+    try{lines=await recognize('ocr',{assertion});}finally{pixels=undefined;}
     if(!lines.length)throw Error('OCR unavailable');
     if(lines.some(l=>protectedText(l.label)))return {blocked:true};
-    const boxes=lines.filter(l=>privateLine(l.label)).map(l=>[0,l.y,1,l.height]);
+    const boxes=lines.filter(l=>(privateLine(l.label) || assertion && /授课|姓名|订单号|教师|联系|学校|学号/.test(l.label))).map(l=>[0,l.y,1,l.height]);
     const child=spawn(join(tools,'vision/bin/python'),[script],{timeout:12000,stdio:['pipe','pipe','ignore']});
     const data=[];child.stdout.on('data',chunk=>data.push(chunk));child.stdin.on('error',()=>{});
     const done=once(child,'close');child.stdin.write(JSON.stringify({aspect,mask:[...mask,...boxes],crop})+'\n');child.stdin.end(raw);
     if((await done)[0]!==0 || !data.length)throw Error('redaction unavailable');
-    return {image:Buffer.concat(data)};
+    return {image:Buffer.concat(data),...(assertion?{lines}:{})};
   };
 }

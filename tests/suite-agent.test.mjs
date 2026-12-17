@@ -56,15 +56,15 @@ test('5.1 payment tools allow reordering independent checks, fence handoff and k
   assert.equal(f.observations.at(-2).task.evidence['inspect-channels'],'wechat-only');
   assert.doesNotMatch(JSON.stringify(f.observations),/private-course|private-address/);
 });
-test('5.1 real runner starts planning before the driver, chooses suite order and bypasses the model in script mode',async t=>{
+test('5.1 real runner starts planning before the driver, chooses suite order when opted in and bypasses the model on normal default runs',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'lead-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   await writeFile(join(dir,'app.mjs'),`export function createApp(){return {prepareForBusinessTests:async()=>{}}}`);
   await writeFile(join(dir,'suites.mjs'),`export const suites=[{id:'demo',title:'演示回归',cases:['first','second'].map(id=>({id,title:id,run:async()=>console.log('RUN-'+id)}))}];`);
-  for(const mode of ['agent','script']){
+  for(const mode of ['proactive','agent','script']){
     const file=join(dir,mode+'.xml');
-    const {stdout}=await exec(process.execPath,['--import','./tests/phase48/mock-host.mjs','ios-ipa-smoke.mjs','--installed'],{env:{PATH:process.env.PATH,HOME:dir,IOS_TEST_SUITE:'demo',IOS_CODEX_MODE:mode,IOS_TEST_CASE_REPO:dir,IOS_SMOKE_REPORT_PATH:file},timeout:16000});
+    const {stdout}=await exec(process.execPath,['--import','./tests/phase48/mock-host.mjs','ios-ipa-smoke.mjs','--installed'],{env:{PATH:process.env.PATH,HOME:dir,IOS_TEST_SUITE:'demo',IOS_CODEX_MODE:mode==='proactive'?'agent':mode,IOS_AGENT_PROACTIVE:mode==='proactive'?'1':'0',IOS_TEST_CASE_REPO:dir,IOS_SMOKE_REPORT_PATH:file},timeout:16000});
     const xml=await readFile(file,'utf8');assert.match(xml,/failures="0"/);
-    if(mode==='agent'){
+    if(mode==='proactive'){
       assert.equal(stdout.match(/MOCK_SESSION_OPEN/g)?.length,1);assert.equal(stdout.match(/MOCK_SESSION_CLOSE/g)?.length,1);
       assert.ok(stdout.indexOf('prepare-session')<stdout.indexOf('测试设备'));assert.ok(stdout.indexOf('RUN-second')<stdout.indexOf('RUN-first'));
       assert.match(xml,/script:run-case/);assert.match(xml,/resume-session/);
