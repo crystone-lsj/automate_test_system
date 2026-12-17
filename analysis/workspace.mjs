@@ -89,6 +89,22 @@ export async function createBusiness({repo,tools,suite,task={},offline=false,rec
   let recall=()=>[];
   const scopes=['memory','all','requirements','rules','cases','ios','h5','network','logs','design'];
   const workspace={goal:taskGoal,
+    // Local-only, never exposed through query_business. A list response alone
+    // cannot identify a newly created order. Ignore failures and ambiguous IDs.
+    orderKey:readEvidence.orderKey,
+    async createdOrder(since){
+      if(!Number.isFinite(since) || since<start)return;
+      await refresh();
+      const current=events.filter(e=>e.correlated && Date.parse(e.at)>=since &&
+        e.fields.success!==false && (e.http===undefined || e.http>=200 && e.http<300));
+      const placed=current.filter(e=>/^PlaceOrder$/i.test(e.operation) && e.orders.length);
+      const ids=new Set(placed.flatMap(e=>e.orders));
+      if(ids.size!==1)return;
+      const [key]=ids;
+      const listed=current.some(e=>/OrderList$/i.test(e.operation) && e.orders.includes(key) &&
+        placed.some(p=>Date.parse(p.at)<=Date.parse(e.at)));
+      return {key,listed};
+    },
     memoryRules:goals.memoryRules??[],
     revision:hash(JSON.stringify([goals,taskGoal,docs.map(d=>[d.name,d.revision,hash(d.lines.join('\n'))])])),
     bindMemory(store){recall=store.recall;},
@@ -111,7 +127,7 @@ export async function createBusiness({repo,tools,suite,task={},offline=false,rec
       finally{await figma.close();}
     },
     explain(text){explanation=text;},
-    async query({scope='all',keyword='',path,line=1}={}){
+    async query({scope='all',keyword='',path,line=1}={},origin='local'){
       if(!scopes.includes(scope)||typeof keyword!=='string'||keyword.length>100||typeof path!=='string'&&path!==undefined||!Number.isInteger(line)||line<1)throw Error('查询参数无效');
       const term=keyword.trim().toLowerCase();
       if(!term && !path && !['memory','rules','network','logs','cases'].includes(scope))throw Error('需要查询关键词或已知相对文件名');
@@ -132,7 +148,7 @@ export async function createBusiness({repo,tools,suite,task={},offline=false,rec
       for(const kind of ['ios','h5','cases'])if((scope==='all'||scope===kind)&&indexes[kind]&&(path||term.length>=2))rows.push(...await indexes[kind].search(keyword.trim(),path,line));
       rows=rows.slice(0,48);
       const refs=rows.map(r=>r.path?`${r.path}:${r.line}`:r.operation??r.id??r.source).filter(Boolean);
-      queries.push({stepId,scope,count:rows.length,refs:[...new Set(refs)].slice(0,12)});
+      queries.push({stepId,scope,origin,count:rows.length,refs:[...new Set(refs)].slice(0,12)});
       return {scope,results:rows,...(['network','logs','all'].includes(scope)?{correlations:correlations()}:{})};
     },
     async report(){await refresh();return {caseId,stepId,explanation,correlations:correlations(),sources:catalog,goal:caseGoal,queries:[...queries],evidence:events.slice(-40),candidateCount:rules.length};},

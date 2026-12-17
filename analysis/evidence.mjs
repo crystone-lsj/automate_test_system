@@ -5,6 +5,7 @@ const names=/PaymentType|PlaceOrder|OrderList|GetOrderList|paymentOptions|homewo
 // No raw body, parameters, user data, headers or log messages leave this reader.
 export function evidenceReader(){
   const salt=randomBytes(32);
+  const key=value=>createHmac('sha256',salt).update(String(value)).digest('hex').slice(0,16);
   function summarize(item){
     if(!item||typeof item!=='object')return;
     const res=item.response??item;
@@ -16,7 +17,7 @@ export function evidenceReader(){
       for(const [k,value] of Object.entries(v)){
         if(['showWxpay','showAlipay','success','hasMore'].includes(k)&&typeof value==='boolean')fields[k]=value;
         if(['code','status','pageNum','total'].includes(k)&&Number.isSafeInteger(value))fields[k]=value;
-        if(/^(orderId|orderNo|orderNumber)$/i.test(k)&&['number','string'].includes(typeof value)&&String(value).length)orders.add(createHmac('sha256',salt).update(String(value)).digest('hex').slice(0,16));
+        if(/^(orderId|orderNo|orderNumber)$/i.test(k)&&['number','string'].includes(typeof value)&&String(value).length)orders.add(key(value));
         if(k==='appendData'&&typeof value==='string')walk(parse(value),depth+1);else if(typeof value==='object')walk(value,depth+1);
       }
     }
@@ -27,8 +28,10 @@ export function evidenceReader(){
     return {operation:op,at:Number.isFinite(time)?new Date(time).toISOString():undefined,caseId:safeId(item.caseId),stepId:safeId(item.stepId),
       http:Number.isInteger(res.status)?res.status:undefined,fields,orders:[...orders].slice(0,30)};
   }
-  return (text,kind)=>{
+  const read=(text,kind)=>{
     const root=parse(text);const rows=root?.log?.entries??(Array.isArray(root)?root:root?[root]:text.split('\n').map(line=>parse(line)??{message:line}));
     return rows.map(summarize).filter(Boolean).map(e=>({...e,kind}));
   };
+  read.orderKey=key;
+  return read;
 }

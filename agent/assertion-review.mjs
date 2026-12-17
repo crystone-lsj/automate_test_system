@@ -28,7 +28,7 @@ function dismissible(frame){
   if(!frame.web?.notice || !frame.web.modal || frame.web.rows.length!==1 || !row.dialog || !row.clickable)return false;
   return informational({message:frame.web.notice,label:row.label,count:1}) && frame.rows.length===1 && frame.rows[0].effect==='dismiss';
 }
-export function assertionDevice({device,lease,context,enabled,render,allowedPage=()=>true}){
+export function assertionDevice({device,lease,context,enabled,render,allowedPage=()=>true,scanning=false}){
   const start=token(context());
   const allowed=()=>enabled() && !device.uncertain() && token(context())===start &&
     !['startup','manual','handoff','submission'].includes(context().phase) &&
@@ -70,7 +70,7 @@ export function assertionDevice({device,lease,context,enabled,render,allowedPage
         const canDismiss=!dismissed && dismissible(frame);
         if(scrollable || canDismiss)offered=state;
         const controls=frame.controls.map(({source,role,label,selected})=>({source,role,label,selected}));
-        return {tree,lines,image,state,scrollable,canDismiss,modal:!!frame.web?.modal,surface,page,controls};
+        return {tree,lines,image,state,...(scanning?{width,height,web:frame.web}:{}),scrollable,canDismiss,modal:!!frame.web?.modal,surface,page,controls};
       });
     },
     dismiss:async state=>{
@@ -88,7 +88,7 @@ export function assertionDevice({device,lease,context,enabled,render,allowedPage
       if(!state || offered!==state || !directions.includes(direction))return false;
       offered=undefined;
       const ok=await access(async(api,frame)=>{
-        const box=region(frame);
+        const box=scanning && !frame.web && region(frame)?'180:310:540:420':region(frame);
         if(!box || frame.state!==state || !allowed()){console.log('[断言复核] 页面或滚动区域已变化');return false;}
         return applyVisual(api,frame,`swipe:${direction}:${box}`);
       });
@@ -98,9 +98,9 @@ export function assertionDevice({device,lease,context,enabled,render,allowedPage
   };
 }
 
-export async function reviewAssertion({device,assess,decide,query,record,log=console.log}){
+export async function reviewAssertion({device,assess,decide,query,record,recheck,log=console.log}){
   const references=await query();
-  let scrolled=false,previous;
+  let scrolled=false,previous,rescanned=false;
   for(let pass=0;pass<3;pass++){
     const frame=await device.capture();
     if(!frame)return false;
@@ -110,9 +110,21 @@ export async function reviewAssertion({device,assess,decide,query,record,log=con
     if(proof){record.result='verified';return true;}
     if(pass===2 || scrolled && previous===frame.state)break;
     const actions=['finish-review','read-again'];
+    if(recheck && !rescanned)actions.push('scan-full-list');
     if(frame.scrollable)actions.push(...scrollActions);
     const choice=await decide({actions,evidence,references,image:frame.image,screen:{surface:frame.surface,page:frame.page,controls:frame.controls}});
-    record.decisions.push(actions.includes(choice)?choice:'blocked');
+    if(choice.startsWith('classify:'))record.classification=choice.slice(9);
+    const rescan=actions.includes('scan-full-list') && ['scan-full-list','classify:LOCATOR_ERROR','classify:INSUFFICIENT_EVIDENCE'].includes(choice);
+    if(rescan){
+      rescanned=true;scrolled=true;
+      record.decisions.push('scan-full-list');
+      log('[断言复核] 重新查找新增订单，匹配后立即结束');
+      const result=await recheck();
+      record.recheck=result;
+      if(result.status==='PASS'){record.result='verified';return true;}
+      continue;
+    }
+    record.decisions.push(choice.startsWith('classify:')?'finish-review':actions.includes(choice)?choice:'blocked');
     if(!actions.includes(choice) || choice==='finish-review')break;
     if(scrollActions.includes(choice)){
       if(!await device.scroll(frame.state,choice.slice(7)))break;

@@ -49,12 +49,16 @@ test('HAR and logs use allowlisted fields; historical events cannot prove a curr
  const read=evidenceReader(),data={log:{entries:[{request:{url:'https://example.invalid/PaymentType?secret=hidden'},response:{status:200,content:{text:JSON.stringify({appendData:JSON.stringify({XSM_APP:{showWxpay:false,showAlipay:true,phone:'sensitive'}})})}}}]}};
  const rows=read(JSON.stringify(data),'network');assert.deepEqual(rows[0].fields,{showWxpay:false,showAlipay:true});assert.doesNotMatch(JSON.stringify(rows),/hidden|sensitive/);
  const f=await lab(t),log=join(f.repo,'data.jsonl');await writeFile(log,'');bind(f.p,'pay',await source('network',log));await saveProfile(f.file,f.p);
- const ws=await createBusiness(f);ws.begin(suite.cases[0]);
+ const ws=await createBusiness(f);ws.begin(suite.cases[0]);const since=Date.now();
  const item=op=>({operation:op,caseId:'cart',timestamp:new Date().toISOString(),orderId:'order-12345678'});
  await writeFile(log,JSON.stringify([item('PlaceOrder'),{...item('OrderList'),caseId:'other'}]));
  assert.equal((await ws.report()).correlations.orderInList,'unknown');
  await writeFile(log,JSON.stringify([item('PlaceOrder'),item('OrderList')]));const report=await ws.report();
  assert.equal(report.correlations.orderInList,'matched');assert.doesNotMatch(JSON.stringify(report),/order-12345678/);
+ assert.deepEqual(await ws.createdOrder(since),{key:ws.orderKey('order-12345678'),listed:true});
+ assert.equal(await ws.createdOrder(Date.now()+10000),undefined);
+ await writeFile(log,JSON.stringify([item('PlaceOrder'),{...item('PlaceOrder'),orderId:'another-12345678'}]));
+ assert.equal(await ws.createdOrder(since),undefined);
  assert.equal(read('bridgeError phone=private','logs')[0].operation,'bridgeError');
 });
 test('standalone draft accepts a new PRD without an IPA and a Figma node with a temporary local alternative',async t=>{
@@ -73,4 +77,56 @@ test('production report keeps the original failure and shows sources, query refe
   await writeFile(report,`<testsuite tests="1" failures="1"><testcase name="模拟缴费" kind="business" category="business"><failure message="原断言失败"/><system-out>${JSON.stringify(details)}</system-out></testcase></testsuite>`);
   const proc=spawn('python3',[resolve('ios-report.py'),report,html,'mock','1']);assert.equal((await once(proc,'close'))[0],0);
   const text=await readFile(html,'utf8');for(const s of ['原断言失败','test-plan.md:1','未找到本次配置记录','INSUFFICIENT_EVIDENCE'])assert.ok(text.includes(s));
+});
+
+test('homework exploration can query iOS, H5 and cases through both SDK MCP channels',async t=>{
+  const {createInterface}=await import('node:readline');
+  const {sdkSession}=await import('../agent/provider.mjs');
+  const f=await lab(t);
+  const homework={id:'after-class-homework',title:'课后作业',cases:[{id:'hw-01',title:'作业详情'}]};
+  for(const [kind,name] of [['ios','HomeworkVC.m'],['h5','HomeworkDetail.vue'],['cases','check.mjs']]){
+    const folder=join(f.repo,kind);
+    await writeFile(join(folder,name),'// 作业详情\nconst field = "lessonName";\npassword=do-not-send');
+    if(kind!=='cases')bind(f.p,'pay',await source(kind,folder));
+  }
+  await saveProfile(f.file,f.p);
+  const business=await createBusiness({...f,suite:homework,offline:true});business.begin(homework.cases[0]);
+  class SDK{
+    constructor({config}){this.config=config;}
+    startThread(){return {run:async prompt=>{
+      assert.match(prompt,/query_business/);
+      const {ios_device,ios_recovery}=this.config.mcp_servers;
+      const {command,args}=ios_device??ios_recovery;
+      const proc=spawn(command,args,{stdio:['pipe','pipe','ignore']});
+      const output=createInterface({input:proc.stdout})[Symbol.asyncIterator]();let id=0;
+      async function rpc(method,params){proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n');return JSON.parse((await output.next()).value).result;}
+      const tool=(name,args={})=>rpc('tools/call',{name,arguments:args});
+      const query=async args=>JSON.parse((await tool('query_business',args)).content[0].text);
+      try{
+        const tools=(await rpc('tools/list')).tools;
+        assert.ok(tools.find(t=>t.name==='query_business').annotations.readOnlyHint);
+        if(ios_device){assert.ok((await tool('query_business',{scope:'logs'})).isError);assert.ok(!tools.some(t=>t.name==='query_figma'));}
+        const revision=ios_device?null:JSON.parse((await tool('observe')).content[0].text).revision;
+        for(const scope of ['ios','h5','cases']){
+          const {results}=await query({scope,keyword:'作业详情 lessonName'});
+          assert.ok(results.length>0);
+          const context=await query({scope,path:results[0].path,line:2});
+          assert.match(context.results[0].text,/lessonName/);assert.doesNotMatch(JSON.stringify(context),/do-not-send/);
+          assert.deepEqual((await query({scope,path:'../outside.m',line:1})).results,[]);
+        }
+        if(!ios_device)await tool('act',{revision,action:'read-again'});
+        return {usage:{input_tokens:1,output_tokens:1}};
+      }finally{proc.stdin.end();}
+    }};}
+  }
+  const config={business,Codex:SDK,key:'mock',model:'fake',baseUrl:'https://example.invalid'};
+  const main=await sdkSession(config);
+  try{await main.decide({planning:true,summary:{phase:'coverage',actions:['read-again']},signal:AbortSignal.timeout(5000)});}finally{await main.close();}
+  const device={events:[],call:assert.fail,close(){}};
+  const session=await sdkSession({...config,device});
+  try{assert.equal((await session.run({goal:'检查作业',verify:async()=>false})).verified,false);}finally{await session.close();}
+  assert.deepEqual(device.events,[]);
+  const {queries}=await business.report();
+  assert.equal(queries.filter(q=>q.origin==='planner').length,9);
+  assert.equal(queries.filter(q=>q.origin==='device-agent').length,9);
 });

@@ -33,7 +33,9 @@ export async function waitForStableFrame(inspect, { previous, allowSame=false, e
 
 export function planningDevice({device,lease,context,enabled,render,log=console.log}) {
   let offered;
-  const allowed=()=>enabled()&&!device.uncertain()&&canResume(context());
+  // An assertion without an explicit operation scope grants evidence access only.
+  const allowed=()=>enabled()&&!device.uncertain()&&canResume(context()) &&
+    (context().phase!=='assertion'||!!context().intent);
   const readable=()=>enabled()&&!device.uncertain()&&context().phase==='assertion' && !['manual','submit','payment'].includes(context().intent);
   async function access(run,permission=allowed){
     if(!permission())return;

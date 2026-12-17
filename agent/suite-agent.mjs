@@ -89,7 +89,7 @@ export function suiteAgent({suite,config,scheduler,business,proactive=true,explo
       return action==='reuse-path';
     },
     async reviewEvidence({actions,evidence,references,image,monitor,screen}){
-      const allowed=actions.filter(action=>['dismiss-notice','read-again','scroll-down','scroll-up','scroll-left','scroll-right'].includes(action));
+      const allowed=actions.filter(action=>['scan-full-list','dismiss-notice','read-again','scroll-down','scroll-up','scroll-left','scroll-right'].includes(action));
       const report=await business?.report?.();
       const events=report?.evidence?.filter(e=>e.correlated).slice(-8);
       return decide('assertion-review',[...allowed,...classifications.map(c=>`classify:${c}`)],

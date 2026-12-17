@@ -32,16 +32,22 @@ export function visualDOM(rootId,op,expected,index,point,gesture){
   });
   const loading=[...root.querySelectorAll('[aria-busy="true"],[role="progressbar"]:not([aria-valuenow]),.van-loading,.van-skeleton,.loading-mask,.loading-overlay,[data-loading=true],[class*="skeleton" i]')].some(visible);
   const offsets=[];
+  let listBounds;
   for(let el=document.elementFromPoint(innerWidth/2,innerHeight/2);el && root.contains(el);el=el.parentElement){
     if(el.scrollHeight>el.clientHeight+2 || el.scrollWidth>el.clientWidth+2)
       offsets.push([el.scrollLeft,el.scrollTop,el.scrollWidth,el.scrollHeight]);
+    if(!listBounds && el.scrollHeight>el.clientHeight+2 &&
+      (el===document.scrollingElement || /scroll|auto/.test(getComputedStyle(el).overflowY)))
+      listBounds={offset:el.scrollTop,atStart:el.scrollTop<=1,atEnd:el.scrollTop+el.clientHeight>=el.scrollHeight-1};
     if(el===root)break;
   }
+  if(!listBounds && document.scrollingElement && document.scrollingElement.scrollHeight<=innerHeight+1)
+    listBounds={offset:0,atStart:true,atEnd:true};
   const dialog=dialogs.length===1?dialogs[0]:null;
   const notice=dialog && !dialog.querySelector('input,textarea,select,form,iframe,a,[contenteditable=true]') &&
     dialog.querySelectorAll('button,[role=button]').length===1 && rows.length===1 && rows[0].clickable && rows[0].role==='button'
     ?(dialog.innerText||'').trim().replace(/\s+/g,''):undefined;
-  const frame={notice,offsets,loading,privateBoxes,page:location.pathname,heading:root.querySelector('h1,h2,[role=heading]')?.textContent?.slice(0,64),width:innerWidth,height:innerHeight,rows,modal:!!dialogs.length,
+  const frame={notice,offsets,listBounds,loading,privateBoxes,page:location.pathname,heading:root.querySelector('h1,h2,[role=heading]')?.textContent?.slice(0,64),width:innerWidth,height:innerHeight,rows,modal:!!dialogs.length,
     scroll:[scrollX,scrollY],isolated:!!rootId};
   const key=JSON.stringify(frame);
   if(op==='read')return {...frame,key};

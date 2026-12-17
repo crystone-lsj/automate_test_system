@@ -47,26 +47,42 @@ export async function indexProject(root,kind){
     }
   }
   if(kind==='cases'){
-    for(const name of ['cases','pages']){const dir=join(base,name);if(await realpath(dir).catch(()=>null)===dir)await scan(dir);}
+    for(const name of ['cases','pages','verification']){const dir=join(base,name);if(await realpath(dir).catch(()=>null)===dir)await scan(dir);}
     files.push(join(base,'suites.mjs'));
   }else await scan(base);
   let revision='unknown';
   try{revision=(await exec('git',['-C',base,'rev-parse','--short=12','HEAD'],{timeout:3000})).stdout.trim();}catch{}
-  files.sort();
+  // Search product code before generated bundles and embedded frameworks.
+  const rank=f=>/(^|\/)(prod|generated|tests?|Frameworks|[^/]+\.(?:framework|xcframework))\//i.test(relative(base,f))?4:
+    /\.(?:h|d\.ts)$/i.test(f)?2:0;
+  const entries=files.map(f=>({f,name:basename(f).toLowerCase(),priority:rank(f)}));
+  entries.sort((a,b)=>a.priority-b.priority||a.f.localeCompare(b.f));
   return {revision,count:files.length,async search(keyword,path,line=1){
     const out=[],pattern=keyword.toLowerCase();let cursor=0;
     if(path){const match=files.find(f=>relative(base,f)===path);if(!match)return [];
       const raw=await local(match);return excerpts(raw,match,line,16);
     }
     function excerpts(raw,f,start,count){return raw.toString().split('\n').slice(start-1,start-1+count).map((t,i)=>({kind,path:relative(base,f),line:start+i,revision,fingerprint:hash(raw),text:clean(t).slice(0,260)})).filter(e=>e.text&&e.text!=='[隐藏]');}
-    async function worker(){while(cursor<files.length&&out.length<12){
-      const f=files[cursor++];const raw=await local(f,1024*1024).catch(()=>null);if(!raw||raw.includes(0))continue;
-      const text=raw.toString(),pos=text.toLowerCase().indexOf(pattern);
-      if(pos<0&&!basename(f).toLowerCase().includes(pattern))continue;
-      const start=pos<0?1:text.slice(0,pos).split('\n').length;
-      out.push(...excerpts(raw,f,Math.max(1,start-1),4));
-    }}
-    await Promise.all(Array.from({length:8},worker));return out.slice(0,12);
+    // A query may combine a filename/symbol with copy shown on the screen.
+    // All terms must occur in that file, but need not form a literal phrase.
+    const terms=[...new Set(pattern.split(/\s+/).filter(Boolean))];
+    const ranked=entries.map(({f,name,priority})=>({f,score:priority-terms.filter(t=>name.includes(t)).length}))
+      .sort((a,b)=>a.score-b.score);
+    while(cursor<ranked.length && out.length<12){
+      const batch=ranked.slice(cursor,cursor+12);cursor+=batch.length;
+      const hits=await Promise.all(batch.map(async({f})=>{
+        const raw=await local(f,1024*1024).catch(()=>null);
+        if(!raw||raw.includes(0))return [];
+        const text=raw.toString().toLowerCase(),name=basename(f).toLowerCase();
+        if(!terms.every(t=>name.includes(t)||text.includes(t)))return [];
+        const term=terms.find(t=>!name.includes(t))??pattern;
+        const pos=text.indexOf(term);
+        const start=pos<0?1:text.slice(0,pos).split('\n').length;
+        return excerpts(raw,f,Math.max(1,start-1),4);
+      }));
+      out.push(...hits.flat());
+    }
+    return out.slice(0,12);
   }};
 }
 export function extractRules(text,source){

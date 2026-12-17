@@ -223,6 +223,8 @@ export function faultRuntime({request,readRequest=request,mobile,nativeRequest,r
       }
       return result.value;
     } catch(error) {
+      // Only registered predicates may retry assertions, never an enclosing business tool.
+      if(method && ['ERR_ASSERTION','EVIDENCE_INCOMPLETE'].includes(error?.code))throw error;
       if(error===playback?.finished || method && confirmed.has(error) || applied || current.handled(error) || !retryable(error) || !safe() || reads===startReads)throw error;
       const options=optionsFor();
       // Recheck only pure reads. A completed action is never invoked again.

@@ -28,10 +28,14 @@ function forward(name, args) {
 const standalone = !socketPath && !token;
 const api = standalone ? await import('./ios-mcp-server.mjs') : null;
 const client = api?.controller();
-const tools = standalone ? api.definitions : mode === 'device' ? (await import('./agent/sdk-device.mjs')).deviceDefinitions : ['proposal','business'].includes(mode) ? pilotTools.map(tool => ({...tool,
+const tools = standalone ? api.definitions : ['device','device-source'].includes(mode) ? [...(await import('./agent/sdk-device.mjs')).deviceDefinitions] : ['proposal','business'].includes(mode) ? pilotTools.map(tool => ({...tool,
   description:tool.name === 'act' ? 'Propose one allowed action for the current revision. No device mutation. The runner will verify it independently.' : 'Return the current sanitized checkpoint and offered actions.',
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},
 })) : pilotTools;
+if(mode==='device-source'){
+  const {sourceTool}=await import('./analysis/tools.mjs');
+  tools.push(sourceTool);
+}
 if(mode==='business'){
   const {businessTool,designTool}=await import('./analysis/tools.mjs');
   tools.push(businessTool,designTool);

@@ -1,3 +1,6 @@
+import {snapshots} from './evidence/snapshots.mjs';
+import {scanList} from './evidence/list-scanner.mjs';
+import {verificationSession} from './verification/assertion-engine.mjs';
 import {withFrame} from './agent/visual-frame.mjs';
 import {pageStability,guardedQuery,stableRead,nativeReadiness} from './agent/page-stability.mjs';
 import {informational} from './agent/operation-feedback.mjs';
@@ -684,8 +687,11 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   const title = attempt === 1 ? testCase.title : `${testCase.title}（第 ${attempt} 次）`;
   execution.reset(testCase.id);
   const branch=testCase.learned;
+  const checks=[],snapshotsForCase=snapshots();
+  runtime.request.captureSnapshot=snapshotsForCase.capture;
   let trace,activeStep,taskRequirements,analysisResult,assertionRecord,assertionScreen;
   const director=mode==='replay' || branch?.discovery?undefined:leader;
+  if(!director)business?.begin(testCase);
   monitor=director?runMonitor():undefined;
   const beforeTool=director?async step=>{
     activeStep={action:step.action,expected:step.expect,prior:activeStep?.prior};
@@ -716,6 +722,9 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   async function finishPilot(passed) {
     if (pilot) return pilot.finish(passed);
     const summary = recovery ? await recovery.finish(passed) : { calls: 0, tokens: 0 };
+    if(checks.length)summary.verification=checks;
+    const history=snapshotsForCase.read();
+    if(history.length)summary.snapshots=history;
     if(director){
       const decisions=director.take();
       summary.planning=decisions;
@@ -723,10 +732,10 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       if(assertionRecord)summary.assertionReview=assertionRecord;
       summary.coverage=director.coverage();
       if(memory)summary.memory=structuredClone(memory.context());
-      if(business)summary.business={...await business.report(),analysis:analysisResult};
       summary.calls+=decisions.length;
       summary.tokens+=decisions.reduce((n,d)=>n+(d.tokens??0),0);
     }
+    if(business)summary.business={...await business.report(),analysis:analysisResult};
     if(summary.agent) {
       summary.agent.writes=execution.ledger();
       summary.agent.operations=execution.operations();
@@ -795,7 +804,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
         options=>director.recover({...navigation,...options,step:activeStep?.action}):undefined,
       log:progress.activity,entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
       offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
-      config:{...recoveryConfig,mode:director?'sdk':agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
+      config:{...recoveryConfig,business,mode:director?'sdk':agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
       info:()=>{
         const steps=(testCase.source??testCase).plan?.(app,input)??[];
         const next=steps.findIndex(step=>step.action===activeStep?.action)+1;
@@ -847,8 +856,21 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       });
     };
   }
+  // Only local adapters can read full frames. Never expose the tree, unrelated
+  // card text, or an arbitrary device command to a model or the evidence log.
+  runtime.request.orderKey=business?.orderKey;
+  runtime.request.createdOrder=business?.createdOrder;
+  runtime.request.verificationSession=options=>verificationSession({...options,record:entry=>checks.push(entry)});
+  runtime.request.scanList=async({allowedPage,extract,stopWhen,rewind})=>{
+    const enabled=()=>!!session && startupPassed && execution.current().caseId===testCase.id &&
+      execution.current().intent==='observe' && !driverTimedOut && !paymentHandoffUnresolved &&
+      !Object.values(execution.ledger()).includes('unknown');
+    const device=assertionDevice({device:borrowedDevice,lease,context:execution.current,enabled,allowedPage,scanning:true});
+    try{return await scanList({device,extract,stopWhen,rewind,timeoutMs:timing.remaining(60000)});}
+    finally{stability.invalidate();}
+  };
   // The order oracle may gather additional evidence without replaying checkout.
-  runtime.request.reviewAssertion=director && !branch && business?async({allowedPage,assess})=>{
+  runtime.request.reviewAssertion=director && !branch && business?async({allowedPage,assess,recheck,sourceHints=[]})=>{
     const eligible=()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved &&
       execution.current().caseId===testCase.id && execution.current().stepId==='pending-orders-after' &&
       ['pending','confirmed'].includes(execution.ledger()['place-order']) && !Object.values(execution.ledger()).includes('unknown');
@@ -858,25 +880,27 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const device=assertionDevice({device:borrowedDevice,lease,context:execution.current,enabled:eligible,render:renderFrame,allowedPage});
     progress.activity('[断言复核] 重新读取待付款订单及脱敏画面，核对原断言');
     try {
-      return await timing.pause(()=>reviewAssertion({device,assess,record:assertionRecord,log:progress.activity,
+      return await timing.pause(()=>reviewAssertion({device,assess,recheck,record:assertionRecord,log:progress.activity,
         query:async()=>{
-          const sourceCounts=[];
+          const sourceCounts=[],excerpts=[];
           let links={};
-          for(const [scope,keyword] of [['network','Order'],['logs','Order'],['ios','detailModel.ShortName'],['h5','ShortClassName'],['cases','hasNewUnpaid']]){
+          for(const [scope,keyword] of [['network','Order'],['logs','Order'],...sourceHints.slice(0,6)]){
             const result=await business.query({scope,keyword}).catch(()=>undefined);
             if(result?.correlations)links=result.correlations;
+            if(['ios','h5','cases'].includes(scope))for(const hit of result?.results?.slice(0,4)??[]){
+              if(hit.path && hit.text)excerpts.push({scope,path:hit.path,line:hit.line,text:hit.text,revision:hit.revision});
+            }
             sourceCounts.push({scope,count:result?.results.length??0});
           }
           assertionRecord.sources=sourceCounts;assertionRecord.orderInList=links.orderInList??'unknown';
-          return {...links,sourceCounts};
+          return {...links,sourceCounts,excerpts};
         },
         decide:async options=>{
           assertionScreen={image:options.image,summary:options.screen};
-          const decision=await director.reviewEvidence({...options,monitor:monitor.snapshot(execution.ledger())});
+          const decision=await director.reviewEvidence({...options,evidence:{...options.evidence,snapshots:snapshotsForCase.read()},monitor:monitor.snapshot(execution.ledger())});
           if(decision.startsWith('classify:')){
             analysisResult=decision.slice(9);
             assertionRecord.classification=analysisResult;
-            return 'finish-review';
           }
           return decision;
         }
@@ -1019,6 +1043,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const pages = pageTimings();
     const codex = await finishPilot(false).catch(error => console.error(safe(`无法保存 Codex 轨迹：${error.message}`)));
     const category=driverTimedOut || error.webdriverError==='invalid session id'?'environment':
+      error.code==='EVIDENCE_INCOMPLETE'?'inconclusive':
       ['ERR_ASSERTION','HW_TOPIC_UNRECOGNIZED'].includes(error.code)?'business':
       error.code==='IOS_PAYMENT_HANDOFF'?'handoff':error.code==='OPERATION_FEEDBACK'?'feedback':'execution';
     results.push({ title,category, [skipped ? 'skipped' : 'failure']: message, time, pages, evidence: await finalEvidence(preservedEvidence ?? await failureEvidence()), codex });
@@ -1152,10 +1177,13 @@ async function runSuite(cases=suite.cases,resume=false) {
 try {
   const selection=executionMode({mode:process.env.IOS_CODEX_MODE,provider:agentProvider,
     offline:process.env.IOS_TRACE_OFFLINE==='1',key:recoveryConfig.key,limit:scheduler.summary().limit});
-  if(selection==='agent'){
+  const sdkRecovery=selection==='recovery' && recoveryConfig.key && ['sdk','auto'].includes(agentProvider) && scheduler.summary().limit!==0;
+  if(selection==='agent' || sdkRecovery){
     const task=process.env.IOS_BUSINESS_TASK?JSON.parse(await readFile(process.env.IOS_BUSINESS_TASK,'utf8')):{};
-    business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
+    business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,offline:!!sdkRecovery,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
     for(const item of business.catalog())console.log(`[业务资料] ${item.kind} · ${item.revision??''} ${item.status??'已加载'} ${item.count??''}`);
+  }
+  if(selection==='agent'){
     leader=suiteAgent({suite:baseSuite,business,proactive:proactiveAgent,exploration:process.env.IOS_AGENT_EXPLORE!=='0',goal:cleanEvidence(process.env.IOS_AGENT_GOAL||business.goal||baseSuite.title),config:recoveryConfig,scheduler,log:progress.activity});
     console.log(`${proactiveAgent?'主 Agent 规划整套任务':'脚本执行 · 本地监控 · 异常时 SDK + MCP 接管'} · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
   }else if(selection==='script')console.log('纯脚本执行，关闭模型和学习路径');

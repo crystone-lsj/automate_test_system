@@ -3,3 +3,8 @@ export const businessTool={name:'query_business',description:'只读查询。用
 export const designTool={name:'query_figma',description:'Read a linked Figma design only. Use its name from sources. Screenshot returns an image. Other modes return a sanitized excerpt; continue at next offset.',
   inputSchema:{type:'object',properties:{name:{type:'string',pattern:'^figma-[a-f0-9]{8}$'},mode:{type:'string',enum:['metadata','context','variables','screenshot']},offset:{type:'integer',minimum:0}},required:['name','mode'],additionalProperties:false},
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}};
+
+// A borrowed device gets only the local source scopes of the read-only tool.
+export const sourceScopes=['ios','h5','cases'];
+export const sourceTool={...businessTool,description:'只读查询已授权的 iOS、H5 和用例源码。先按控件文案或类名查找，再用返回的相对 path 和 line 读取上下文。',
+  inputSchema:{...businessTool.inputSchema,properties:{...businessTool.inputSchema.properties,scope:{type:'string',enum:sourceScopes}}}};

@@ -72,7 +72,7 @@ def dashboard(report):
                 add('Agent 接管记录',item.get('reason'),item.get('status'),item.get('message'))
     n = counts['business']
     ratio = f"{counts['通过']/n:.1%}" if n else '—'
-    groups = {'business':'业务断言','feedback':'操作反馈','environment':'环境','execution':'执行','handoff':'支付交接','unclassified':'未分类'}
+    groups = {'inconclusive':'证据不足','business':'业务断言','feedback':'操作反馈','environment':'环境','execution':'执行','handoff':'支付交接','unclassified':'未分类'}
     breakdown = ' · '.join(f"{v} {counts['failure-'+k]}" for k,v in groups.items() if counts['failure-'+k]) or '无'
     # Failure category and test kind have separate counters (both can be business).
     summary = f'''<section><h2>测试执行概览</h2>
@@ -181,6 +181,11 @@ try:
             proof.extend(escape(item) for item in recovery.get('events', []))
             for op in (recovery.get('agent') or {}).get('operations', []):
                 proof.append(escape(f"业务操作 {op['attempt']} · {op['key']} · 设备 {op['command']} · 业务 {op['outcome']}"))
+            for check in recovery.get('verification', []):
+                if check.get('action') == 'find-new-order' and check.get('status') == 'PASS':
+                    proof.append(escape(f"订单核验通过 · 已找到目标订单，停止查找 · 匹配 {check['beforeMatches']} → {check['afterMatches']} · 滚动 {check.get('moves', 0)} 次 · {check['reason']}"))
+                    continue
+                proof.append(escape(f"订单复核 · {check['action']} · {check['status']} · {check['reason']} · 匹配 {check['beforeMatches']} → {check['afterMatches']} · 订单 {check['before']} → {check['after']} · 完整 {check['beforeComplete']} → {check['afterComplete']}"))
             review = recovery.get('assertionReview') or {}
             if review.get('kind') == 'page':
                 proof.append(escape(f"断言取证 · {len(review['frames'])} 次观察 · {', '.join(review['decisions']) or '未滚动'}"))
@@ -223,7 +228,8 @@ try:
                 for src in business.get('sources',[]):
                     proof.append(escape('资料 · ' + ' · '.join(str(src[k]) for k in ['kind','name','revision','status'] if src.get(k))))
                 for query in business.get('queries',[]):
-                    proof.append(escape(f"证据查询 · {query['scope']} · {query['count']} 项 · {', '.join(query['refs'])}"))
+                    origin = {'local':'运行器查询', 'planner':'主 Agent 查询', 'device-agent':'设备 Agent 查询'}.get(query.get('origin'), '证据查询')
+                    proof.append(escape(f"{origin} · {query['scope']} · {query['count']} 项 · {', '.join(query['refs'])}"))
                 for item in business.get('evidence',[]):
                     proof.append(escape('本轮关联 · ' if item.get('correlated') else '未确认关联 · ') + escape(str(item.get('operation',item.get('status','')))))
                 if business.get('explanation'):
