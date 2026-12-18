@@ -42,6 +42,16 @@ def dashboard(report):
         for event in recovery.get('events', []):
             if event.startswith('预期交互'):
                 add('预期交互', event)
+        for direct in recovery.get('direct', []):
+            add('Agent 接管记录', '主 Agent 直控', direct['reason'], direct.get('step'), direct['status'], f"{direct['ms']/1000:.1f} 秒")
+            if direct['reason'] in ['unknown-page', 'new-entry']:
+                add('自主探索记录', direct['reason'], direct.get('step'), direct['status'])
+            for denial in direct.get('denials', []):
+                add('安全拦截记录', denial.get('tool'), denial.get('reason'))
+            totals['inputTokens'] += direct.get('inputTokens') or 0
+            totals['outputTokens'] += direct.get('outputTokens') or 0
+            if direct.get('calls') and direct.get('tokens') is None:
+                totals['unknownUsage'] += 1
         for turn in recovery.get('planning', []):
             add('Agent 接管记录','主 Agent',turn['phase'],turn.get('surface'),turn.get('visual'),turn['action'],turn.get('outcome'),f"{turn['elapsedMs']/1000:.2f} 秒" if 'elapsedMs' in turn else None)
             totals['inputTokens'] += turn.get('inputTokens') or 0
@@ -181,6 +191,16 @@ try:
             proof.extend(escape(item) for item in recovery.get('events', []))
             for op in (recovery.get('agent') or {}).get('operations', []):
                 proof.append(escape(f"业务操作 {op['attempt']} · {op['key']} · 设备 {op['command']} · 业务 {op['outcome']}"))
+            for direct in recovery.get('direct', []):
+                proof.append(escape(f"主 Agent 直控 · {direct['reason']} · {direct['status']} · {len(direct.get('actions', []))} 次设备操作 · {direct['ms']/1000:.1f} 秒"))
+                for field, title in [('nextOperation', '当前待恢复操作'), ('followingStep', '恢复后脚本步骤')]:
+                    step = direct.get(field) or {}
+                    if step.get('action'):
+                        proof.append(escape(f"{title} · {step.get('instruction') or step['action']} · 预期 {step.get('expected') or '原步骤检查'}"))
+                for event in direct.get('tools', []):
+                    proof.append(escape(f"直控工具 · {event['tool']} · {'完成' if event['ok'] else '未完成'}"))
+                if direct.get('explanation'):
+                    proof.append(escape(direct['explanation']))
             for check in recovery.get('verification', []):
                 if check.get('action') == 'find-new-order' and check.get('status') == 'PASS':
                     proof.append(escape(f"订单核验通过 · 已找到目标订单，停止查找 · 匹配 {check['beforeMatches']} → {check['afterMatches']} · 滚动 {check.get('moves', 0)} 次 · {check['reason']}"))

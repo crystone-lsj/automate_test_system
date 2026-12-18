@@ -248,7 +248,14 @@ export async function runTools(steps,{beforeTool,afterTool,input}) {
   }
   while(pending.size){
     const ready=[...pending.values()].filter(s=>s.requires.every(k=>!pending.has(k)));
-    const chosen=await beforeTool({...ready[0],ready:ready.map(s=>s.action),options:ready.map(s=>({action:s.action,expect:code(s.expect)})),remaining:[...pending.keys()],
+    // Each possible choice can unlock a different successor. Only expose
+    // declared script metadata, not run functions or test parameters.
+    const describe=s=>s && ({action:s.action,expect:code(s.expect),instruction:s.instruction,barrier:!!s.barrier});
+    const options=ready.map(s=>{
+      const next=[...pending.values()].find(other=>other!==s && other.requires.every(k=>k===s.action || !pending.has(k)));
+      return {...describe(s),following:describe(next)};
+    });
+    const chosen=await beforeTool({...ready[0],ready:ready.map(s=>s.action),options,remaining:[...pending.keys()],
       barrier:ready.some(s=>s.barrier)});
     const step=ready.find(s=>s.action===chosen);
     if(!step)throw blocked('未满足当前步骤的前置条件');

@@ -1,3 +1,5 @@
+import {directHandoff,needsHandoff} from './agent/direct-handoff.mjs';
+import {continuousSession} from './agent/continuous-session.mjs';
 import {snapshots} from './evidence/snapshots.mjs';
 import {scanList} from './evidence/list-scanner.mjs';
 import {verificationSession} from './verification/assertion-engine.mjs';
@@ -196,7 +198,7 @@ const runtime=faultRuntime({request:pageRequest,readRequest:pageRead,mobile:page
 const safe = value => [deviceId, phone, password, phone?.replace(/^(\d{3})(\d{4})(\d{4})$/, '$1 $2 $3')]
   .filter(Boolean).reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value));
 const progress=terminalProgress({clean:safe});
-let leader,business,startupDirector,monitor;
+let leader,business,startupDirector,monitor,sharedAgent;
 const proactiveAgent=process.env.IOS_AGENT_PROACTIVE==='1';
 const renderFrame=process.env.IOS_AGENT_VISION==='0'?undefined:imageFilter({tools,work});
 const navigation=planningDevice({device:borrowedDevice,lease,context:execution.current,log:progress.activity,
@@ -617,6 +619,7 @@ let app;
 const secondsSince = time => ((Date.now() - time) / 1000).toFixed(3);
 
 function describeFailure(error) {
+  if(['TASK_CHOICE','TASK_MEMORY'].includes(error.code))return safe(`检查任务断点: ${error.message}`);
   const message = safe(`${stage}: ${error.message}`);
   if (stage !== 'Start WebDriverAgent') return message;
   const xcodeErrors = driver.log().split('\n').filter(line => line.includes('[Xcode]')
@@ -692,17 +695,32 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   let trace,activeStep,taskRequirements,analysisResult,assertionRecord,assertionScreen;
   const director=mode==='replay' || branch?.discovery?undefined:leader;
   if(!director)business?.begin(testCase);
-  monitor=director?runMonitor():undefined;
+  monitor=(director || sharedAgent && mode==='recovery')?runMonitor():undefined;
+  const directRecords=[];
+  const canHandOff=()=>!!session && startupPassed && !driverTimedOut && !paymentHandoffUnresolved &&
+    execution.current().caseId===testCase.id && !['handoff','manual','submission','startup'].includes(execution.current().phase) &&
+    !['manual','payment','submit','write'].includes(execution.current().intent) && !Object.values(execution.ledger()).includes('unknown');
+  const direct=sharedAgent && !branch && !['script','replay'].includes(mode)?directHandoff({
+    shared:sharedAgent,device:borrowedDevice,lease,timing:{exclude:timing.exclude,invalidate:stability.invalidate},
+    context:execution.current,enabled:canHandOff,scheduler,tools,work,
+    progress:()=>monitor?.snapshot(execution.ledger())??{},
+    record:entry=>{
+      directRecords.push(entry);
+      for(const action of entry.actions??[])if(action.before && action.after)director?.transition(action);
+    },goal:cleanEvidence(testCase.title),log:progress.activity,
+  }):undefined;
   const beforeTool=director?async step=>{
     activeStep={action:step.action,expected:step.expect,prior:activeStep?.prior};
-    const selected=proactiveAgent?await director.before({...step,noExplore:!!branch},{...navigation,ledger:execution.ledger,pause:timing.pause}):step.action;
+    const inline=proactiveAgent && direct && (await sharedAgent.connect()).direct;
+    const selected=proactiveAgent?await director.before({...step,noExplore:!!branch||!!inline},{...(!inline?navigation:{}),ledger:execution.ledger,pause:timing.pause}):step.action;
     activeStep.action=selected;
     activeStep.expected=step.options?.find(s=>s.action===selected)?.expect??step.expect;
     if(!proactiveAgent){
       business?.step(selected);
       memory?.tool(selected,step.barrier);
     }
-    monitor.start({...step,action:selected,expect:activeStep.expected});
+    const chosen=step.options?.find(s=>s.action===selected)??step;
+    monitor.start({...step,...chosen,action:selected,expect:activeStep.expected});
     return selected;
   }:undefined;
   const afterTool=(action,evidence)=>{
@@ -722,6 +740,10 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   async function finishPilot(passed) {
     if (pilot) return pilot.finish(passed);
     const summary = recovery ? await recovery.finish(passed) : { calls: 0, tokens: 0 };
+    if(directRecords.length){
+      summary.direct=directRecords;
+      for(const entry of directRecords){summary.calls+=entry.calls;summary.tokens+=entry.tokens??0;}
+    }
     if(checks.length)summary.verification=checks;
     const history=snapshotsForCase.read();
     if(history.length)summary.snapshots=history;
@@ -755,6 +777,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       for (const warning of trace.warnings) console.warn(warning);
       console.log(`${trace.result ?? '未生成新路径'} · ${trace.path ?? trace.failedAt ?? ''}`);
     }
+    if(directRecords.length)console.log(`主 Agent 直控 ${directRecords.length} 次，设备操作 ${directRecords.reduce((n,r)=>n+(r.actions?.length??0),0)} 次`);
     if (summary.agent?.records.length || summary.agent?.diagnostics?.length) console.log(`联网接管及诊断 ${summary.agent.attempts} 次，本地恢复回放 ${summary.agent.replays} 次，原断言通过 ${summary.agent.restored} 次`);
     console.log(`AI 回合 ${summary.calls} 次，已知用量 ${summary.tokens} tokens${summary.agent?.unknownUsage ? '（部分请求用量未知）' : ''}`);
     return { recovery: { ...summary, events: [...localEvents, ...(summary.events ?? [])] }, trace };
@@ -784,27 +807,34 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const {goals,requirements}=await suiteGoals(caseRepo,baseSuite.id,[baseSuite.title,testCase.title,...baseSuite.cases.map(c=>c.title)]);
     taskRequirements=requirements;
     recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
-      discoverOnSuccess:proactiveAgent,
+      discoverOnSuccess:proactiveAgent && (!direct || !director),
       onTransition:director?.transition,
       diagnose:director && !branch?async item=>{
         if(assertionRecord?.classification)return assertionRecord.classification;
+        if(direct && (!needsHandoff('incident',{failure:item.reason}) || !canHandOff() ||
+          directRecords.some(r=>r.step===execution.current().stepId)))return 'INSUFFICIENT_EVIDENCE';
         progress.activity(`[异常接管] ${item.reason} · 按当前设备状态开放已授权能力`);
         const snapshot=monitor.snapshot(execution.ledger());
         const canControl=session && !driverTimedOut && !paymentHandoffUnresolved &&
           !Object.values(execution.ledger()).includes('unknown') && execution.current().caseId===testCase.id;
         const detail={failure:item.reason,review:assertionRecord,monitor:snapshot};
-        if(canControl){
+        if(direct && canControl && canHandOff()){
+          await direct.run('incident',{detail});
+          return 'INSUFFICIENT_EVIDENCE';
+        }
+        if(!direct && canControl){
           const tools=planningDevice({device:borrowedDevice,lease,context:execution.current,render:renderFrame,log:progress.activity,
             enabled:()=>!!session && !driverTimedOut && !paymentHandoffUnresolved && !Object.values(execution.ledger()).includes('unknown')});
           analysisResult=await director.incident({...tools,...detail,screen:assertionScreen});
         }else analysisResult=await director.analyze(detail);
         return analysisResult;
       }:undefined,
-      visualFallback:director && !branch && navigation.autoObserve?
+      visualFallback:!direct && director && !branch && navigation.autoObserve?
         options=>director.recover({...navigation,...options,step:activeStep?.action}):undefined,
       log:progress.activity,entries:learnedEntries,branch,titles:goals,requirements,accountScope:()=>phone?digest(['ios',phone]):undefined,
       offline:!!branch && !branch.discovery || process.env.IOS_TRACE_OFFLINE==='1',
-      config:{...recoveryConfig,business,mode:director?'sdk':agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
+      connect:sharedAgent?.connect,
+      config:{...recoveryConfig,direct,sharedConnect:sharedAgent?.connect,business,mode:director?'sdk':agentProvider,sdkMs:process.env.IOS_AGENT_SDK_TIMEOUT_MS,image:process.env.IOS_AGENT_IMAGE==='1'},
       info:()=>{
         const steps=(testCase.source??testCase).plan?.(app,input)??[];
         const next=steps.findIndex(step=>step.action===activeStep?.action)+1;
@@ -874,11 +904,34 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     const eligible=()=>startupPassed && !driverTimedOut && !paymentHandoffUnresolved &&
       execution.current().caseId===testCase.id && execution.current().stepId==='pending-orders-after' &&
       ['pending','confirmed'].includes(execution.ledger()['place-order']) && !Object.values(execution.ledger()).includes('unknown');
-    if(assertionRecord || !eligible() || lease.busy())return false;
+    if(assertionRecord || !eligible() || lease.busy() || (direct && !needsHandoff('assertion',{check:checks.at(-1)})))return false;
     await captureEvent('待付款断言复核前');
     assertionRecord={kind:'orders',result:'unverified',frames:[],decisions:[]};
     const device=assertionDevice({device:borrowedDevice,lease,context:execution.current,enabled:eligible,render:renderFrame,allowedPage});
     progress.activity('[断言复核] 重新读取待付款订单及脱敏画面，核对原断言');
+    if(direct){
+      const probe=async()=>{
+        if(!eligible() || currentContext!=='NATIVE_APP')return false;
+        const tree=await nativeRequest('/source');
+        if(!allowedPage(tree))return false;
+        const {summary,proof}=assess({tree,lines:[],scrolled:true});
+        if(proof)assertionRecord.frames.push({...summary,visual:false,ocrLines:0});
+        return proof;
+      };
+      const trace=await direct.run('assertion',{probe,detail:{monitor:monitor.snapshot(execution.ledger()),
+        check:checks.at(-1),snapshots:snapshotsForCase.read(),sourceHints,
+        objective:'Inspect the target and other evidence including order details. Return to the order list with the matching card visible before yielding.'}});
+      assertionRecord.decisions.push('direct-device');
+      if(!trace || !eligible())return false;
+      if(trace.goalReached){assertionRecord.result='verified';return true;}
+      const frame=await device.capture();
+      if(!frame){assertionRecord.classification='INSUFFICIENT_EVIDENCE';return false;}
+      const {summary,proof}=assess({...frame,scrolled:true});
+      assertionRecord.frames.push({...summary,visual:!!frame.image,ocrLines:frame.lines.length});
+      if(proof){assertionRecord.result='verified';return true;}
+      assertionRecord.classification='INSUFFICIENT_EVIDENCE';
+      return false;
+    }
     try {
       return await timing.pause(()=>reviewAssertion({device,assess,recheck,record:assertionRecord,log:progress.activity,
         query:async()=>{
@@ -907,7 +960,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
       }));
     } catch {noteLocal('订单复核未完成，保留原始断言失败');return false;}
   }:undefined;
-  if(proactiveAgent && director && recovery && !branch && process.env.IOS_AGENT_EXPLORE!=='0'){
+  if(!direct && proactiveAgent && director && recovery && !branch && process.env.IOS_AGENT_EXPLORE!=='0'){
     recovery.planCoverage=(step,state)=>timing.pause(()=>director.explore({...navigation,step,state,ledger:execution.ledger}));
   }
   const reuseStartup = startupPassed && !startupOnly;
@@ -947,7 +1000,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
         evidence:await finalEvidence(),codex: startupOnly ? await finishPilot(true) : undefined });
       console.log(`用例通过 ${startupTitle}`);
     } catch (error) {
-      if(error.code==='TASK_MEMORY')throw error;
+      if(['TASK_MEMORY','TASK_CHOICE'].includes(error.code))throw error;
       const failure = describeFailure(error);
       await handleException(error,{startup:true});
       console.error(failure);
@@ -1109,24 +1162,30 @@ async function runInteractive() {
       }
       const choice = value.trim().toLowerCase();
       if (['0', '结束', 'q', 'quit'].includes(choice)) return;
-      if(leader && ['r','new'].includes(choice)){
-        if(choice==='new'){
-          if(!app)app=await startDeviceApp();
-          openMemory([], 'archive');
-          console.log('旧断点已归档，请选择新任务');continue;
+      try {
+        if(leader && ['r','new'].includes(choice)){
+          if(choice==='new'){
+            if(!app)app=await startDeviceApp();
+            openMemory([], 'archive');
+            console.log('旧断点已归档，请选择新任务');continue;
+          }
+          await runSuite([...cases,...branchMenu(),...(entry?[entry]:[])],true);
+        } else if (entry && choice === 'entry') {
+          await runSuite([entry]);
+        } else if (choice === 'hw-01 replay' && cases.some(testCase => testCase.id === 'hw-01')) {
+          await runCase(cases.find(testCase => testCase.id === 'hw-01'),process.env.IOS_CODEX_MODE==='script'?'script':'replay');
+        } else if (!choice || choice === 'all') {
+          await runSuite(cases);
+        } else {
+          const testCase = /^[1-9]\d*$/.test(choice) ? cases[Number(choice) - 1]
+            : [...cases,...branchMenu()].find(testCase => testCase.id.toLowerCase() === choice);
+          if (testCase) await runSuite([testCase]);
+          else console.log('未找到该用例，请输入菜单中的编码或序号。');
         }
-        await runSuite([...cases,...branchMenu(),...(entry?[entry]:[])],true);
-      } else if (entry && choice === 'entry') {
-        await runSuite([entry]);
-      } else if (choice === 'hw-01 replay' && cases.some(testCase => testCase.id === 'hw-01')) {
-        await runCase(cases.find(testCase => testCase.id === 'hw-01'),process.env.IOS_CODEX_MODE==='script'?'script':'replay');
-      } else if (!choice || choice === 'all') {
-        await runSuite(cases);
-      } else {
-        const testCase = /^[1-9]\d*$/.test(choice) ? cases[Number(choice) - 1]
-          : [...cases,...branchMenu()].find(testCase => testCase.id.toLowerCase() === choice);
-        if (testCase) await runSuite([testCase]);
-        else console.log('未找到该用例，请输入菜单中的编码或序号。');
+      }catch(error){
+        if(error.code!=='TASK_CHOICE')throw error;
+        console.log(`[任务断点] ${safe(error.message)}。输入 0 退出并保留断点。`);
+        continue;
       }
       if (paymentHandoffUnresolved) return;
       await drainExploration();
@@ -1146,11 +1205,16 @@ function openMemory(cases,resume=false){
     const pending=store.start(cases,resume);
     memory=store;leader.bindMemory(memory);
     return pending;
-  }catch(error){throw Object.assign(error,{code:'TASK_MEMORY'});}
+  }catch(error){
+    if(error.code==='TASK_CHOICE')throw error;
+    throw Object.assign(error,{code:'TASK_MEMORY'});
+  }
 }
 async function runSuite(cases=suite.cases,resume=false) {
   if(resume && !leader)throw Error('请在主 Agent 模式恢复任务');
-  if(resume && !app)app=await startDeviceApp();
+  // Resolve the account/build scope before starting a case. A pending choice
+  // must not generate a failed case, consume an attempt or invoke the model.
+  if((resume || interactive && leader) && !app)app=await startDeviceApp();
   const remaining=leader && (memoryScope||resume)?openMemory(cases,resume):[...cases];
   taskCases=remaining;
   const interrupted=resume && memory.interrupted();
@@ -1181,11 +1245,12 @@ try {
   if(selection==='agent' || sdkRecovery){
     const task=process.env.IOS_BUSINESS_TASK?JSON.parse(await readFile(process.env.IOS_BUSINESS_TASK,'utf8')):{};
     business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,offline:!!sdkRecovery,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
+    sharedAgent=continuousSession({...recoveryConfig,business});
     for(const item of business.catalog())console.log(`[业务资料] ${item.kind} · ${item.revision??''} ${item.status??'已加载'} ${item.count??''}`);
   }
   if(selection==='agent'){
-    leader=suiteAgent({suite:baseSuite,business,proactive:proactiveAgent,exploration:process.env.IOS_AGENT_EXPLORE!=='0',goal:cleanEvidence(process.env.IOS_AGENT_GOAL||business.goal||baseSuite.title),config:recoveryConfig,scheduler,log:progress.activity});
-    console.log(`${proactiveAgent?'主 Agent 规划整套任务':'脚本执行 · 本地监控 · 异常时 SDK + MCP 接管'} · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
+    leader=suiteAgent({suite:baseSuite,business,connect:sharedAgent.connect,proactive:proactiveAgent,exploration:process.env.IOS_AGENT_EXPLORE!=='0',goal:cleanEvidence(process.env.IOS_AGENT_GOAL||business.goal||baseSuite.title),config:recoveryConfig,scheduler,log:progress.activity});
+    console.log(`${proactiveAgent?'主 Agent 规划整套任务':'脚本执行 · 受阻且证据不足时 SDK 直控设备'} · ${recoveryConfig.model} · 共享会话 · 预算 ${scheduler.summary().limit??'不限'}`);
   }else if(selection==='script')console.log('纯脚本执行，关闭模型和学习路径');
   else console.log(!recoveryConfig.key || agentProvider==='off' || scheduler.summary().limit===0?'本轮已关闭模型调用。':'本地脚本优先，异常时接管。');
   if (interactive) await runInteractive();
@@ -1195,6 +1260,7 @@ try {
   console.error(failure);
   process.exitCode = 1;
 } finally {
+  await sharedAgent?.close().catch(()=>console.warn('持续 SDK 会话清理失败'));
   await leader?.close().catch(()=>console.warn('主 Agent 会话清理失败'));
   try {
     await stopDeviceApp();

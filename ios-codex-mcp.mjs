@@ -9,9 +9,9 @@ const pilotTools = [
   } },
 ];
 
-function forward(name, args) {
+function forward(name, args, endpoint) {
   return new Promise((resolve, reject) => {
-    const call = request({ socketPath, path: '/tool', method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } }, response => {
+    const call = request({ socketPath:endpoint?.socket??socketPath, path: '/tool', method: 'POST', headers: { authorization: `Bearer ${endpoint?.token??token}`, 'content-type': 'application/json' } }, response => {
       let body = '';
       response.setEncoding('utf8');
       response.on('data', chunk => { body += chunk; });
@@ -28,7 +28,7 @@ function forward(name, args) {
 const standalone = !socketPath && !token;
 const api = standalone ? await import('./ios-mcp-server.mjs') : null;
 const client = api?.controller();
-const tools = standalone ? api.definitions : ['device','device-source'].includes(mode) ? [...(await import('./agent/sdk-device.mjs')).deviceDefinitions] : ['proposal','business'].includes(mode) ? pilotTools.map(tool => ({...tool,
+const tools = standalone ? api.definitions : ['device','device-source'].includes(mode) ? [...(await import('./agent/sdk-device.mjs')).deviceDefinitions] : ['proposal','business','unified'].includes(mode) ? pilotTools.map(tool => ({...tool,
   description:tool.name === 'act' ? 'Propose one allowed action for the current revision. No device mutation. The runner will verify it independently.' : 'Return the current sanitized checkpoint and offered actions.',
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},
 })) : pilotTools;
@@ -36,7 +36,25 @@ if(mode==='device-source'){
   const {sourceTool}=await import('./analysis/tools.mjs');
   tools.push(sourceTool);
 }
-if(mode==='business'){
+const deviceNames=new Set();
+let endpoint;
+if(mode==='unified'){
+  const {deviceDefinitions}=await import('./agent/sdk-device.mjs');
+  const direct=[...deviceDefinitions.map(t=>t.name==='get_screenshot'?{...t,description:'读取本机脱敏的真实截图，无法脱敏时仅提供布局。'}:t),
+    {name:'compare_evidence',description:'离线对比本次接管已观察画面中文字出现的次数，不发送设备指令。',
+      inputSchema:{type:'object',properties:{text:{type:'string',maxLength:100}},required:['text'],additionalProperties:false}}];
+  for(const tool of direct)deviceNames.add(tool.name);
+  tools.push(...direct);
+}
+async function dispatch(name,args){
+  if(!deviceNames.has(name))return forward(name,args);
+  // One bootstrap exchange. From here on device traffic bypasses the runner.
+  endpoint??=await forward('__device_endpoint',{});
+  if(endpoint?.legacy)return forward(name,args);
+  if(!endpoint?.socket)return {error:'设备不在本回合控制范围'};
+  return forward(name,args,endpoint);
+}
+if(mode==='business'||mode==='unified'){
   const {businessTool,designTool}=await import('./analysis/tools.mjs');
   tools.push(businessTool,designTool);
 }
@@ -57,7 +75,7 @@ for await (const line of lines) {
     else if (rpc.method === 'tools/call' && tools.some(tool => tool.name === rpc.params?.name)) {
       const value = standalone
         ? await client.call(rpc.params.name, rpc.params.arguments ?? {})
-        : await forward(rpc.params.name, rpc.params.arguments ?? {});
+        : await dispatch(rpc.params.name, rpc.params.arguments ?? {});
       result = value.content ? value : { content: [{ type: 'text', text: JSON.stringify(value) }], ...(value.error ? { isError: true } : {}) };
     } else {
       reply({ id: rpc.id, error: { code: -32601, message: 'Unsupported method' } });

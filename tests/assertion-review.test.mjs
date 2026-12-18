@@ -79,7 +79,7 @@ test('original order wait runs to failure before a verified native/OCR review an
   },{reviewAssertion:async({assess,allowedPage})=>{
     reviews++;assert.ok(allowedPage(tree));return assess({tree,lines}).proof;
   }});
-  const pending=createPendingPayment({request,mobile:async()=>({bundleId:'com.student.learnwhat'}),now:()=>clock+=16000,openMyTab:async()=>{},
+  const pending=createPendingPayment({navigation:{backToTabs:async()=>{}},request,mobile:async()=>({bundleId:'com.student.learnwhat'}),now:()=>clock+=16000,openMyTab:async()=>{},
     find:async()=> 'pending',command:async id=>{assert.equal(id,'pending');clicked++;},beginPage(){},note(){}});
   await pending.verifyNew([],receipt);assert.equal(reviews,1);assert.equal(clicked,1);
   await assert.rejects(pending.verifyNew([],{...receipt,cents:500}),{code:'ERR_ASSERTION'});

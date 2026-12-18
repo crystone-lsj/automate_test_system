@@ -52,7 +52,7 @@ async function setup(t) {
       if (name==='getContexts')return clicked?[list]:[];
       return {bundleId:'com.student.learnwhat'};
     }});
-    const page=createPendingPayment({...runtime,now:()=>ms+=26000,recognize:async()=>lines,openMyTab:async()=>{},find:async()=> 'entry',command:async()=>{},beginPage(){},note(){}});
+    const page=createPendingPayment({navigation:{backToTabs:async()=>{}},...runtime,now:()=>ms+=26000,recognize:async()=>lines,openMyTab:async()=>{},find:async()=> 'entry',command:async()=>{},beginPage(){},note(){}});
     return {page,recovery};
   };
   return f;

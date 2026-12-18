@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {digest} from './device.mjs';
 
 const label=x=>typeof x==='string' && /^[a-zA-Z0-9_.:-]{1,96}$/.test(x) && !/\d{7}/.test(x)?x:undefined;
+const choice=message=>Object.assign(Error(message),{code:'TASK_CHOICE'});
 function load(path){
   try {
     const {data,checksum}=JSON.parse(readFileSync(path,'utf8'));
@@ -45,10 +46,16 @@ export function taskMemory({tools,suite,account,build,revision,rules=[],log=cons
       const ids=cases.map(c=>c.id);
       if(!ids.every(label))throw Error('任务用例标识无效');
       const old=load(checkpoint);
-      if(old?.remaining.length && !resume)throw Error('存在中断任务，请输入 r 恢复，或核对现场后输入 new 开始新任务');
+      if(old?.remaining.length && !resume){
+        const current=label(old.active?.id??old.remaining[0])??'待确认';
+        const blocked=old.active && (old.active.barrier || Object.keys(old.active.writes).length);
+        const hint=blocked?'已进入写入或人工交接，禁止自动重跑，请核对现场后输入 new 归档旧断点':
+          '输入 r 恢复，或核对现场后输入 new 归档旧断点再选择新任务';
+        throw choice(`存在中断任务：${current}，已结束 ${old.finished.length} 条，剩余 ${old.remaining.length} 条。${hint}`);
+      }
       if(resume){
-        if(!old?.remaining.length || old.scope!==scope || old.ids.some(id=>!ids.includes(id)))throw Error('未找到匹配的未完成任务，请核对套件、账号、构建、需求及用例');
-        if(old.active && (old.active.barrier || Object.keys(old.active.writes).length))throw Error(`${old.active.id} 已进入业务写入或人工交接，禁止重跑，请人工核对现场和订单或作业状态`);
+        if(!old?.remaining.length || old.scope!==scope || old.ids.some(id=>!ids.includes(id)))throw choice('未找到匹配的未完成任务，请核对套件、账号、构建、需求及用例');
+        if(old.active && (old.active.barrier || Object.keys(old.active.writes).length))throw choice(`${old.active.id} 已进入业务写入或人工交接，禁止重跑，请人工核对现场和订单或作业状态`);
         task=old;previous=old.active;resumed=true;
         log(`[任务恢复] 已结束 ${task.finished.length} 条，剩余 ${task.remaining.length} 条，重新建立前置条件`);
       }else{

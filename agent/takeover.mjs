@@ -33,7 +33,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
   const denied=new Set();
   let saving=Promise.resolve();
   let offline=false;
-  async function runDevice({goal,scroll,record,check,note,steps,faultLabel,route,anchor}) {
+  async function runDevice({goal,scroll,record,check,note,steps,faultLabel,route,anchor,method}) {
     const end=clock()+sdkMs;
     const budget=()=>end-clock();
     const discovered=[];
@@ -54,6 +54,16 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       if(record.shared && steps){record.shared=false;record.stale=true;}
       if (!sdkMode) return;
       if (offline || !config.key || !canUseModel()) throw term('当前只允许本地恢复，未发起模型请求');
+      if(config.direct && !route){
+        const trace=await config.direct.run('fault',{owned:true,probe:method?undefined:check,detail:{
+          target:typeof faultLabel==='string' && /^[\p{Script=Han}「」 ，、]{1,64}$/u.test(faultLabel)?faultLabel:goal,
+          monitor:contextInfo.monitor,requirements:contextInfo.requirements,expected:contextInfo.expected,
+        }});
+        if(!trace)throw term('无法交接设备，未重发操作');
+        record.actions.push(...trace.actions);
+        record.direct=true;
+        return {replay:false,path:[]};
+      }
       if (report.attempts>=limit.attempts) throw term('已达到每条用例两次接管上限');
       admit();
       report.attempts++;
@@ -149,7 +159,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
             if (sdkDevice && sdkMode && !replay && !generic && !state.summary.actions.length && state.summary.kind==='navigation' && goal==='clear-overlay') throw term('遮挡已消失，交还原脚本核对');
             if (sdkDevice && !replay && (generic || sdkMode)) {
               const borrowedAt=clock();
-              const execute=()=>runDevice({goal,scroll:!!options.scroll,record,check,note,steps:generic?saved.steps:undefined,faultLabel:options.automatic?label:undefined,route:options.route,anchor:options.anchor});
+              const execute=()=>runDevice({goal,scroll:!!options.scroll,record,check,note,method:options.method,steps:generic?saved.steps:undefined,faultLabel:options.automatic?label:undefined,route:options.route,anchor:options.anchor});
               const result=await (options.automatic?execute():pause(execute));
               borrowed=clock()-borrowedAt;
               if (result) {
@@ -363,8 +373,13 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         log(`[页面识别] ${surface==='web'?'H5':'原生'} · ${label}`);
       }
       const transient=!route && ['intro','dialog'].includes(kind);
-      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature,shared,transient});
-      const acted=await guard.recover({check:async()=>Boolean(await probe())});
+      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature,shared,transient,method});
+      let directResult;
+      const acted=await guard.recover({check:async()=>{
+        const result=await probe();
+        if(config.direct && !route && result)directResult=result;
+        return Boolean(result);
+      }});
       const record=report.records[before];
       if(record){
         record.observation={kind,page,surface};
@@ -377,7 +392,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
         return;
       }
       if (acted && !uncertain()) {
-        const verified=await lease.borrow(probe);
+        const verified=(record?.direct && directResult) || await lease.borrow(probe);
         if(verified){
           guard.passed();await saving;
           // The branch assertion ends at the reusable navigation boundary. A

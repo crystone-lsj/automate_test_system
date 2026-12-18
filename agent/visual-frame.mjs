@@ -21,7 +21,7 @@ function effect(row,choices){
   if(policy.level===2)return 'select';
   if(back.test(row.label))return 'back';
   if(dismiss.test(row.label))return 'dismiss';
-  if(!row.dialog && (navigation.test(row.label) || ['a','Link','link','tab','Tab','summary'].includes(row.role)))return 'navigate';
+  if(!row.dialog && (navigation.test(row.label) || ['a','Link','link','tab','Tab','summary','Button','button','Cell','article','course-card'].includes(row.role)))return 'navigate';
 }
 export function composeFrame(tree,web,viewId,choices=[]){
   const size=box(tree.match(/<XCUIElementTypeApplication\b[^>]*>/)?.[0]);

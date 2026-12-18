@@ -62,10 +62,11 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
       snapshot=undefined;
       const result=await invoke(name,args);
       if (name==='switch_context')context=result.context;
-      if (readTools.has(name)) {
-        if(result.blocked)return deny('当前页面未处于可操作状态');
+      if (readTools.has(name) || result.nextView) {
+        const view=result.nextView??result;
+        if(view.blocked)return deny('当前页面未处于可操作状态');
         const levels=new Map();
-        const elements=result.elements.slice(0,100).map(el=>{
+        const elements=view.elements.slice(0,100).map(el=>{
           const label=clean(el.label), hint=clean(el.context);
           const policy=actionPolicy({...el,label,context:hint},grants);
           const forbidden=!policy.allowed;
@@ -73,7 +74,7 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
           return {id:el.id,role:el.role,label,clickable:!!el.clickable&&!forbidden,...(hint?{context:hint}:{}),...(el.search&&!forbidden?{search:true}:{})};
         });
         snapshot=new Map(elements.map(e=>[e.id,e]));snapshot.levels=levels;event.ok=true;event.count=elements.length;
-        return {context:result.surface,visible:result.total,elements};
+        return {context:view.surface,visible:view.total,elements,...(result.nextView?{executed:name,observeAgain:false}:{})};
       }
       event.ok=true;
       if (name==='verify_step'||name==='wait_for_element') {event.matched=!!result.matched;return {matched:event.matched};}

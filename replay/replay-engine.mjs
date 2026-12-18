@@ -57,7 +57,10 @@ export async function executeCase({ repo, platform, testCase, fixture, app, rese
     try {
       for (const step of plan) {
         onStep({action:step.action,expected:step.expect,prior:log.events.filter(item=>item.passed).slice(-4).map(item=>item.action)});
-        await beforeTool?.({action:step.action,expect:step.expect,barrier:!!step.barrier,remaining:plan.slice(index).map(s=>s.action)});
+        const next=plan[index+1];
+        await beforeTool?.({action:step.action,expect:step.expect,instruction:step.instruction,barrier:!!step.barrier,
+          following:next && {action:next.action,expect:next.expect,instruction:next.instruction,barrier:!!next.barrier},
+          remaining:plan.slice(index).map(s=>s.action)});
         const saved = history?.steps[index];
         if (step.barrier && !barrier) {
           barrier = true;

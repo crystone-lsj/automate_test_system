@@ -11,6 +11,8 @@ export const redact = value => String(value ?? '').replace(/https?:\/\/\S+/gi, '
 const sensitive = /支付|购买|缴费|删除|注销|下单|提交|拍照上传|确认报名|协议|授权|验证码|退出登录|充值|退费|发送|同意|密码|付款|放弃|扣款|pay now|submit|delete|sign out/i;
 // A status tab is navigation. Never exempt checkout verbs, arbitrary substrings or buttons on a dialog.
 export const orderTab = label => /^(待付款|待支付|已付款|已支付|已退费)$/.test(label);
+// Entry points open an in-app view. Payment and order mutations are distinct.
+export const commerceEntry = value => /^(?:买课|去买课|选课购课|购课|去购课|购买课程|课程购买|购课中心|选课中心|家长缴费|课程缴费|缴费中心|订单中心|我的订单|订单详情|查看订单详情|购课记录|购买记录|支付记录|去结算|结算|查看优惠券)$/.test(String(value??'').normalize('NFKC').replace(/\s/g,''));
 const normal = s => String(s || '').replace(/\s+/g, ' ').trim();
 const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch { return ''; } };
 const native = 'NATIVE_APP';
@@ -23,7 +25,7 @@ export function nativeElements(xml) {
     const label = normal(attr('label') || attr('name'));
     const [x,y,width,height] = ['x','y','width','height'].map(k => Number(attr(k)));
     if (!label || width <= 0 || height <= 0 || /^(Other|WebView)$/.test(role) && label.length > 100) continue;
-    const blocked = [label,attr('name')].some(text=>sensitive.test(text) && !orderTab(text));
+    const blocked = [label,attr('name')].some(text=>sensitive.test(text) && !orderTab(text) && !commerceEntry(text));
     list.push({ role, label: redact(label), x, y, width, height, clickable: !blocked && attr('enabled') !== 'false' &&
       /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role) && label.length < 110 });
   }
@@ -203,7 +205,7 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     const key = randomUUID().slice(0,12);
     snapshot={...state,key,surface};
     const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
-      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && orderTab(el.label)),...(el.search?{search:true}:{})}))
+      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label))),...(el.search?{search:true}:{})}))
       .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
     const hints=agentOnly && tree?{
       hasWebView:/<XCUIElementTypeWebView\b[^>]*visible="true"/.test(tree),
@@ -270,7 +272,7 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     const el=view?.nodes[index];
     if (!el || view.key!==key || !Number.isInteger(index)) throw new Error('元素已失效，请重新观察页面。');
     const search=name==='input_text';
-    if ((sensitive.test(el.label) && !(agentOnly && !el.dialog && orderTab(el.label))) || (search ? !el.search : !el.clickable)) throw new Error('该控件不允许此操作，请由业务用例处理。');
+    if ((sensitive.test(el.label) && !(agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label)))) || (search ? !el.search : !el.clickable)) throw new Error('该控件不允许此操作，请由业务用例处理。');
     if (view.surface === native) {
       const tree=await source();
       if(agentOnly && /<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/.test(tree)) throw Error('当前界面已切换至受保护状态');

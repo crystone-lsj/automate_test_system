@@ -54,7 +54,7 @@ test('pending page hooks use the full baseline and only resolve the original wri
   let rows=[...old,target],confirmed=0,clicks=0;
   const request=Object.assign(async()=>xml(lines(rows)),{verificationSession,scanList:()=>scan(rows),
     resolveWrite:key=>{assert.equal(key,'place-order');confirmed++;},reviewAssertion:assert.fail});
-  const page=createPendingPayment({request,mobile:async()=>({bundleId:'com.student.learnwhat'}),beginPage(){},note(){},openMyTab:async()=>{},find:async()=> '待付款',command:async key=>{assert.equal(key,'待付款');clicks++;}});
+  const page=createPendingPayment({navigation:{backToTabs:async()=>{}},request,mobile:async()=>({bundleId:'com.student.learnwhat'}),beginPage(){},note(){},openMyTab:async()=>{},find:async()=> '待付款',command:async key=>{assert.equal(key,'待付款');clicks++;}});
   const previous=await page.snapshot();assert.equal(previous.rows.length,3);
   rows=[...rows,fourth];await page.verifyNew(previous,{courses:['【面授】L8美育2z定制班'],subjectTags:['美育'],cents:225000});
   assert.equal(confirmed,1);assert.equal(clicks,2);
@@ -76,7 +76,7 @@ test('missing or ambiguous baseline cannot be promoted by a model or a single ma
   const before={rows:[],complete:false,reason:'ambiguous-overlap'};
   const request=Object.assign(async()=>xml(lines([target])),{verificationSession,scanList:()=>scan([target]),
     resolveWrite:assert.fail,reviewAssertion:async({assess})=>assess({tree:xml(lines([target])),lines:lines([target]),correlated:true}).proof});
-  const page=createPendingPayment({request,mobile:async()=>({bundleId:'com.student.learnwhat'}),beginPage(){},note(){},openMyTab:async()=>{},find:async()=> '待付款',command:async()=>{}});
+  const page=createPendingPayment({navigation:{backToTabs:async()=>{}},request,mobile:async()=>({bundleId:'com.student.learnwhat'}),beginPage(){},note(){},openMyTab:async()=>{},find:async()=> '待付款',command:async()=>{}});
   await assert.rejects(page.verifyNew(before,receipt),{code:'EVIDENCE_INCOMPLETE'});
 });
 
@@ -116,7 +116,7 @@ function searchPage(initial,device){
     verificationSession:options=>verificationSession({...options,record:v=>checks.push(v)}),
     resolveWrite:key=>effects.push(key),createdOrder:assert.fail,reviewAssertion:assert.fail,
   });
-  const page=createPendingPayment({request,recognize:assert.fail,mobile:async()=>({bundleId:'com.student.learnwhat'}),
+  const page=createPendingPayment({navigation:{backToTabs:async()=>{}},request,recognize:assert.fail,mobile:async()=>({bundleId:'com.student.learnwhat'}),
     beginPage(){},note(){},openMyTab:async()=>{},find:async()=> '待付款',command:async key=>assert.equal(key,'待付款')});
   return {page,checks,effects};
 }

@@ -13,13 +13,14 @@ test('AT-01/03/04/05/11/20 production runner loads parent page, learns with mock
   await writeFile(join(dir,'app.mjs'),`export {createApp} from '${base}app.mjs'`);
   await writeFile(join(dir,'suites.mjs'),`import parent from '${base}cases/parent-payment.mjs';
     export const startupCase={id:'startup',title:'模拟登录',run:async()=>{}};
-    export const suites=[{...parent,cases:[{...parent.cases[0],account:undefined,prepare:undefined,title:'模拟选课导航',
+    export const suites=[{...parent,cases:[{...parent.cases.find(c=>c.id==='cart-from-home'),account:undefined,prepare:undefined,title:'模拟选课导航',
       async run(app){const rows=await app.pendingPayment.snapshot();if(rows.length)throw Error('baseline');}}]}];`);
   for(const offline of ['0','1']){
     const report=join(dir,offline+'.xml'),html=join(dir,offline+'.html');
     const {stdout}=await exec(process.execPath,['--import','./tests/phase48/mock-host.mjs','ios-ipa-smoke.mjs','--installed'],{
       env:{PATH:process.env.PATH,HOME:dir,IOS_CODEX_MODE:'recovery',IOS_AGENT_PROACTIVE:'1',IOS_TEST_SUITE:'parent-payment',IOS_TEST_CASE_REPO:dir,IOS_SMOKE_REPORT_PATH:report,IOS_TRACE_OFFLINE:offline},timeout:20000});
     assert.match(stdout,/下单前 · 记录待付款订单/);assert.match(stdout,/已记录 0 笔/);
+    assert.match(stdout,/MOCK_BACK_TO_TABS/);
     const xml=(await readFile(report,'utf8')).replaceAll('&quot;','"');
     assert.match(xml,/kind="business" code="cart-from-home"/);
     assert.match(xml,offline==='0'?/"inputTokens":10/:/"replays":1/);

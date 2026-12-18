@@ -9,7 +9,7 @@ const candidates=frame=>(frame?.summary?.controls??[]).filter(c=>c.allowed==='na
   c.label && !privateLine(c.label) && frame.actions.includes(`tap:${c.id}`));
 
 // One graph per suite. Edge keys use semantic controls, never temporary MCP IDs.
-export function coveragePlanner({decide,log,attempt,variants=[],maxDepth=4,maxMoves=12}){
+export function coveragePlanner({decide,log,attempt,variants=[],maxDepth=Infinity,maxMoves=48}){
   const explored=new Set(),scenarios=new Map(),observations=new Map();
   let report,requirements,task,previous;
   function begin(current){

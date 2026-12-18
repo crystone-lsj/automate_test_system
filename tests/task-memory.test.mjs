@@ -98,3 +98,40 @@ test('5.4 previously unknown read-only page sequence is searchable without a reg
   store.end(first.id,'通过');
   const restored=open({rules:[]});assert.equal(restored.recall('list')[0].to,'detail');assert.deepEqual(restored.recall('confirm'),[]);
 });
+
+test('interactive interrupted task stays in menu: exit preserves, r resumes, new archives, writes stay fenced',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {tools,files}=fixture(t);
+  const report=join(tools,'report.xml');
+  writeFileSync(join(tools,'app.mjs'),`export function createApp(){return {prepareForBusinessTests:async()=>console.log('LOGIN')}}`);
+  writeFileSync(join(tools,'suites.mjs'),`export const suites=[{id:'demo',title:'模拟缴费',cases:[{id:'cart-from-home',title:'购物车',account:{phone:'fake',password:'dummy'},
+    async run(){console.log('CART_START');if(process.env.INTERRUPT)process.exit(73);}}]}];`);
+  // Do not open the real menu bridge or touch the operator's task history.
+  writeFileSync(join(tools,'isolated.mjs'),`import {registerHooks} from 'node:module';
+    registerHooks({load(url,ctx,next){
+      if(url.endsWith('/ios-mcp-bridge.mjs'))return {format:'module',shortCircuit:true,source:'export async function lendDevice(){};export async function attachDevice(){}'};
+      const mod=next(url,ctx);
+      if(url.endsWith('/agent/task-memory.mjs'))return {...mod,source:String(mod.source).replace("join(tools,'task-memory'", "join(process.env.HOME,'task-memory'")};
+      return mod;
+    }});`);
+  const run=(input,interrupt='')=>spawnSync(process.execPath,['--import','./tests/phase48/mock-host.mjs','--import',join(tools,'isolated.mjs'),'ios-ipa-smoke.mjs','--installed','--interactive'],{
+    input,encoding:'utf8',env:{PATH:process.env.PATH,HOME:tools,IOS_CODEX_MODE:'agent',IOS_TEST_SUITE:'demo',IOS_TEST_CASE_REPO:tools,IOS_SMOKE_REPORT_PATH:report,INTERRUPT:interrupt},timeout:12000});
+  assert.equal(run('\n','yes').status,73);
+  const checkpoint=files().find(f=>f.endsWith('/task.json'));
+  const prior=readFileSync(checkpoint,'utf8');
+  const exit=run('\n0\n');assert.equal(exit.status,0,exit.stderr);
+  assert.match(exit.stdout,/存在中断任务：cart-from-home/);assert.doesNotMatch(exit.stdout,/LOGIN|CART_START|MOCK_SESSION_OPEN/);
+  assert.equal(readFileSync(checkpoint,'utf8'),prior);
+  const resume=run('\nr\n0\n');assert.equal(resume.status,0,resume.stderr);
+  assert.equal(resume.stdout.match(/CART_START/g)?.length,1);assert.match(resume.stdout,/任务恢复/);
+  assert.match(readFileSync(report,'utf8'),/failures="0"/);
+  assert.equal(run('1\n','yes').status,73);
+  const {digest}=await import('../agent/device.mjs');
+  const {data}=JSON.parse(readFileSync(checkpoint,'utf8'));data.active.writes={'place-order':'pending'};
+  const protectedState=JSON.stringify({data,checksum:digest(data)});writeFileSync(checkpoint,protectedState);
+  const blocked=run('\nr\n0\n');assert.equal(blocked.status,0,blocked.stderr);assert.match(blocked.stdout,/禁止重跑/);
+  assert.doesNotMatch(blocked.stdout,/CART_START/);assert.equal(readFileSync(checkpoint,'utf8'),protectedState);
+  const fresh=run('\nnew\n1\n0\n');assert.equal(fresh.status,0,fresh.stderr);
+  assert.equal(fresh.stdout.match(/CART_START/g)?.length,1);assert.match(fresh.stdout,/旧断点已归档/);
+  assert.equal(readFileSync(files().find(f=>f.includes('/interrupted-')),'utf8'),protectedState);
+});

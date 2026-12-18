@@ -121,10 +121,10 @@ test('the verification callback cannot turn a read into a write after recovery',
 test('the real pending page resumes after an unregistered failure and still uses the original parser',async t=>{
   const f=await fixture(t);const {runtime,report}=await f.run('cart-from-home');let ms=0;
   const commands=[];
-  const pending=createPendingPayment({request:runtime.request,mobile:async name=>{commands.push(name);return {bundleId:'com.student.learnwhat'};},now:()=>ms+=25000,
+  const pending=createPendingPayment({navigation:{backToTabs:async()=>commands.push('back-to-tabs')},request:runtime.request,mobile:async name=>{commands.push(name);return {bundleId:'com.student.learnwhat'};},now:()=>ms+=25000,
     openMyTab:async()=>{},find:async()=> 'original-entry',command:async id=>commands.push(id),beginPage(){},note(){}});
   assert.deepEqual(await pending.snapshot(),[]);
-  assert.equal(commands.filter(c=>c==='original-entry').length,1);assert.ok(commands.includes('launchApp'));
+  assert.equal(commands.filter(c=>c==='original-entry').length,1);assert.deepEqual(commands,['original-entry','back-to-tabs']);
   assert.equal((await report()).restored,1);
 });
 
