@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 from device.contract import AdapterError, ErrorCode
 
@@ -42,6 +43,8 @@ def evidence(documents, page):
     if len(visible) != 1:
         raise AdapterError(ErrorCode.TARGET, "多个可见 WKWebView")
     doc = visible[0]
+    if page == "unknown" and doc["page"] in {"list", "cart", "learning", "courses", "lessons", "practice", "topic"}:
+        page = doc["page"]
     if doc["page"] != page:
         raise AdapterError(ErrorCode.PAGE, "DOM 与原生页面不一致")
     if not doc["ready"]:
@@ -77,6 +80,14 @@ async def collect(serial, bundle, expected, stall_reply, state):
                     continue
                 if expected == "service" and "详情" in (page.web_title or ""):
                     continue  # The suspended class detail cannot answer WebKit queries.
+                path = urlsplit(page.web_url or "").path.rstrip("/")
+                if expected in {"courses","lessons","practice","topic","unknown"} and path.endswith("/learningIndex"):
+                    continue
+                if expected in {"lessons","practice","topic","unknown"} and path.endswith("/totalSession"):
+                    continue
+                if (expected in {"practice","topic","unknown"} and path.endswith(("/lessonDetail","/lessonDetailTemp"))
+                        and any("/afterClass/" in (v.page.web_url or "") and v.application.bundle == bundle for v in pairs)):
+                    continue
                 if page.web_connection_id:
                     raise RuntimeError("WKWebView already inspected")
                 state["stage"] = "attach"

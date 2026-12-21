@@ -86,6 +86,10 @@ def choices(a):
         if BLOCK.search(e.label) or e.kind in {"password", "keyboard"}:
             continue
         effect = effect_of(e, known)
+        if a.flow.id.startswith("hw-") and (effect != "navigate" or s.page == "camera"):
+            continue
+        if any(b.write for b in a.bindings.values()) and effect != "navigate":
+            continue
         if effect in a.flow.document["forbid"]:
             continue
         if e.role == "web:dialog_consult":
@@ -99,7 +103,7 @@ def choices(a):
         elif e.role == "web:back":
             action, parent, direction = Capability.BACK, {"detail": "list", "list": "home",
                                                           "service": "detail"}.get(s.page), None
-        elif e.role == "web:scroll":
+        elif e.role in {"web:scroll", "short:scroll"}:
             action, parent, direction = Capability.SCROLL, None, "down"
         elif e.role == "visual:back":
             action, parent, direction = Capability.BACK, "detail", None
@@ -126,6 +130,13 @@ def choices(a):
         rank = (100*primary + 50*(name == "dismiss_notice") + 20*(e.region == "dialog")
                 + 15*(name == prerequisite and effect == "navigate")
                 + 5*bool(known) + 2*(e.kind in {"button", "tab", "a"}) - 10*bool(grant))
+        if a.intent == "short_all" and s.page == "home":
+            if re.fullmatch(r"(查看)?全部(课程|短期班)?|查看更多短期班", e.label):
+                rank += 65
+            if e.role == "short:scroll":
+                rank += 40
+            if "诊断" in e.label:
+                rank -= 80
         options.append(Choice(e, b, key, name, effect, primary, rank))
     counts = Counter(t.selector for t in options)
     return {"e" + str(i): t for i, t in enumerate(sorted(options, key=lambda t: -t.rank))

@@ -61,7 +61,7 @@ def execute(plan, registry, app, args):
             trace = Trace(directory.parent / "traces", selected, ctx, getattr(args, "replay", None), events)
             session.attach(trace)
             for flow in selected:
-                attempt = Attempt(flow, adapter, ctx, run_id, ledger, events, session=session)
+                attempt = Attempt(flow, adapter, ctx, run_id, ledger, events, session=session, root=getattr(args, "cases", None))
                 if attempt.run() != "PASS":
                     break
                 ctx = attempt.ticket.context
@@ -130,6 +130,9 @@ def main():
     if args.check:
         print("校验通过：", ", ".join(selected))
         return 0
+    if not args.case and not args.interactive:
+        selected = [cid for cid in selected if not cid.startswith("hw-") and
+                    not any(b.write for b in flows[cid].bindings.values())]
     if not args.build:
         parser.error("真机运行必须指定 --build")
     return execute([flows[cid] for cid in selected], registry, policies[args.platform][0], args)

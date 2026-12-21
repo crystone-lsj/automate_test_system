@@ -15,11 +15,26 @@ from .geometry import service_back, service_title, target_point
 
 
 def identify(screen):
+    if photo_dialog(screen):
+        return "camera"
     if screen.alert:
         return "alert"
     labels = {c.label for c in screen.items if c.enabled}
+    if "课程详情" in labels and "返回" in labels:
+        return "lessons"
+    if "播放速度" in labels:
+        return "video"
+    if "示例" in labels or "重拍" in labels and labels & {"提交","去提交"}:
+        return "camera"
+    if labels & {"课后练习","巩固练习","专属探索","进阶挑战"} and not {"我的", "选课"} <= labels:
+        return "topic" if labels & {"专属探索","进阶挑战"} else "practice"
+    if any(c.label == "全部课程" and c.role in {"text","header"} and c.rect[1] < screen.size[1]*.15
+           and abs(c.rect[0]+c.rect[2]/2-screen.size[0]/2) < screen.size[0]*.12 for c in screen.items):
+        return "courses"
     if {"我的订单", "已退费", "待付款", "全部", "已付款"} <= {c.label for c in screen.items}:
         return "orders"
+    if {"驾车", "公交", "步行"} <= {c.label for c in screen.items if c.role=="button"}:
+        return "map"
     if "班级详情" in labels:
         return "detail"
     # A title is read-only evidence. Overlap in the accessibility tree must
@@ -33,11 +48,11 @@ def identify(screen):
         return "service"
     # After scrolling, course cards can overlap the mode switches in the AX
     # tree. Their labels still describe the page, but cannot authorize a tap.
-    if "美育" in labels and {"线下面授", "在线网课"} <= {c.label for c in screen.items}:
+    if {"线下面授", "在线网课"} <= {c.label for c in screen.items}:
         return "list"
     for item in screen.items:
         if item.role == "tab" and item.selected and {"我的", "选课"} <= labels:
-            return {"我的": "mine", "选课": "home"}.get(item.label, "other_tab")
+            return {"我的": "mine", "选课": "home", "学习": "learning"}.get(item.label, "other_tab")
     return "unknown"
 
 
@@ -45,7 +60,7 @@ def role(item):
     if re.fullmatch(r"(返回|后退|back|backbtn|icon[ _](?:white[ _])?back|pc[ _]back[ _]icon)(\.png)?",
                     item.label, re.I):
         return "返回"
-    if item.role == "tab" and item.label in {"选课", "我的"}:
+    if item.role == "tab" and item.label in {"选课", "我的", "学习"}:
         return "tab:" + item.label
     if item.label in {"美育", "我的订单", "返回", "上一页", "科学思维"}:
         return item.label
@@ -54,27 +69,93 @@ def role(item):
     return item.role
 
 
-def screen_role(item, screen):
+def photo_dialog(screen):
+    text = "".join(c.label for c in screen.items).replace(" ", "")
+    if "已拍照片将会丢失" in text:
+        return "discard"
+    if "最多只能拍摄20张" in text:
+        return "limit"
+    if "确认已拍完全部题目？" in text:
+        return "confirm"
+
+
+def screen_role(item, screen, page=None):
+    page = page or identify(screen)
+    if page == "video" and re.fullmatch(r"去拍照|拍照|after.class.take.photo.button(?:\.png)?",item.label,re.I):
+        return "video:camera"
+    if page == "camera" and item.role == "button":
+        x,y,w,h = item.rect
+        sw,sh = screen.size
+        dialog = photo_dialog(screen)
+        if item.label in {"exampleViewCloseBtn","example view close btn"}:
+            return "camera:guide"
+        if dialog:
+            button = {("discard","确定"):"discard",("limit","我知道了"):"limit",
+                      ("confirm","已拍全，直接提交"):"confirm",("confirm","继续拍"):"continue"}
+            return "camera:"+button.get((dialog,item.label),"other")
+        if (item.label in {"快门","拍照","提交照片"} or (not item.label and
+                abs(w-66)<4 and abs(h-66)<4 and abs(x+w/2-sw/2)<8 and y>sh*.65)):
+            return "camera:shutter"
+        if item.label in {"提交","去提交"}:
+            return "camera:submit"
+        if item.label == "重拍":
+            return "camera:retake"
+        if role(item) == "返回" or item.label in {"关闭","back btn"}:
+            return "camera:cancel"
+    if page == "learning" and item.label == "全部课程" and item.rect[1] < screen.size[1]*.16:
+        return "learning:all"
+    # GSHomeNavView.shopCartBtn is an unnamed image button on iPad.
+    if page == "home" and not item.label and item.role == "button":
+        x, y, w, h = item.rect
+        if (abs(w-44) <= 1 and abs(h-44) <= 1 and abs(screen.size[0]-6-x-w) <= 1
+                and y < screen.size[1]*.15 and any(c.role == "button" and
+                    abs(c.rect[1]+c.rect[3]/2-y-h/2) <= 2 and "年级" in c.label for c in screen.items)):
+            return "home:cart"
+    if page == "home" and item.role == "button" and item.label in {"购物车","选课单","home_shop_icon","home shop icon"}:
+        return "home:cart"
+    if page == "mine" and item.label == "选课单":
+        return "mine:cart"
+    if page == "orders" and item.label == "去选课" and item.role == "button":
+        return "orders:choose"
+    if page == "home" and item.role == "text":
+        tabs = [c for c in screen.items if c.label == "秋季课" and c.selected and c.role == "button"]
+        if len(tabs) == 1 and item.rect[1] > tabs[0].rect[1]+tabs[0].rect[3]:
+            if item.label == "科学思维":
+                return "autumn:science"
+            if item.label.startswith("最早"):
+                cards = [c for c in screen.items if c.label.startswith("最早") and c.enabled
+                         and c.rect[1] > tabs[0].rect[1]]
+                if cards and item == min(cards, key=lambda c: (c.rect[1], c.rect[0])):
+                    return "autumn:first"
+    if item.label == "待付款" and page == "orders":
+        if any(c.label == "全部" and abs(c.rect[1]-item.rect[1]) < item.rect[3]/2
+               and c.rect[0] < item.rect[0] for c in screen.items):
+            return "orders:pending"
     if (item.role == "button" and item.label in {"关闭", "暂不查看", "稍后再说"}
             and any(c.label in {"活动公告", "活动推荐", "新功能引导"} for c in screen.items)):
         return "notice:close"
-    if item.role == "button" and item.label == "全部" and identify(screen) == "mine":
+    if item.role == "button" and item.label == "全部" and page == "mine":
         x, y, _, h = item.rect
         titles = [c for c in screen.items if c.label == "我的订单" and c.enabled
                   and c.rect[0]+c.rect[2] < x and abs(c.rect[1]+c.rect[3]/2-y-h/2) < h/2]
         if len(titles) == 1:
             return "orders:all"
-    if item.label in {"在线网课", "线下面授"} and identify(screen) == "list":
+    if item.label in {"在线网课", "线下面授"} and page == "list":
         return "mode:" + item.label
     # A subject name also occurs in course cards. Bind only a row of peer icons.
-    if item.label == "美育" and identify(screen) == "home":
-        peers = {"科学思维", "思维", "演说家", "数学", "语文", "英语", "环球", "科学", "编程"}
+    if item.label in {"秋季课", "短期班"} and item.role == "button" and page == "home":
+        return "term:" + item.label
+    if item.label in {"查看全部", "全部课程"} and item.role in {"button", "text"} and page == "home":
+        if any(c.selected and c.label == "短期班" for c in screen.items):
+            return "short:all"
+    if item.label in {"美育", "科学思维"} and page == "home":
+        peers = {"美育", "科学思维", "思维", "演说家", "数学", "语文", "英语", "环球", "科学", "编程"}
         row = {p.label for p in screen.items if p.enabled and p.label in peers
                and p.role == item.role and abs(p.rect[1] - item.rect[1]) < item.rect[3]/2
                and abs(p.rect[2] - item.rect[2]) < 2 and abs(p.rect[3] - item.rect[3]) < 2
                and abs(p.rect[0] - item.rect[0]) >= item.rect[2]/2}
-        if "科学思维" in row and len(row) >= 2:
-            return "subject:美育"
+        if len(row) >= 2:
+            return "subject:" + item.label
     return role(item)
 
 
@@ -186,7 +267,10 @@ class IOSAdapter:
             screen = self._active().screen(APP)
             sid = uuid4().hex
             width, height = screen.size
-            items = tuple(Element(sid, c.ref, screen_role(c, screen), c.enabled and not screen.alert,
+            page = identify(screen)
+            items = tuple(Element(sid, c.ref, screen_role(c, screen, page), c.enabled and (
+                                  not screen.alert or page=="camera" and screen_role(c,screen,page)
+                                  in {"camera:discard","camera:limit","camera:continue","camera:confirm"}),
                                   c.label, c.role, c.rect, selected=c.selected)
                           for c in screen.items)
             evidence = {"native"}
@@ -195,14 +279,36 @@ class IOSAdapter:
             if any(c.label == "我的订单" and c.enabled for c in screen.items):
                 evidence.add("my_orders")
             labels = {c.label.strip() for c in screen.items}
-            if identify(screen) == "home":
+            if page == "camera":
+                if photo_dialog(screen) == "confirm":
+                    evidence.add("photo_confirmation")
+                shutters = [e for e in items if e.role=="camera:shutter" and e.actionable]
+                if len(shutters)==1:
+                    x,y,w,h = shutters[0].rect
+                    badges = [c.label for c in screen.items if c.role=="text" and c.label.isdecimal()
+                              and c.rect[0]<x and y-15<=c.rect[1]<=y+h/2
+                              and all(abs(n-18)<=4 for n in c.rect[2:])]
+                    if len(badges)<=1:
+                        evidence.add("photos:"+(badges or ["0"])[0])
+            if page == "home":
+                evidence.update("term:" + c.label for c in screen.items if c.selected
+                                and c.label in {"秋季课", "短期班"})
+                if "term:短期班" in evidence:
+                    items += (Element(sid, "short:scroll", "short:scroll", True, "短期班列表",
+                                      "scroll", (0, height*.3, width, height*.55)),)
                 for c in screen.items:
                     if c.role == "button" and re.fullmatch(
                             r"(?:[一二三四五六七八九十\d]+年级|[初高][一二三]|幼儿园|幼小衔接|学前班|[大中小]班)", c.label):
                         evidence.add("grade:" + c.label)
             if labels & {"点击登录", "验证码登录", "密码登录", "选择学员", "同意并进入"}:
                 evidence.add("login_required")
-            if identify(screen) == "orders":
+            if page == "orders":
+                if "您还没有待付款订单" in labels:
+                    evidence.add("pending_empty")
+                if any(c.selected and screen_role(c, screen, page) == "orders:pending" for c in screen.items):
+                    evidence.add("pending_selected")
+                if "立即支付" in labels:
+                    evidence.add("pay_entry")
                 if "您还没有任何订单" in labels:
                     evidence.add("orders_empty")
                 if any(re.match(r"^(订单(号|编号)[:：]\S+|(?:共\d+个?课程)?"
@@ -212,7 +318,7 @@ class IOSAdapter:
                 if any(c.selected and c.label in {"待付款", "已退费", "已付款"} for c in screen.items):
                     evidence.add("wrong_order_tab")
             self.screen = screen
-            snap = Snapshot(self.context, sid, screen.app, identify(screen),
+            snap = Snapshot(self.context, sid, screen.app, page,
                                    frozenset(evidence), items, screen.size,
                                    "portrait" if height >= width else "landscape",
                                    screen.scale, time.time_ns() // 1_000_000)
@@ -230,7 +336,22 @@ class IOSAdapter:
                     self.points[back] = point
                     snap = replace(snap, elements=items + (back,))
             self.latest = snap
+            serial = self.serial
+        if snap.page != "unknown" or "login_required" in evidence:
             return snap
+        # Some H5 lists have no native title. The inspector must not block WDA.
+        from .web import inspect_web
+        try:
+            facts = inspect_web(serial, APP, "unknown", 18000)
+        except AdapterError:
+            facts = ()
+        pages = [f[4:] for f in facts if f.startswith("dom:")]
+        with self.lock:
+            self._check(sid)
+            if len(pages) == 1 and pages[0] != "unknown":
+                self._refresh(sid)
+                self.latest = replace(snap, page=pages[0])
+            return self.latest
 
     def _check(self, sid):
         if not self.latest or self.latest.snapshot_id != sid:
@@ -256,7 +377,7 @@ class IOSAdapter:
             return
         # The home carousel can change unrelated refs between two reads. Only
         # rebind a unique home shortcut with identical role, label and frame.
-        if (target and target.role in {"subject:美育", "tab:我的"} and
+        if (target and target.role.startswith(("subject:", "tab:我的", "term:", "autumn:", "short:")) and
                 self.latest.page == identify(fresh) == "home" and
                 replace(fresh, items=()) == replace(self.screen, items=())):
             old = [c for c in self.screen.items if c.ref == target.ref]
@@ -302,6 +423,15 @@ class IOSAdapter:
             if self.uncertain or not target.actionable or target not in self.latest.elements:
                 raise AdapterError(ErrorCode.DENIED)
             rebound = self._refresh(target.snapshot_id, target)
+            if target.role == "short:scroll":
+                if action != "scroll" or value != "down" or "term:短期班" not in self.latest.evidence:
+                    raise AdapterError(ErrorCode.DENIED)
+                width, height = self.latest.viewport
+                self.latest = None
+                start = time.monotonic()
+                self.native.scroll_list((width*.5, height*.57, height*.65), value)
+                return ActionReceipt(uuid4().hex, True, True, target.snapshot_id, None,
+                                     round((time.monotonic()-start)*1000))
             if target in self.points:
                 if target.role == "visual:back":
                     if (value != "detail" or service_back(self.latest, self.screen, self.native.capture())
@@ -320,6 +450,10 @@ class IOSAdapter:
                         self.native.scroll_list(self.points[target], value)
                     else:
                         self.native.navigate(self.points[target])
+                        if target.role == "web:capture" or target.role.startswith("web:photo_"):
+                            time.sleep(.6)
+                            if self.native.front() != APP:
+                                self.native.camera_prompt()
                 except AdapterError as exc:
                     self.uncertain = exc.code == ErrorCode.UNKNOWN
                     raise
@@ -339,6 +473,10 @@ class IOSAdapter:
             start = time.monotonic()
             try:
                 self.native.send(action, item, value)
+                if target.role == "video:camera":
+                    time.sleep(.6)
+                    if self.native.front() != APP:
+                        self.native.camera_prompt()
             except AdapterError as exc:
                 self.uncertain = exc.code == ErrorCode.UNKNOWN
                 raise
@@ -361,7 +499,12 @@ class IOSAdapter:
 
 def web_targets(snapshot, evidence, screen):
     allowed = {"list": {"back", "scroll"},
-               "detail": {"back", "diagnose", "dialog_service", "dialog_consult", "notice_close"},
+               "detail": {"back", "diagnose", "dialog_service", "dialog_consult", "notice_close", "abandon",
+                          "footer_service", "map", "cart", "add", "replace"},
+               "cart": {"manage","select_all","delete","clear","checkout","choose","back"},
+               "order": {"coupon","address","pay","back"},
+               "learning": {"courses"}, "courses": {"back"}, "lessons": {"back"},
+               "topic": {"back"}, "practice": {"back", "capture"},
                "service": {"back"}}
     if screen.alert or screen.keyboard:
         return {}
@@ -379,8 +522,10 @@ def web_targets(snapshot, evidence, screen):
     for position, fact in enumerate(sorted(evidence)):
         if fact.startswith("anchor:"):
             name, rect = json.loads(fact[7:])
+            indexed = {"list": "candidate", "courses": "course", "lessons": "expand|exercise",
+                       "topic": "photo|video", "order": "method", "cart": "check|detail"}.get(snapshot.page)
             if name not in allowed.get(snapshot.page, ()) and not (
-                    snapshot.page == "list" and re.fullmatch(r"candidate_\d+", name)):
+                    indexed and re.fullmatch(rf"({indexed})_\d+", name)):
                 continue
             label, kind, region = captions.get(name, ""), "button", ""
             if name.startswith("dialog_"):

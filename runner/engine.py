@@ -7,6 +7,10 @@ from assertions.business import check, fact, identity, match_card, need, verify
 from device.contract import AdapterError, ErrorCode
 from device.queue import Checkpoint, NavigationQueue, Owner
 from .schema import ACTIONS
+from . import homework, checkout
+from pathlib import Path
+
+DOM = {'list','detail','courses','lessons','practice','topic','cart','order'}
 from .service import observe_service
 from .recovery import Session
 from .targets import choices
@@ -14,12 +18,16 @@ from .traces import signature
 
 
 class Attempt:
-    def __init__(self, flow, adapter, context, run_id, ledger, events, timeout=25000, session=None):
+    def __init__(self, flow, adapter, context, run_id, ledger, events, timeout=25000, session=None, root=None):
         self.flow, self.events, self.timeout = flow, events, timeout
         self.attempt_id = uuid4().hex
         self.session = session or Session()
         self.trace = self.session.trace
         self.bindings = flow.bindings
+        root = root or Path("学什么测试用例仓库")
+        self.write_object = self.handoff = None
+        self.business = (homework.Homework(self,root) if flow.id in homework.PATHS else
+                         checkout.Checkout(self,root) if flow.id in checkout.PATHS else None)
         self.path = []
         self.probing = False
         self.service_via_dialog = False
@@ -55,6 +63,8 @@ class Attempt:
                  error=exc.code, reason=str(exc), snapshot=self.snap.snapshot_id if self.snap else None)
 
     def available(self, intent, index=None):
+        if intent not in self.bindings:
+            return False
         role = self.bindings[intent].role.replace("{index}", str(index))
         return sum(e.role == role and e.actionable for e in self.snap.elements) == 1
 
@@ -69,7 +79,9 @@ class Attempt:
             if not self.sent:
                 if self.exploring():
                     return False
-                binding = self.bindings[self.intent]
+                binding = self.bindings.get(self.intent)
+                if not binding:
+                    return False
                 if snap.page != binding.page or not self.available(self.intent, self.index):
                     return False
                 if self.intent in ("enter_customer_service", "request_diagnosis"):
@@ -84,12 +96,17 @@ class Attempt:
             if self.node == "detail" and self.original is None:
                 return "dom:" + snap.page in snap.evidence
             for name in self.checks:
-                check(name, snap, self.original, self.available_for_check)
+                self.verify(name,snap)
             return True
         except AdapterError as err:
             if err.code == ErrorCode.ASSERTION:
                 self.failed = True
             return False
+
+    def verify(self, name, snap):
+        if self.business:
+            return self.business.check(name,snap)
+        return check(name,snap,self.original,self.available_for_check)
 
     def available_for_check(self, name):
         return self.available(name) or (name == "enter_customer_service"
@@ -102,7 +119,7 @@ class Attempt:
         self.commit_action()
 
     def inspect_controls(self):
-        if self.snap.page not in {"detail", "list", "order", "unknown", "service"}:
+        if self.snap.page not in DOM | {"unknown", "service"}:
             return
         if any(f.startswith("dom:") for f in self.snap.evidence):
             return
@@ -127,7 +144,7 @@ class Attempt:
     def observe(self, page=None, *, owner=Owner.SCRIPT):
         # Both owners must wait through the native-to-WebView transition.
         # A loading view is not a new navigation decision or a recorded target.
-        deadline = time.monotonic() + (15 if page == "service" else 6)
+        deadline = time.monotonic() + (30 if page in DOM else 15 if page == "service" else 6)
         for _ in range(24):
             self.ticket, self.snap = self.queue.observe(owner)
             snap = self.snap
@@ -135,7 +152,10 @@ class Attempt:
                 raise AdapterError(ErrorCode.DENIED, "离开被测应用")
             need(snap.page != "alert" and "login_required" not in snap.evidence, "请完成授权或登录")
             ready = page is None or snap.page == page
-            if page == "orders":
+            if page == "orders" and self.intent == "select_pending":
+                ready &= ("pending_empty" in snap.evidence or
+                          {"pending_selected", "pay_entry", "order_row"} <= snap.evidence)
+            elif page == "orders":
                 ready &= bool({"orders_empty", "order_row"} & snap.evidence)
             if page == "service":
                 ready &= (self.available("back_to_original_class")
@@ -156,7 +176,7 @@ class Attempt:
 
     def read(self, page):
         self.observe(page)
-        if page in {"list", "detail"}:
+        if page in DOM:
             for retry in range(2):
                 try:
                     self.snap = self.queue.observe_webview(self.ticket, self.timeout)
@@ -169,7 +189,7 @@ class Attempt:
             observe_service(self.queue, self.ticket, self.timeout, lambda: self.observe("service"),
                             lambda **kw: self.log("observation", **kw))
             self.observe(page)
-        if page == "list":
+        if page == "list" and self.flow.document["fixture"]["id"] == "eligible_art_course":
             check("art_course_list", self.snap, None, self.available)
 
     def send(self, intent, destination, index=None):
@@ -183,7 +203,7 @@ class Attempt:
                 need(not any(e.role in {"notice:close", "web:notice_close"} for e in self.snap.elements),
                      "存在遮挡页面")
                 self.dispatch(intent, index, primary=True)
-                if destination in {"list", "detail"}:
+                if destination in DOM or self.business:
                     time.sleep(.8)
                 # Replay intermediate pages too, not just the eventual goal.
                 if self.trace and self.trace.saved is not None and self.trace.peek()["after"][0] != destination:
@@ -328,6 +348,30 @@ class Attempt:
         self.log("fixture", missing="eligible_art_course")
         raise AdapterError(ErrorCode.MISSING, "已检查候选，未找到可诊断课程")
 
+    def science_detail(self, find_map):
+        mode = fact(self.snap,"mode")
+        visited = set()
+        for _ in range(6):
+            rows = self.candidates()
+            for rank, name, code, pos in sorted(rows, key=lambda r: r[3]):
+                if pos in visited or (not find_map and pos != 0):
+                    continue
+                visited.add(pos)
+                self.send("course_card", "detail", rank)
+                original = match_card(self.snap, self.grade, mode, name, code)
+                if not find_map or self.available("open_map"):
+                    self.original = (*original, name, code)
+                    return
+                self.send("leave_detail", "list")
+                need(fact(self.snap, "mode") == "线下面授" and rows == self.candidates(), "列表内容已变化")
+            if not find_map or not self.available("next_cards"):
+                break
+            before = fact(self.snap, "first_y")
+            self.send("next_cards", "list")
+            if fact(self.snap, "first_y") == before:
+                break
+        raise AdapterError(ErrorCode.MISSING, "没有可核对的地图课程或指定首课")
+
     def exploring(self, node=None):
         return f"{self.flow.id}:{node or self.node}" in self.session.explore
 
@@ -337,14 +381,14 @@ class Attempt:
         self.index = None
         self.recoveries = 0
         self.checks = node["expect"] if isinstance(node["expect"], list) else [node["expect"]]
-        if self.intent == "open_art_subject_from_home":
+        if self.intent in {"open_art_subject_from_home", "autumn_science"}:
             self.grade = fact(self.snap, "grade")
 
     def confirm(self):
         for name in self.checks:
             need(not any(e.role in {"notice:close", "web:notice_close"} for e in self.snap.elements),
                  "页面仍有遮挡")
-            result = check(name, self.snap, self.original, self.available_for_check)
+            result = self.verify(name,self.snap)
             self.log("assertion", check=name, result=result, page=self.snap.page,
                      via_dialog=self.service_via_dialog if name == "service_ready" else None,
                      snapshot=self.snap.snapshot_id)
@@ -379,13 +423,25 @@ class Attempt:
                 self.trace.start(self.snap)
             if self.snap.page in self.flow.entry:
                 intent = self.flow.entry[self.snap.page]
-                self.send(intent, self.flow.bindings[intent].expected_parent)
+                self.send(intent, self.flow.bindings[intent].expected_parent or "home")
             for node in self.flow.nodes:
                 if node["id"] in self.confirmed:
                     continue
                 self.begin_node(node)
-                if self.intent == "open_eligible_diagnosis_course":
+                if isinstance(self.business,homework.Homework):
+                    self.business.run(self.intent)
+                elif self.intent == "open_eligible_diagnosis_course":
                     self.find_course()
+                elif self.intent in {"first_course", "map_course"}:
+                    self.science_detail(self.intent == "map_course")
+                elif self.intent == "short_all" and not self.exploring():
+                    for _ in range(3):
+                        if self.available("short_all") or not self.available("scroll_short"):
+                            break
+                        self.send("scroll_short", "home")
+                    self.send("short_all", "list")
+                elif self.business and (self.intent in checkout.STEPS or self.intent=="select_pending"):
+                    self.business.run(self.intent)
                 elif self.intent == "open_profile" and self.snap.page == "mine":
                     self.sent = True
                 elif self.exploring():
@@ -400,7 +456,7 @@ class Attempt:
             for intent in self.flow.finish:
                 self.node = intent
                 self.checks, self.recoveries = (), 0
-                self.send(intent, self.flow.bindings[intent].expected_parent)
+                self.send(intent, self.flow.bindings[intent].expected_parent or "home")
                 self.confirmed.append(intent)
         except AdapterError as exc:
             if self.checkpoint is None or self.checkpoint.node_id != self.node or self.resumed:

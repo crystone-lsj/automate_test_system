@@ -23,7 +23,7 @@ def business_context(a, private):
     matches = None
     if a.original and "dom:detail" in snap.evidence:
         try:
-            matches = identity(snap) == a.original
+            matches = identity(snap) == a.original[:2]
         except AdapterError:
             pass
     return dict(

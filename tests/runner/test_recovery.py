@@ -57,7 +57,8 @@ class RecoveryTest(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
-        self.plan = list(load(ROOT, "ios", {"ios": POLICY}).values())
+        flows = load(ROOT, "ios", {"ios": POLICY})
+        self.plan = [flows[k] for k in ("ios-startup", "open-orders", "science-diagnosis-service")]
         self.events = []
         self.planner = Planner()
         sleep = patch("runner.engine.time.sleep")

@@ -1,12 +1,13 @@
 """Strict offline loader. Only registered actions and read-only checks are executable."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from hashlib import sha256
 import re
 
 import yaml
 
-from device.contract import Binding, Capability
+from device.contract import Binding, Capability, WriteGrant
+from . import homework, checkout
 
 
 class Invalid(ValueError):
@@ -58,6 +59,10 @@ CASES = {
     "ios-startup": ("signed_in_student", ["startup.session"], ["open_profile", "select_home"]),
     "open-orders": ("signed_in_student", ["startup.session", "orders.list"],
                     ["open_profile", "open_all_orders", "leave_orders", "select_home"]),
+    "pending-orders": ("signed_in_student", ["startup.session", "orders.list", "orders.pending"],
+                       ["open_profile", "open_all_orders", "select_pending", "leave_orders", "select_home"]),
+    "science-diagnosis": ("eligible_art_course", ["diagnosis.abandon", "diagnosis.return.same_class"],
+        ["open_art_subject_from_home", "open_eligible_diagnosis_course", "request_diagnosis", "abandon_diagnosis"]),
     "science-diagnosis-service": ("eligible_art_course",
         ["diagnosis.service.entry", "diagnosis.return.same_class"],
         ["open_art_subject_from_home", "open_eligible_diagnosis_course", "request_diagnosis",
@@ -65,10 +70,38 @@ CASES = {
 }
 
 # Named action contracts, in order: destination, mandatory assertions.
+COURSES = {
+    "h5-home-icons": "open_science_icon leave_list",
+    "h5-autumn": "autumn autumn_first leave_list",
+    "h5-short": "short_term short_all leave_list",
+    "science-mode-return": "autumn autumn_science mode_online mode_offline first_course leave_detail leave_list",
+    "science-service": "autumn autumn_science mode_offline first_course footer_service back_to_original_class",
+    "science-navigation": "autumn autumn_science mode_offline map_course open_map leave_map",
+}
+for case, path in COURSES.items():
+    CASES[case] = ("science_course", ["course." + case], path.split())
+
 ACTIONS = {
+    "open_science_icon": ("list", ("science_list",)),
+    "autumn": ("home", ("autumn_selected",)),
+    "short_term": ("home", ("short_selected",)),
+    "short_all": ("list", ("short_list",)),
+    "autumn_first": ("list", ("term_list",)),
+    "autumn_science": ("list", ("autumn_list",)),
+    "mode_online": ("list", ("online_active",)),
+    "mode_offline": ("list", ("offline_active",)),
+    "first_course": ("detail", ("same_course_and_class_as_original",)),
+    "map_course": ("detail", ("same_course_and_class_as_original",)),
+    "footer_service": ("service", ("service_ready",)),
+    "open_map": ("map", ("routes_visible",)),
+    "leave_map": ("detail", ("same_course_and_class_as_original",)),
+    "leave_detail": ("list", ("same_mode_and_first",)),
+    "leave_list": ("home", ("home_ready",)),
     "open_profile": ("mine", ("signed_in",)),
     "select_home": ("home", ("home_ready",)),
     "open_all_orders": ("orders", ("orders_or_empty",)),
+    "select_pending": ("orders", ("pending_records_or_empty",)),
+    "abandon_diagnosis": ("detail", ("same_course_and_class_as_original", "diagnosis_dialog_absent")),
     "leave_orders": ("mine", ("signed_in",)),
     "open_art_subject_from_home": ("list", ("art_course_list",)),
     "open_eligible_diagnosis_course": ("detail", ("art_course_requires_diagnosis",)),
@@ -77,6 +110,12 @@ ACTIONS = {
     "back_to_original_class": ("detail", ("same_course_and_class_as_original", "diagnosis_dialog_absent")),
 }
 SEARCH = {"course_card", "next_cards", "leave_detail", "mode_online", "mode_offline"}
+for case, path in checkout.PATHS.items():
+    CASES[case] = (case, ["checkout."+case], path.split())
+ACTIONS.update({k:(page,(check,)) for k,(page,check) in checkout.STEPS.items()})
+for case, path in homework.PATHS.items():
+    CASES[case] = (case, ["homework."+case], path.split())
+ACTIONS.update({k:(page,(check,)) for k,(page,check) in homework.STEPS.items()})
 PERMISSIONS = {Capability.TAP: "navigate", Capability.BACK: "back", Capability.SCROLL: "scroll"}
 
 
@@ -108,6 +147,8 @@ def load_flow(path, suite, cid, platform, bindings):
     require(raw["id"] == cid and cid in CASES and platform in names(raw["platforms"])
             and set(raw["platforms"]) <= {"ios", "android"}, f"{cid}: 平台或用例错误")
     fixture, rules, actions = CASES[cid]
+    hw = cid in homework.PATHS
+    payment = cid in checkout.PATHS
     source = raw["source"]
     root = path.parents[2].resolve()
     require(raw["rules"] == rules and isinstance(source, str) and source
@@ -122,7 +163,8 @@ def load_flow(path, suite, cid, platform, bindings):
     finish = raw.get("finish", [])
     entry = raw.get("entry", {})
     require(entry == ({"orders": "leave_orders"} if cid == "ios-startup" else {}), "入口隔离策略错误")
-    require(finish == (["leave_detail", "leave_list"] if service else []), f"{cid}: 退出路径不符")
+    require(finish == (checkout.finish(cid) if payment else homework.finish(cid) if hw else ["leave_detail", "leave_list"] if service or actions[-1] in
+                        ("leave_map", "back_to_original_class") else []), f"{cid}: 退出路径不符")
     if service:
         limit = data["max_pages_per_mode"]
         require(type(limit) is int and 1 <= limit <= 20 and data["visit_each_class_once"] is True
@@ -140,21 +182,47 @@ def load_flow(path, suite, cid, platform, bindings):
         node_id = names([node["id"]])[0]
         expect = node["expect"]
         checks = (expect,) if isinstance(expect, str) else tuple(names(expect))
+        required_checks = (("abandon_dialog_visible",) if action == "request_diagnosis" and
+                           "abandon_diagnosis" in actions else ACTIONS[action][1])
         require(node_id not in ids and node.get("require") == previous and node["action"] == action
-                and checks == ACTIONS[action][1] and all(node[k] == v for k, v in extra.items()),
+                and checks == required_checks and all(node[k] == v for k, v in extra.items()),
                 f"{cid}/{node_id}: 节点不可达、动作、绑定或原断言不符")
         previous = node_id
         ids.add(node_id)
     intents = (set(actions) - {"open_eligible_diagnosis_course"}) | set(finish) | set(entry.values())
+    if hw:
+        intents = homework.intents(actions) | set(finish)
+        require({"pay","cancel_order","add_to_cart","send_message"} <= forbid, "作业禁止项缺失")
     if service:
         intents.update(SEARCH)
+    for search in ("first_course", "map_course"):
+        if search in intents:
+            intents.remove(search)
+            intents.update(["course_card", "leave_detail"])
+    if "map_course" in actions:
+        intents.add("next_cards")
+    if "short_all" in actions:
+        intents.add("scroll_short")
+    if payment:
+        intents = checkout.intents(actions) | set(finish)
+        require("external_payment" in forbid and
+                ("pay" in forbid) == (cid not in checkout.PAYMENT) and
+                ("cancel_order" in forbid) == (cid not in (*checkout.BRANCH,"h5-pending")),
+                f"{cid}: 缴费边界错误")
     require(intents <= bindings.keys() and not intents & forbid, f"{cid}: 缺少端侧绑定或动作被禁止")
     selected = {k: bindings[k] for k in intents}
+    writes = intents & (homework.WRITES | checkout.WRITES)
+    for k in writes:
+        selected[k] = replace(bindings[k], write=WriteGrant(cid+":"+k, 1, 1, True))
     required = {Capability.UI_TREE, *(b.action for b in selected.values())}
     if service:
         required.update({Capability.SCREENSHOT, Capability.DOM})
+    if cid in COURSES or hw or payment:
+        required.add(Capability.DOM)
+        if "footer_service" in actions:
+            required.add(Capability.SCREENSHOT)
     require(set(names(raw["requires"])) == required and
-            allow == {PERMISSIONS[b.action] for b in selected.values()}, f"{cid}: 权限或设备能力不符")
+            allow == {PERMISSIONS[b.action] for b in selected.values()} | writes, f"{cid}: 权限或设备能力不符")
     content = (root / source).read_bytes()
     if "source_lines" in raw:
         anchors = raw["source_lines"]
@@ -194,5 +262,5 @@ def load(root, platform, policies):
         for cid in names(manifest["suites"][suite]):
             require(cid not in flows, f"重复用例: {cid}")
             flows[cid] = load_flow(root / "flows" / suite / f"{cid}.yaml", suite, cid, platform, bindings)
-    require(flows.keys() == CASES.keys(), "M2 用例清单不完整")
+    require(flows.keys() == CASES.keys(), "用例清单与执行契约不一致")
     return flows

@@ -84,7 +84,8 @@ class RunnerTest(unittest.TestCase):
         registry = Registry()
         registry.register("ios", lambda: device)
         with patch("runner.engine.time.sleep"), patch("builtins.print"):
-            code = execute(list(self.flows.values()), registry, POLICY[0], args)
+            plan = [self.flows[k] for k in ("ios-startup", "open-orders", "science-diagnosis-service")]
+            code = execute(plan, registry, POLICY[0], args)
         lines = next(self.base.glob("ios/*/events.jsonl")).read_text().splitlines()
         return code, [json.loads(line) for line in lines]
 

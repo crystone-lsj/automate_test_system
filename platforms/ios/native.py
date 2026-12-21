@@ -98,6 +98,23 @@ class Tapwright:
     def capture(self):
         return self.call(self.session.screenshot_png())
 
+    def camera_prompt(self):
+        """Only the OS prompt naming this app, immediately after a camera intent."""
+        front = self.front()
+        if front not in {"com.apple.springboard", "com.apple.tccd", APP}:
+            return False
+        snap = self.call(self.session.snapshot(timeout=10),14)
+        if not snap.tree.alert or snap.tree.truncated:
+            return False
+        titles = [e for e in snap.tree.items if e.role == "text" and e.label in
+                  {"“学什么”想访问相机。","“学什么”想访问相机","“学什么”想访问您的相机"}]
+        matches = [e for e in snap.tree.items if e.role == "button" and e.label == "允许" and actionable(e)]
+        if len(titles) != 1 or len(matches) != 1 or self.front() != front:
+            return False
+        self.call(self.session.tap(self.target(ref=matches[0].ref)),18,sending=True)
+        time.sleep(1)
+        return self.front() == APP
+
     def navigate(self, point):
         if self.front() != APP:
             raise AdapterError(ErrorCode.DENIED)

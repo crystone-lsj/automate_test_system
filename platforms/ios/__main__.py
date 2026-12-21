@@ -204,7 +204,8 @@ def run(args):
         if args.mode == "inspect" or snap.page == "unknown":
             labels = {"选课", "我的", "我的订单", "科学思维", "美育", "在线网课", "线下面授",
                       "班级详情", "在线客服", "客服中心", "确认订单", "全部", "已退费", "待付款", "已付款",
-                      "您还没有任何订单", "返回", "上一页"}
+                      "您还没有任何订单", "返回", "上一页", "全部课程", "查看全部", "短期班", "秋季课",
+                      "学习", "讲次列表", "专属探索", "去拍照", "拍照提交", "示例"}
             emit(markers=[(c.label, c.role, c.rect, c.selected, c.enabled, c.covers)
                           for c in adapter.screen.items if c.label in labels],
                  roles=[(e.role, e.actionable) for e in snap.elements
