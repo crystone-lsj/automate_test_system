@@ -47,6 +47,12 @@ class Element:
     ref: str
     role: str
     actionable: bool
+    label: str = ""
+    kind: str = ""
+    rect: tuple[float, ...] = ()
+    source: str = "native"
+    region: str = ""
+    selected: bool = False
 
 
 @dataclass(frozen=True)

@@ -55,6 +55,9 @@ def role(item):
 
 
 def screen_role(item, screen):
+    if (item.role == "button" and item.label in {"关闭", "暂不查看", "稍后再说"}
+            and any(c.label in {"活动公告", "活动推荐", "新功能引导"} for c in screen.items)):
+        return "notice:close"
     if item.role == "button" and item.label == "全部" and identify(screen) == "mine":
         x, y, _, h = item.rect
         titles = [c for c in screen.items if c.label == "我的订单" and c.enabled
@@ -183,7 +186,8 @@ class IOSAdapter:
             screen = self._active().screen(APP)
             sid = uuid4().hex
             width, height = screen.size
-            items = tuple(Element(sid, c.ref, screen_role(c, screen), c.enabled and not screen.alert)
+            items = tuple(Element(sid, c.ref, screen_role(c, screen), c.enabled and not screen.alert,
+                                  c.label, c.role, c.rect, selected=c.selected)
                           for c in screen.items)
             evidence = {"native"}
             if screen.keyboard:
@@ -221,7 +225,8 @@ class IOSAdapter:
                     if exc.code != ErrorCode.TARGET:
                         raise
                 else:
-                    back = Element(sid, "visual:back", "visual:back", True)
+                    back = Element(sid, "visual:back", "visual:back", True, "返回", "button",
+                                   (*point, 1, 1), "visual", "header")
                     self.points[back] = point
                     snap = replace(snap, elements=items + (back,))
             self.latest = snap
@@ -239,6 +244,15 @@ class IOSAdapter:
             self.latest = None
             raise
         if fresh == self.screen:
+            return
+        # A new chat message changes the AX tree. Only the local back arrow
+        # can be rebound: same app, geometry and unique title/input, then
+        # _send independently re-detects the arrow against fresh pixels.
+        if (target and target.role == "visual:back"
+                and self.latest.page == identify(fresh) == "service"
+                and replace(fresh, items=()) == replace(self.screen, items=())
+                and service_title(fresh) == service_title(self.screen)):
+            self.screen = fresh
             return
         # The home carousel can change unrelated refs between two reads. Only
         # rebind a unique home shortcut with identical role, label and frame.
@@ -276,7 +290,8 @@ class IOSAdapter:
                 raise AdapterError(ErrorCode.STALE)
             visual = {e: p for e, p in self.points.items() if e.role == "visual:back"}
             self.points = visual | web_targets(snapshot, evidence, self.screen)
-            self.latest = replace(snapshot, evidence=snapshot.evidence | evidence,
+            facts = frozenset(f for f in evidence if not f.startswith(("control:", "caption:")))
+            self.latest = replace(snapshot, evidence=snapshot.evidence | facts,
                                   elements=snapshot.elements + tuple(e for e in self.points if e not in visual))
             self.web_at = time.monotonic()
             return self.latest
@@ -345,9 +360,10 @@ class IOSAdapter:
 
 
 def web_targets(snapshot, evidence, screen):
-    allowed = {"list": {"back", "scroll"}, "detail": {"back", "diagnose", "dialog_service"},
+    allowed = {"list": {"back", "scroll"},
+               "detail": {"back", "diagnose", "dialog_service", "dialog_consult", "notice_close"},
                "service": {"back"}}
-    if screen.alert or screen.keyboard or snapshot.page not in allowed:
+    if screen.alert or screen.keyboard:
         return {}
     viewports = [fact[9:] for fact in evidence if fact.startswith("viewport:")]
     if len(viewports) != 1:
@@ -358,16 +374,31 @@ def web_targets(snapshot, evidence, screen):
     if abs(w*zoom-sw) > 1 or abs(h*zoom-sh) > 1:
         return {}
     points = {}
-    for fact in evidence:
-        if not fact.startswith("anchor:"):
+    seen = set()
+    captions = dict(json.loads(f[8:]) for f in evidence if f.startswith("caption:"))
+    for position, fact in enumerate(sorted(evidence)):
+        if fact.startswith("anchor:"):
+            name, rect = json.loads(fact[7:])
+            if name not in allowed.get(snapshot.page, ()) and not (
+                    snapshot.page == "list" and re.fullmatch(r"candidate_\d+", name)):
+                continue
+            label, kind, region = captions.get(name, ""), "button", ""
+            if name.startswith("dialog_"):
+                region = "dialog"
+        elif fact.startswith("control:"):
+            label, kind, region, rect = json.loads(fact[8:])
+            name = "control"
+        else:
             continue
-        name, rect = json.loads(fact[7:])
-        if name not in allowed[snapshot.page] and not (
-                snapshot.page == "list" and re.fullmatch(r"candidate_\d+", name)):
-            continue
-        element = Element(snapshot.snapshot_id, "web:"+name, "web:"+name, True)
-        if element in points:
+        box = tuple(v*zoom for v in rect)
+        ref = "web:" + name
+        if name == "control":
+            ref += ":" + str(position)
+        if ref in seen:
             raise AdapterError(ErrorCode.TARGET)
+        seen.add(ref)
+        element = Element(snapshot.snapshot_id, ref, "web:"+name, True, label, kind, box,
+                          "dom", region)
         try:
             points[element] = target_point(snapshot, snapshot.snapshot_id, (w, h), rect,
                                            webview=(0, 0, sw, sh),

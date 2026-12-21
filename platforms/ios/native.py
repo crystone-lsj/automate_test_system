@@ -88,7 +88,7 @@ class Tapwright:
         scale = snap.scale or self.call(self.session.read_scale())
         if not scale:
             raise AdapterError(ErrorCode.MISSING, "屏幕缩放不可用")
-        items = tuple(Control(e.ref, e.role, e.label, tuple(e.rect), e.selected,
+        items = tuple(Control(e.ref, e.role, "" if e.secure else e.label, tuple(e.rect), e.selected,
                               actionable(e),
                               tuple((b.kind, b.rect) for b in e.covered_by)) for e in snap.tree.items)
         return Screen(app, tuple(map(round, self.session.screen)), scale, items,

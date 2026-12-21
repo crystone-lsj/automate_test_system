@@ -7,7 +7,7 @@ from threading import Lock
 import time
 
 from .contract import (ActionReceipt, AdapterError, Binding, Capability,
-                       DeviceAdapter, DeviceContext, ErrorCode, Snapshot)
+                       DeviceAdapter, DeviceContext, Element, ErrorCode, Snapshot)
 
 
 class Owner(StrEnum):
@@ -97,6 +97,14 @@ class NavigationQueue:
             self._latest = observed
             return observed
 
+    def screenshot(self, ticket: Ticket) -> bytes:
+        with self._lock:
+            self._require_owner(Owner.AGENT)
+            if (ticket != self._ticket or self._latest is None or self._blocked or
+                    self._latest.foreground != ticket.context.app_id):
+                raise AdapterError(ErrorCode.STALE)
+            return self._adapter.screenshot(self._latest)
+
     def reconnect(self, owner: Owner) -> tuple[Ticket, Snapshot]:
         with self._lock:
             self._require_owner(owner)
@@ -125,26 +133,65 @@ class NavigationQueue:
             self._change_owner(Owner.AGENT)
             self._latest = None
 
-    def resume_if_ready(self) -> str | None:
+    def resume_if_ready(self, ticket: Ticket | None = None, *, completed=False) -> str | None:
+        """A supplied ticket pins the exact native + DOM observation being checked."""
         with self._lock:
             check = self._checkpoint
             if check is None:
                 raise AdapterError(ErrorCode.DENIED)
-            _, snap = self._observe()
+            if ticket is None:
+                _, snap = self._observe()
+            elif ticket != self._ticket or self._latest is None:
+                raise AdapterError(ErrorCode.STALE)
+            else:
+                snap = self._latest
             if (self._blocked or snap.foreground != snap.context.app_id
                     or not check.original_check(snap)):
                 return None
             self._change_owner(Owner.SCRIPT)
             self._checkpoint = None
-            self.events.append(Event(self._ticket, check.resume_at, "resume"))
-            return check.resume_at
+            resume = check.next_id if completed else check.resume_at
+            self.events.append(Event(self._ticket, resume, "resume"))
+            return resume
 
-    def _resolve(self, ticket: Ticket, intent: str, index=None):
+    def current(self, owner: Owner) -> tuple[Ticket, Snapshot]:
+        with self._lock:
+            self._require_owner(owner)
+            if self._latest is None:
+                raise AdapterError(ErrorCode.STALE)
+            return self._ticket, self._latest
+
+    def advance(self, ticket: Ticket, checkpoint: Checkpoint):
+        """Keep the agent lease only across explicitly delegated, adjacent nodes."""
+        with self._lock:
+            self._require_owner(Owner.AGENT)
+            if (self._blocked or ticket != self._ticket or not self._latest or not self._checkpoint
+                    or self._checkpoint.next_id != checkpoint.node_id
+                    or not self._checkpoint.original_check(self._latest)):
+                raise AdapterError(ErrorCode.DENIED)
+            self._checkpoint = checkpoint
+            self._latest = None
+
+    def halt(self):
+        """Revoke every outstanding ticket, including on failed recovery."""
+        with self._lock:
+            self._blocked = True
+            self._latest = None
+            self._change_owner(Owner.SCRIPT)
+
+    def _resolve(self, ticket: Ticket, intent: str, index=None, live=None):
         snap = self._latest
         if snap is None or ticket != self._ticket:
             raise AdapterError(ErrorCode.STALE)
         ctx = ticket.context
         binding = self._bindings.get(intent)
+        if live is not None:
+            binding, element = live
+            if (index is not None or binding.revision != "live" or
+                    (binding.write and ticket.owner != Owner.AGENT) or
+                    binding.action not in {Capability.TAP, Capability.BACK, Capability.SCROLL} or
+                    snap.page == "alert" or "login_required" in snap.evidence):
+                raise AdapterError(ErrorCode.DENIED)
         if (self._blocked or snap.foreground != ctx.app_id or not binding
                 or (binding.platform, binding.app_id) != (ctx.platform, ctx.app_id)):
             raise AdapterError(ErrorCode.DENIED)
@@ -160,7 +207,8 @@ class NavigationQueue:
             if type(index) is not int or index < 0 or "{index}" not in role:
                 raise AdapterError(ErrorCode.DENIED)
             role = role.replace("{index}", str(index))
-        targets = [el for el in snap.elements if el.role == role and el.actionable]
+        targets = [el for el in snap.elements if el.role == role and el.actionable
+                   and (live is None or el is element)]
         if len(targets) != 1:
             raise AdapterError(ErrorCode.TARGET)
         if targets[0].snapshot_id != ticket.snapshot_id:
@@ -182,12 +230,13 @@ class NavigationQueue:
             key, count = "navigation:" + ticket.attempt_id, self._sequence
         return self._ledger.reserve(ticket, self._case_id, intent, key, count)
 
-    def execute(self, ticket: Ticket, node_id: str, intent: str, *, index=None) -> tuple[Ticket, Snapshot]:
+    def execute(self, ticket: Ticket, node_id: str, intent: str, *, index=None,
+                live: tuple[Binding, Element] | None = None) -> tuple[Ticket, Snapshot]:
         with self._lock:
             receipt = None
             reservation = None
             try:
-                binding, target = self._resolve(ticket, intent, index)
+                binding, target = self._resolve(ticket, intent, index, live)
                 reservation = self._reserve(ticket, intent, binding)
                 self._latest = None  # consume even if the transport fails
                 if binding.action == Capability.TAP:

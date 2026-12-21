@@ -23,7 +23,10 @@ def fact(snap, key):
 
 def identity(snap):
     need("dom:detail" in snap.evidence, "缺少详情 DOM")
-    value = json.loads(fact(snap, "class"))
+    try:
+        value = json.loads(fact(snap, "class"))
+    except ValueError:
+        raise AdapterError(ErrorCode.MISSING, "班级证据格式无效") from None
     need(isinstance(value, list) and len(value) == 2 and all(isinstance(x, str) and x.strip() for x in value),
          "课程全名或班号缺失")
     return tuple(value)

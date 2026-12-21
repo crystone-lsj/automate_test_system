@@ -1,5 +1,6 @@
 """Strict offline loader. Only registered actions and read-only checks are executable."""
 from dataclasses import dataclass
+from hashlib import sha256
 import re
 
 import yaml
@@ -89,6 +90,8 @@ class Flow:
     required: frozenset
     bindings: dict
     max_pages: int
+    document: dict
+    revision: str
 
 
 def load_flow(path, suite, cid, platform, bindings):
@@ -146,7 +149,8 @@ def load_flow(path, suite, cid, platform, bindings):
     require(set(names(raw["requires"])) == required and
             allow == {PERMISSIONS[b.action] for b in selected.values()}, f"{cid}: 权限或设备能力不符")
     return Flow(suite, cid, tuple(rules), tuple(nodes), tuple(finish), entry, frozenset(required),
-                selected, data.get("max_pages_per_mode", 0))
+                selected, data.get("max_pages_per_mode", 0), raw,
+                sha256(path.read_bytes() + (root / source).read_bytes()).hexdigest())
 
 
 def load(root, platform, policies):

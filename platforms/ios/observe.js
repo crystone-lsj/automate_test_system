@@ -12,12 +12,19 @@
   };
   const shown = css => [...document.querySelectorAll(css)].filter(visible);
   const frames = shown("iframe");
-  // Only coordinates of allowlisted, unobstructed navigation targets.
+  // Never export a route, address ID or query. Match the destination, not
+  // the address button or sticky shipping card on the order summary.
+  if (/^\/multi-h5\/parent\/address(?:\/|$)/.test(location.pathname) ||
+      shown("main.address-page,main.address-form-page").length)
+    facts.push("address_view");
+  // Script anchors are independent of the live controls offered during recovery.
   const anchor = (name, e) => {
     if (!e || !visible(e) || e.matches(':disabled,[aria-disabled="true"]')) return;
     const r = e.getBoundingClientRect();
     const rect = [r.x-viewport.offsetLeft, r.y-viewport.offsetTop, r.width, r.height];
     facts.push("anchor:" + JSON.stringify([name, rect]));
+    facts.push("caption:" + JSON.stringify([name, (e.getAttribute("aria-label") ||
+      e.innerText || "").trim().slice(0,160)]));
   };
   const back = shown(".app-nav-bar .left-area .back-btn");
   if (back.length === 1) anchor("back", back[0]);
@@ -63,13 +70,22 @@
     const dialogs = shown('.bx-confirm-dialog,[role="dialog"],.van-dialog');
     const requests = shown(".class-detail-footer button").filter(e =>
       /^诊断后(?:添加(?:选课单)?|报名)$/.test(text(e)));
-    if (dialogs.length === 0) {
+    if (dialogs.length === 1 && /活动公告|活动推荐|新功能引导/.test(dialogs[0].innerText)) {
+      const close = [...dialogs[0].querySelectorAll("button,[role=button]")].filter(e =>
+        visible(e) && /^(关闭|暂不查看|稍后再说)$/.test(text(e)));
+      if (close.length === 1) anchor("notice_close", close[0]);
+    } else if (dialogs.length === 0) {
       facts.push("dialog_absent");
       if (requests.length === 1) anchor("diagnose", requests[0]);
     } else if (dialogs.length === 1 && dialogs[0].innerText.includes("诊断")) {
       const buttons = [...dialogs[0].querySelectorAll("button,[role=button]")].filter(e =>
         visible(e) && /^(进入客服|在线客服)$/.test(text(e)));
       if (buttons.length === 1) anchor("dialog_service", buttons[0]);
+      if (!buttons.length) {
+        const alternatives = [...dialogs[0].querySelectorAll("button,[role=button]")].filter(e =>
+          visible(e) && /^(联系|咨询|联系在线|咨询在线|进入在线)客服$/.test(text(e)));
+        if (alternatives.length === 1) anchor("dialog_consult", alternatives[0]);
+      }
     }
   } else if (one("main.order-confirm-page")) {
     page = "order";
@@ -102,6 +118,24 @@
       if (doc?.querySelector("textarea,[contenteditable=true]")) facts.push("frame_input:" + i);
     });
     if (shown("textarea,[contenteditable=true]").length) facts.push("input_visible");
+  }
+  const interactive = 'a,button,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],' +
+    '[role=checkbox],[role=radio],[onclick],[tabindex],input[type=button],input[type=submit]';
+  const dialog = 'dialog,[role=dialog],[aria-modal=true],.bx-confirm-dialog,.van-dialog,.van-popup';
+  for (const e of document.querySelectorAll("body *")) {
+    if (e.closest('textarea,[contenteditable=true],[inert],[aria-disabled=true],:disabled,[aria-hidden=true]'))
+      continue;
+    if (!e.matches(interactive) && !e.onclick && !e.__vnode?.props?.onClick &&
+        !(getComputedStyle(e).cursor === "pointer" && getComputedStyle(e.parentElement).cursor !== "pointer"))
+      continue;
+    if (!visible(e)) continue;
+    const r = e.getBoundingClientRect();
+    const region = e.closest(dialog) ? "dialog" : e.closest("footer,[class*=footer]") ? "footer" :
+      e.closest("header,nav,[class*=nav-bar]") ? "header" : "body";
+    const label = e.getAttribute("aria-label") || e.getAttribute("title") ||
+      e.getAttribute("alt") || e.innerText || "";
+    facts.push("control:" + JSON.stringify([label.trim().replace(/\s+/g," ").slice(0,160),
+      e.localName, region, [r.x-viewport.offsetLeft, r.y-viewport.offsetTop, r.width, r.height]]));
   }
   return {visible: document.visibilityState === "visible", ready: document.readyState === "complete",
           page, facts};

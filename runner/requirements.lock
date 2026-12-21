@@ -1,1 +1,3 @@
 PyYAML==6.0.5
+fusiontest==0.2.79
+Pillow==13.0.0

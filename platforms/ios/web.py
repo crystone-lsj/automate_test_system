@@ -32,12 +32,17 @@ def inspect_web(serial, app, page, timeout_ms, *, stall_reply=False):
 
 def evidence(documents, page):
     visible = [d for d in documents if d["visible"]]
+    # The order summary can remain in the native snapshot while the SPA
+    # opens the address form. Preserve the privacy veto, never stale targets.
+    if any("address_view" in d.get("facts", ()) for d in visible):
+        if len(visible) != 1 or not visible[0]["ready"] or visible[0]["page"] != page:
+            return frozenset({"address_view"})
     if not visible:
         raise AdapterError(ErrorCode.MISSING, "无可检查的前台 WKWebView")
     if len(visible) != 1:
         raise AdapterError(ErrorCode.TARGET, "多个可见 WKWebView")
     doc = visible[0]
-    if doc["page"] != page or page not in {"list", "detail", "service", "order"}:
+    if doc["page"] != page:
         raise AdapterError(ErrorCode.PAGE, "DOM 与原生页面不一致")
     if not doc["ready"]:
         raise AdapterError(ErrorCode.STALE, "文档加载中")
