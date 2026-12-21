@@ -48,7 +48,7 @@ class Trace:
         self.root, self.replay, self.events = root, replay, events
         self.scope = {"schema": 2, "platform": ctx.platform, "app": ctx.app_id,
                       "build": ctx.build, "device": ctx.device_key,
-                      "cases": [[f.id, f.revision, digest({k: asdict(v) for k, v in f.bindings.items()})]
+                      "cases": [[f.id, f.revision, f.binding_revision]
                                 for f in plan]}
         self.rows = []
         self.saved = None

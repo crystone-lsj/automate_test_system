@@ -89,7 +89,10 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(history[1]["session"][0]["case"], "open-orders")
         self.assertIn("dialog", history[2]["confirmed"])
         self.assertEqual(len(history[2]["case"]["checkpoints"]), 5)
-        self.assertNotIn("寒假", json.dumps(history, ensure_ascii=False))
+        # M3.1 supplies the current course on non-private pages, not in cross-case memory.
+        self.assertIn("寒假", history[2]["business"]["original_object"]["title"])
+        self.assertNotEqual("A", history[2]["business"]["original_object"]["class_code"])
+        self.assertNotIn("寒假", json.dumps([h["session"] for h in history], ensure_ascii=False))
         self.assertEqual([e["actions"] for e in self.events if e["kind"] == "resume"], [1, 2])
         self.assertEqual(sum(e["kind"] == "assertion" for e in self.events), 12)
 

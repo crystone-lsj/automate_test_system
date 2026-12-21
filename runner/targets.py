@@ -62,6 +62,9 @@ def choices(a):
     roles = Counter(e.role for e in live)
     hints = {b.role.replace("{index}", str(a.index)): (name, b)
              for name, b in a.bindings.items() if b.page == s.page and not b.write}
+    # A lost transition may have dismissed its prerequisite (e.g. the diagnosis dialog).
+    previous = next((node.get("require") for node in a.flow.nodes if node["id"] == a.node), None)
+    prerequisite = next((node["action"] for node in a.flow.nodes if node["id"] == previous), None)
     # Qualified DOM anchors and their generic DOM/AX twins represent one target.
     def priority(e):
         return (e.role not in hints, e.source != "dom", e.role == "web:control")
@@ -121,6 +124,7 @@ def choices(a):
         b = Binding(s.context.platform, s.context.app_id, "live", s.page, e.role, action,
                     parent, direction, grant)
         rank = (100*primary + 50*(name == "dismiss_notice") + 20*(e.region == "dialog")
+                + 15*(name == prerequisite and effect == "navigate")
                 + 5*bool(known) + 2*(e.kind in {"button", "tab", "a"}) - 10*bool(grant))
         options.append(Choice(e, b, key, name, effect, primary, rank))
     counts = Counter(t.selector for t in options)

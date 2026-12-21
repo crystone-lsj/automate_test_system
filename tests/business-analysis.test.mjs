@@ -13,8 +13,9 @@ const suite={id:'pay',title:'家长缴费',cases:[{id:'cart',title:'购物车支
 async function lab(t){
  const repo=await realpath(await mkdtemp(join(tmpdir(),'evidence-')));t.after(()=>rm(repo,{recursive:true,force:true}));
  const tools=join(repo,'.ios-smoke-tools'),file=profilePath(tools,repo),p=await loadProfile(file);
- for(const dir of ['requirements/pay','h5','ios','cases','pages'])await mkdir(join(repo,dir),{recursive:true});
- await writeFile(join(repo,'suites.mjs'),`export const suites=${JSON.stringify([suite])}`);
+ for(const dir of ['requirements/pay','h5','ios','flows'])await mkdir(join(repo,dir),{recursive:true});
+ await writeFile(join(repo,'suites.yaml'),'schema: 1\nsuites: {pay: [cart]}');
+ await writeFile(join(repo,'migration.yaml'),'suites: {pay: {cases: [{id: cart, expect: 购物车支付}]}}');
  await writeFile(join(repo,'requirements/pay/test-plan.md'),'必须核对渠道。禁止重复下单。若只有一个渠道则跳过切换。');
  return {repo,tools,file,p,suite};
 }
@@ -84,10 +85,10 @@ test('homework exploration can query iOS, H5 and cases through both SDK MCP chan
   const {sdkSession}=await import('../agent/provider.mjs');
   const f=await lab(t);
   const homework={id:'after-class-homework',title:'课后作业',cases:[{id:'hw-01',title:'作业详情'}]};
-  for(const [kind,name] of [['ios','HomeworkVC.m'],['h5','HomeworkDetail.vue'],['cases','check.mjs']]){
+  for(const [kind,name] of [['ios','HomeworkVC.m'],['h5','HomeworkDetail.vue'],['flows','check.yaml']]){
     const folder=join(f.repo,kind);
     await writeFile(join(folder,name),'// 作业详情\nconst field = "lessonName";\npassword=do-not-send');
-    if(kind!=='cases')bind(f.p,'pay',await source(kind,folder));
+    if(kind!=='flows')bind(f.p,'pay',await source(kind,folder));
   }
   await saveProfile(f.file,f.p);
   const business=await createBusiness({...f,suite:homework,offline:true});business.begin(homework.cases[0]);

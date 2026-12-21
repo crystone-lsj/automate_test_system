@@ -22,6 +22,8 @@ export async function createBusiness({repo,tools,suite,task={},offline=false,rec
   }
   const plan=await local(join(dir,'test-plan.md')).catch(()=>null);
   if(plan)add('requirement','test-plan.md',plan.toString());
+  const branches=await local(join(repo,'rules',id+'.yaml')).catch(e=>{if(e.code!=='ENOENT')throw e;});
+  if(branches)add('requirement','rules/'+id+'.yaml',branches.toString());
   const manifest=JSON.parse(await local(join(dir,'sources.json')).catch(e=>{if(e.code==='ENOENT')return '[]';throw e;}));
   // Shared manifests cannot authorize arbitrary paths, hosts or log collection.
   const remoteItems=[];

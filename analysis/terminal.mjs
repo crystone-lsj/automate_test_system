@@ -1,6 +1,8 @@
 import {createInterface} from 'node:readline';
 import {join,resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {localVision} from '../locator/vision.mjs';
 import {clean} from './readers.mjs';
@@ -14,7 +16,10 @@ const tools=resolve('.ios-smoke-tools'),file=profilePath(tools,repo);
 const reader=createInterface({input:process.stdin,crlfDelay:Infinity});const lines=reader[Symbol.asyncIterator]();
 async function ask(q){process.stdout.write(q+' ');const line=await lines.next();if(line.done)throw Error('输入已结束');return line.value.trim();}
 async function main(){
-  const {suites}=await import(pathToFileURL(join(repo,'suites.mjs')));
+  const root=fileURLToPath(new URL('../',import.meta.url));
+  const python=join(root,'.ios-smoke-tools','ft-tw-poc','bin','python');
+  const {stdout}=await promisify(execFile)(python,['-m','runner.catalog',repo],{cwd:root});
+  const suites=JSON.parse(stdout);
   const available=suites.filter(s=>s.id!=='smoke');
   const p=await loadProfile(file);
   const preview=process.argv[2]==='--manage';

@@ -1,5 +1,6 @@
 """Run from the repository root: python -m runner --platform ios --check."""
 import argparse
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,9 +8,6 @@ from device.contract import AdapterError, ErrorCode
 from device.registry import Registry
 from policy.ledger import Ledger
 from reporting.events import Events
-from .engine import Attempt
-from .recovery import Session
-from .traces import Trace
 from .schema import Invalid, load
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +36,10 @@ def batches(plan, interactive):
 
 
 def execute(plan, registry, app, args):
+    from .engine import Attempt
+    from .recovery import Session
+    from .traces import Trace
+
     run_id = uuid4().hex
     directory = args.reports / args.platform / run_id
     events = Events(directory, run_id, args.platform, args.device, args.build)
@@ -90,6 +92,9 @@ def execute(plan, registry, app, args):
 
 
 def main():
+    if sys.argv[1:2] == ["coverage"]:
+        from .coverage import main as coverage
+        return coverage(ROOT, sys.argv[2:])
     parser = argparse.ArgumentParser(description="M3 YAML 真机执行与导航恢复")
     parser.add_argument("--platform", required=True, choices=["ios", "android"])
     parser.add_argument("--device", default="iPhone", choices=["iPad", "iPhone"])

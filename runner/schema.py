@@ -1,5 +1,6 @@
 """Strict offline loader. Only registered actions and read-only checks are executable."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 from hashlib import sha256
 import re
 
@@ -93,11 +94,17 @@ class Flow:
     document: dict
     revision: str
 
+    @property
+    def binding_revision(self):
+        encoded = json.dumps({k: asdict(v) for k, v in self.bindings.items()},
+                             sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return sha256(encoded.encode()).hexdigest()
+
 
 def load_flow(path, suite, cid, platform, bindings):
     raw = read(path)
     fields(raw, "id platforms requires rules source allow forbid fixture checkpoints".split(),
-           ("entry", "finish", "acceptance"))
+           ("entry", "finish", "acceptance", "source_lines"))
     require(raw["id"] == cid and cid in CASES and platform in names(raw["platforms"])
             and set(raw["platforms"]) <= {"ios", "android"}, f"{cid}: 平台或用例错误")
     fixture, rules, actions = CASES[cid]
@@ -148,9 +155,18 @@ def load_flow(path, suite, cid, platform, bindings):
         required.update({Capability.SCREENSHOT, Capability.DOM})
     require(set(names(raw["requires"])) == required and
             allow == {PERMISSIONS[b.action] for b in selected.values()}, f"{cid}: 权限或设备能力不符")
+    content = (root / source).read_bytes()
+    if "source_lines" in raw:
+        anchors = raw["source_lines"]
+        require(isinstance(anchors, list) and anchors and all(isinstance(a, str) and a for a in anchors),
+                f"{cid}: 需求定位无效")
+        lines = content.decode().splitlines()
+        matches = [[line for line in lines if line.startswith(a)] for a in anchors]
+        require(all(len(group) == 1 for group in matches), f"{cid}: 需求定位缺失或不唯一")
+        content = "\n".join(group[0] for group in matches).encode()
     return Flow(suite, cid, tuple(rules), tuple(nodes), tuple(finish), entry, frozenset(required),
                 selected, data.get("max_pages_per_mode", 0), raw,
-                sha256(path.read_bytes() + (root / source).read_bytes()).hexdigest())
+                sha256(path.read_bytes() + content).hexdigest())
 
 
 def load(root, platform, policies):

@@ -34,7 +34,7 @@ export async function fetchDesign(url){
   if(!lines.length)throw Error('未提取到设计文字');return {text:lines.join('\n'),revision:data.version};
 }
 const skip=/^(?:\.|node_modules$|Pods$|Vendor$|ThirdParty$|Carthage$|dist$|build$|DerivedData$|reports$|coverage$|fixtures?$|__tests__$)|(?:account|password|credential|secret|\.local\.|fixture|privatekey|\.min\.)/i;
-const types={ios:/\.(?:swift|m|mm|h)$/i,h5:/\.(?:vue|tsx?|jsx?|mjs)$/i,cases:/\.(?:mjs|json)$/i};
+const types={ios:/\.(?:swift|m|mm|h)$/i,h5:/\.(?:vue|tsx?|jsx?|mjs)$/i,cases:/\.yaml$/i};
 export async function indexProject(root,kind){
   const base=await realpath(root),files=[];
   if(base!==resolve(root)||!types[kind])throw Error('目录不可用');
@@ -47,8 +47,8 @@ export async function indexProject(root,kind){
     }
   }
   if(kind==='cases'){
-    for(const name of ['cases','pages','verification']){const dir=join(base,name);if(await realpath(dir).catch(()=>null)===dir)await scan(dir);}
-    files.push(join(base,'suites.mjs'));
+    for(const name of ['flows','rules','bindings']){const dir=join(base,name);if(await realpath(dir).catch(()=>null)===dir)await scan(dir);}
+    files.push(join(base,'suites.yaml'),join(base,'migration.yaml'));
   }else await scan(base);
   let revision='unknown';
   try{revision=(await exec('git',['-C',base,'rev-parse','--short=12','HEAD'],{timeout:3000})).stdout.trim();}catch{}

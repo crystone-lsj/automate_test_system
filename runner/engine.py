@@ -235,7 +235,8 @@ class Attempt:
             self.trace.append(row, self.snap)
 
     def navigate(self, choice):
-        if choice.primary and self.intent in {"enter_customer_service", "request_diagnosis"}:
+        if choice.intent == "request_diagnosis" or (
+                choice.primary and self.intent in {"enter_customer_service", "request_diagnosis"}):
             verify(identity(self.snap) == self.original, "接管期间班级已变化")
         self.dispatch(choice.intent, None, primary=choice.primary, repair=True, live=choice)
         time.sleep(.5)
@@ -284,6 +285,7 @@ class Attempt:
 
     def find_course(self):
         visited, codes = set(), set()
+        first_ineligible = False
         first = fact(self.snap, "mode")
         other = "在线网课" if first == "线下面授" else "线下面授"
         for mode in (first, other):
@@ -309,7 +311,11 @@ class Attempt:
                     identity = match_card(self.snap, self.grade, mode, name, code)
                     if identity[1] not in codes and self.available("request_diagnosis"):
                         self.original = identity
+                        self.log("fixture", matched="eligible_art_course",
+                                 alternate_mode=mode != first, first_ineligible=first_ineligible)
                         return
+                    if mode == first and position == 0 and not self.available("request_diagnosis"):
+                        first_ineligible = True
                     codes.add(identity[1])
                     self.send("leave_detail", "list")
                     need(fact(self.snap, "mode") == mode and rows == self.candidates(), "列表内容已变化")
@@ -319,6 +325,7 @@ class Attempt:
                 self.send("next_cards", "list")
                 if fact(self.snap, "first_y") == previous:
                     break
+        self.log("fixture", missing="eligible_art_course")
         raise AdapterError(ErrorCode.MISSING, "已检查候选，未找到可诊断课程")
 
     def exploring(self, node=None):
@@ -339,6 +346,7 @@ class Attempt:
                  "页面仍有遮挡")
             result = check(name, self.snap, self.original, self.available_for_check)
             self.log("assertion", check=name, result=result, page=self.snap.page,
+                     via_dialog=self.service_via_dialog if name == "service_ready" else None,
                      snapshot=self.snap.snapshot_id)
         self.confirmed.append(self.node)
         if self.trace:
@@ -360,7 +368,8 @@ class Attempt:
 
     def run(self):
         self.intent = None
-        self.log("start", rules=self.flow.rules, suite=self.flow.suite)
+        self.log("start", rules=self.flow.rules, suite=self.flow.suite,
+                 revision=self.flow.revision, bindings=self.flow.binding_revision)
         try:
             try:
                 self.observe()
@@ -405,5 +414,5 @@ class Attempt:
             status = "FAIL" if self.failed or exc.code == ErrorCode.ASSERTION else "BLOCKED"
         else:
             status = "PASS"
-        self.log("result", status=status, recovered=self.resumed and status == "PASS")
+        self.log("result", status=status, confirmed=self.confirmed, recovered=self.resumed and status == "PASS")
         return status
