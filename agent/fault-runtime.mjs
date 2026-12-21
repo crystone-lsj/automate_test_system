@@ -55,6 +55,7 @@ export function faultRuntime({request,readRequest=request,mobile,nativeRequest,r
   // Re-read only a predicate. A read-only probe cannot replay its enclosing
   // tool, dismiss a dialog or issue a second business command.
   const confirmed=new WeakSet();
+  const pendingProbes=new WeakMap();
   const send=command(request,readable);
   send.checkTwice=()=>!playback && !scope.getStore()?.verifying && enabled() && canResume(context());
   send.confirmPage=async probe=>{
@@ -121,9 +122,10 @@ export function faultRuntime({request,readRequest=request,mobile,nativeRequest,r
     const safe=()=>enabled() && writes===startWrites && canResume(context());
     const optionsFor=route=>{
       const signature=route?(route.anchor??digest([route.pageId,route.button,route.destination])):base;
-      const check=()=>scope.run({verifying:true,blocked:false},async()=>{
+      const check=destinationOnly=>scope.run({verifying:true,blocked:false},async()=>{
         const before=reads;
-        const observed=route?await route.verify():await probe();
+        const observed=route?await route.verify():destinationOnly===true && target?.navigation?
+          await probe({destinationOnly:true}):await probe();
         if(['MISMATCHED','UNKNOWN'].includes(observed?.status))return {ok:false};
         const matched=observed?.status==='MATCHED';
         const value=matched?observed.value:observed;
@@ -223,6 +225,9 @@ export function faultRuntime({request,readRequest=request,mobile,nativeRequest,r
       }
       return result.value;
     } catch(error) {
+      if(!method && error && typeof error==='object' && !playback){
+        pendingProbes.set(error,async()=>Boolean((await optionsFor().check()).ok));
+      }
       // Only registered predicates may retry assertions, never an enclosing business tool.
       if(method && ['ERR_ASSERTION','EVIDENCE_INCOMPLETE'].includes(error?.code))throw error;
       if(error===playback?.finished || method && confirmed.has(error) || applied || current.handled(error) || !retryable(error) || !safe() || reads===startReads)throw error;
@@ -271,7 +276,7 @@ export function faultRuntime({request,readRequest=request,mobile,nativeRequest,r
     }});
     wrapped.set(object,proxy);return proxy;
   }
-  return {request:send,instrument,runBranch,
+  return {request:send,instrument,runBranch,readProbe:error=>pendingProbes.get(error),
     mobile:readMobile,
     nativeRequest:nativeRequest && command(nativeRequest,(route,body)=>!body && route==='/source')};
 }

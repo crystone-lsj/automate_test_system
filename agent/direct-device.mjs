@@ -13,19 +13,22 @@ export const pageKey=data=>digest([data.surface,data.page,data.elements.map(cont
 
 // This object lives in the MCP device worker. Commands go straight to WDA or
 // Appium. The runner never constructs a per-screen list of action proposals.
-export function directDevice({session,initialContext=native,folder,tools,work,vision,info,deadline,probe,maxMoves=48},factory=deviceTools){
-  let context=initialContext,uncertain=false,stopped=false,moves=0,stalled=0,root,last,returned=false;
+export function directDevice({session,initialContext=native,folder,tools,work,vision,info,deadline,probe,navigation,maxMoves=48,allowBusinessWrites=false},factory=deviceTools){
+  let context=initialContext,uncertain=false,stopped=false,moves=0,stalled=0,root,last,returned=false,leftOrigin=false;
   const seen=new Set(),frames=[],actions=[];
   let calls=0,reached=false;
+  let observedTarget=false,clickedTarget=false;
   const remaining=()=>deadline-Date.now();
-  const api=factory({session,initialContext,folder,agentOnly:true,remaining,onTimeout:()=>{uncertain=true;}});
+  const api=factory({session,initialContext,folder,agentOnly:true,allowBusinessWrites,allowPaymentEntry:allowBusinessWrites,remaining,onTimeout:()=>{uncertain=true;}});
   const render=vision && imageFilter({tools,work});
   const read=()=>api.invoke(context===native?'get_native_elements':'get_web_elements',{});
-  const valid=data=>!data.blocked && !data.loading && !data.elements.some(e=>protectedText(e.label));
+  const valid=data=>!data.blocked && !data.loading && !data.elements.some(e=>
+    protectedText(e.label) && !/^(拍照上传|未能识别到题目)$/.test(e.label));
   function remember(data){
     if(!valid(data))throw Error('受保护或尚未加载');
     const key=pageKey(data);
     root??=key;last=key;returned=root===key;
+    if(!returned)leftOrigin=true;
     const fresh=!seen.has(key);seen.add(key);
     const counts={};
     for(const e of data.elements)if(e.label&&!privateLine(e.label)){
@@ -34,8 +37,20 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
     frames.push({key,counts});if(frames.length>64)frames.shift();
     return fresh;
   }
-  const sanitize=view=>({...view,elements:view.elements.map(e=>privateLine(e.label)||privateLine(e.context)?
-    {...e,label:'[已隐藏]',context:'',clickable:false,search:false}:e)});
+  function sanitize(view){
+    const elements=view.elements.map(e=>privateLine(e.label)||privateLine(e.context)?
+      {...e,label:'[已隐藏]',context:'',clickable:false,search:false}:e);
+    if(navigation && view.surface===native){
+      // Keep duplicate labels distinguishable without exposing coordinates.
+      const peers=elements.filter(e=>e.label===navigation.text && e.clickable && Number.isFinite(e.y));
+      const levels=[...new Set(peers.map(e=>e.y))].sort((a,b)=>a-b);
+      if(levels.length>1)for(const e of peers){
+        const hint='同名控件自上而下第'+(levels.indexOf(e.y)+1)+'行，共'+levels.length+'行';
+        elements[elements.indexOf(e)]={...e,context:[e.context,hint].filter(Boolean).join(' ')};
+      }
+    }
+    return {...view,elements};
+  }
   const invoke=async(name,args)=>{
     const mutation=mutations.has(name);
     if(mutation && !['click_element','input_text'].includes(name)){
@@ -48,7 +63,7 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
     }
     const before=last,source=context===native?'native':'web';
     let result;
-    try{result=await api.invoke(name,args);}catch(error){if(mutation)uncertain=true;throw error;}
+    try{result=await api.invoke(name,args);}catch(error){if(mutation && error.code!=='DEVICE_PRECHECK')uncertain=true;throw error;}
     if(name==='switch_context')context=result.context;
     if(!mutation){
       if(result.elements && ['get_native_elements','get_web_elements'].includes(name)){
@@ -64,7 +79,8 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
     actions.push(event);
     await delay(240);
     if(probe && !uncertain && context===initialContext){
-      reached=await probe();
+      clickedTarget=!!navigation && name==='click_element' && result.label===navigation.text;
+      reached=await probe(clickedTarget);
       if(reached)return {...result,goalReached:true};
     }
     try{
@@ -75,15 +91,17 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
         // the same masking, action policy and fresh-ID checks as a manual read.
         result={...result,nextView:sanitize(view)};
         event.after=last;event.changed=before!==last;
+        if(event.changed)clickedTarget=false;
         stalled=fresh?0:stalled+1;
       }else stalled++;
     }catch{stalled++;}
     return result;
   };
-  const channel=deviceChannel({invoke,initialContext,info,maxActions:maxMoves,maxCalls:maxMoves*5,
+  const channel=deviceChannel({invoke,initialContext,info,grants:allowBusinessWrites?['business-write','payment-entry']:[],maxActions:maxMoves,maxCalls:maxMoves*5,
     authorize:name=>!uncertain && !stopped && remaining()>100 && (!mutations.has(name)||moves<maxMoves && (stalled<5 || name==='go_back'))});
   async function call(name,args={}){
     if(reached)return {goalReached:true,done:true};
+    if(clickedTarget)return {done:true,goalReached:false,error:'目标已点击，仅由原脚本复核落地页，禁止补点'};
     if(++calls>maxMoves*5)return {error:'已达到本次工具调用上限'};
     if(stopped || uncertain || remaining()<100)return {error:'设备已归还或现场不确定'};
     if(name==='compare_evidence'){
@@ -104,6 +122,9 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
       if(image?.image)return {content:[{type:'image',mimeType:'image/png',data:image.image.toString('base64')}]};
     }
     const result=await channel.call(name,args);
+    if(navigation && result.elements){
+      observedTarget=result.elements.some(e=>e.clickable && e.label===navigation.text);
+    }
     if(reached)return {executed:name,goalReached:true,done:true};
     if(result.content)return result;
     return {...result,atOrigin:returned,remainingMoves:maxMoves-moves,stalled};
@@ -119,10 +140,18 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
     return {uncertain,goalReached:reached,restored:!uncertain && returned,actions,tools:channel.events,denials:channel.denials,observations:frames.length};
   }
   async function start(){
-    const view=await read();
-    if(!valid(view))throw Error('未能确认接管现场');
-    remember(view);
-    return root;
+    for(let attempt=0;attempt<5 && remaining()>1000;attempt++){
+      let view;
+      try{view=await read();}catch(error){if(uncertain || attempt===4)throw error;}
+      if(view && valid(view)){remember(view);return root;}
+      if(view?.blocked || view?.elements?.some(e=>protectedText(e.label) && !/^(拍照上传|未能识别到题目)$/.test(e.label)))
+        throw Error('接管现场包含受保护控件');
+      await delay(400);
+    }
+    throw Error('未能确认接管现场');
   }
-  return {start,call,finish};
+  const canContinue=()=>!uncertain && !stopped && !reached && (!returned || !leftOrigin) && moves<maxMoves && stalled<5 &&
+    remaining()>1000 && !channel.denials.length && channel.events.every(event=>event.ok || event.retryable);
+  const progress=()=>({moves,observations:frames.length,stalled,goalReached:reached,uncertain});
+  return {start,call,finish,canContinue,progress};
 }

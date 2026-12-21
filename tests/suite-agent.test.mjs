@@ -8,6 +8,12 @@ import {promisify} from 'node:util';
 import {executionMode,suiteAgent,runTools,interruptibleApp} from '../agent/suite-agent.mjs';
 import {aiScheduler} from '../agent/ai-scheduler.mjs';
 import parent from '../学什么测试用例仓库/cases/parent-payment.mjs';
+import checkout from '../学什么测试用例仓库/cases/checkout-branches.mjs';
+test('checkout preserves empty-state and payment order without a scheduling model call',async()=>{
+  const agent=suiteAgent({suite:checkout,connect:assert.fail,scheduler:aiScheduler()});
+  const remaining=[...checkout.cases];
+  while(remaining.length)assert.equal(await agent.select(remaining),remaining.shift());
+});
 const exec=promisify(execFile);
 function fixture(actions=[],scheduler=aiScheduler()) {
   const f={opened:0,closed:0,observations:[],scheduler};
@@ -48,7 +54,7 @@ test('5.1 payment tools allow reordering independent checks, fence handoff and k
   const app={pendingPayment:{snapshot:step('before',[]),verifyNew:async(rows,receipt)=>{assert.deepEqual(rows,[]);assert.equal(receipt,12);events.push('verified');}},
     courseSelection:{openCartFromHome:step('cart'),cartIsEmpty:step('empty',false),checkoutCart:step('checkout')},
     orderConfirmation:{manageAndSelect:step('manage',['course']),withOrder:async(_,run)=>run(),inspectChannels:step('channels',['微信支付']),exerciseOptions:step('options'),launchUnpaid:step('handoff',12)}};
-  const tc=parent.cases[0],f=fixture(['prepare-session','script:snapshot-unpaid','script:select-home-cart','script:manage-cart','script:checkout-cart','script:exercise-options']);
+  const tc=parent.cases.find(c=>c.id==='cart-from-home'),f=fixture(['prepare-session','script:snapshot-unpaid','script:select-home-cart','script:manage-cart','script:checkout-cart','script:exercise-options']);
   await f.agent.begin(tc,{startup:true});
   await runTools(tc.agentTools(app),{input:{course:'private-course',address:'private-address'},beforeTool:s=>f.agent.before(s,{inspect:assert.fail}),afterTool:f.agent.complete});
   assert.deepEqual(events,['before','cart','empty','manage','checkout','options','channels','handoff','verified']);

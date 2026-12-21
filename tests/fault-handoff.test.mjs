@@ -12,6 +12,30 @@ import {poll} from '../学什么测试用例仓库/pages/poll.mjs';
 import {suiteAgent} from '../agent/suite-agent.mjs';
 import {aiScheduler} from '../agent/ai-scheduler.mjs';
 
+test('terminal exception sends business, script and device failures to the same incident handoff',async()=>{
+  const reasons=[];
+  const recovery=runnerRecovery({id:'sample',suite:'demo',caseRepo:tmpdir(),config:{mode:'sdk'},
+    lease:exclusiveDevice(),timing:createPageTiming(),device:{uncertain:()=>false},
+    diagnose:async item=>{reasons.push(item.reason);return 'INSUFFICIENT_EVIDENCE';}});
+  for(const error of [Object.assign(Error('断言失败'),{code:'ERR_ASSERTION'}),
+    new TypeError('脚本错误'),Object.assign(Error('设备会话丢失'),{webdriverError:'invalid session id'})]){
+    assert.equal(await recovery.exception(error),false);
+  }
+  assert.deepEqual(reasons,['assertion','script','session-lost']);
+});
+
+test('an unwound read assertion retains its original script predicate for later page verification',async()=>{
+  let matches=false;
+  const error=Object.assign(Error('目标页面未出现'),{code:'ERR_ASSERTION'});
+  const runtime=faultRuntime({request:async()=>matches,context:()=>({stepId:'target',intent:'observe'}),
+    recovery:()=>({fault:()=>{},handled:()=>false}),onException:async()=>false});
+  const probe=async()=>{await runtime.request('GET','/source');return matches;};
+  await assert.rejects(runtime.request.attempt('目标页面',async()=>{await probe();throw error;},probe),e=>e===error);
+  assert.equal(await runtime.readProbe(error)(),false);
+  matches=true;
+  assert.equal(await runtime.readProbe(error)(),true);
+});
+
 test('monitor records only bounded metadata, never field values, paths or account IDs',()=>{
   const m=runMonitor();
   m.start({action:'prepare',remaining:['prepare','check'],fixture:'sensitive'});
@@ -74,4 +98,37 @@ test('one read-only diagnosis for an assertion with no device mutation or second
   const error=Object.assign(Error('mismatch'),{code:'ERR_ASSERTION'});
   await recovery.exception(error);await recovery.exception(error);
   assert.equal(diagnoses,1);const {agent}=await recovery.finish();assert.equal(agent.records.length,0);assert.equal(agent.calls,0);
+});
+
+test('native navigation carries the exact target through takeover and resumes on destination evidence only',async t=>{
+  const caseRepo=await mkdtemp(join(tmpdir(),'navigation-'));t.after(()=>rm(caseRepo,{recursive:true,force:true}));
+  const lease=exclusiveDevice();
+  let clicked=false,verified=0;
+  const device={session:()=>1,context:()=> 'NATIVE_APP',uncertain:()=>false,timeout:assert.fail,tools:()=>({
+    async invoke(){return {surface:'NATIVE_APP',total:1,elements:[{role:'StaticText',id:'icon',label:'美育',clickable:true}]};}
+  })};
+  const direct={async run(reason,{owned,detail,probe}){
+    lease.assertOwner();
+    assert.equal(reason,'fault');assert.equal(owned,true);
+    assert.equal(detail.navigation.text,'美育');assert.equal(detail.navigation.title,'一年级美育');
+    assert.equal(await probe(),false);
+    clicked=true;
+    assert.equal(await probe(true),true);
+    return {actions:[{action:'click_element'}],goalReached:true};
+  }};
+  const recovery=runnerRecovery({suite:'demo',id:'icons',caseRepo,lease,device,timing:createPageTiming(),
+    discoverOnSuccess:false,config:{mode:'sdk',key:'test',direct},connect:assert.fail});
+  const runtime=faultRuntime({request:async()=>clicked,context:()=>({stepId:'icons'}),recovery:()=>recovery});
+  const target={surface:'native',text:'美育',navigation:{area:'首页金刚位',title:'一年级美育',destination:'H5课程列表'}};
+  const read=async({destinationOnly}={})=>{
+    const active=await runtime.request('GET','/source');
+    if(active && destinationOnly){verified++;return {navigated:true};}
+    if(active)return {element:'stale'};
+  };
+  const value=await runtime.request.attempt('进入美育',async()=>{
+    await read();
+    throw runtime.request.confirmedFailure(Object.assign(Error('miss'),{code:'UI_WAIT_TIMEOUT'}));
+  },read,target);
+  assert.deepEqual(value,{navigated:true});assert.equal(verified,1);
+  assert.equal(lease.busy(),false);await recovery.finish();
 });

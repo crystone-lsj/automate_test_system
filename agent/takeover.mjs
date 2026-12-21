@@ -4,6 +4,18 @@ import { exceptionHandler } from './exception.mjs';
 import { digest, recoveryGoal } from './device.mjs';
 import { traceStore } from '../replay/trace-store.mjs';
 import { decisionProvider, sdkSession } from './provider.mjs';
+import { actionPolicy } from './action-policy.mjs';
+
+// Only a script-declared reversible navigation with an independent destination
+// check may turn a failed locator into an agent click. Never infer it from prose.
+function navigationGoal(target){
+  if(!['native','web'].includes(target?.surface) || !target.navigation)return;
+  const {text,navigation:{area,title,destination}}=target;
+  if(![text,area,title,destination].every(value=>typeof value==='string' &&
+    /^[\p{Script=Han}A-Za-z0-9 ·「」]{1,40}$/u.test(value) && !/\d{5}/.test(value)))return;
+  if(!actionPolicy({label:text}).allowed)return;
+  return {surface:target.surface,text,area,title,destination};
+}
 
 const limit = { decisions:5, attempts:2, ms:30000 };
 const operations = new Set(['open-learning','open-courses','open-profile','dismiss-intro','dismiss-later','next-intro','scroll-down']);
@@ -33,7 +45,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
   const denied=new Set();
   let saving=Promise.resolve();
   let offline=false;
-  async function runDevice({goal,scroll,record,check,note,steps,faultLabel,route,anchor,method}) {
+  async function runDevice({goal,scroll,record,check,note,steps,faultLabel,route,anchor,method,navigation}) {
     const end=clock()+sdkMs;
     const budget=()=>end-clock();
     const discovered=[];
@@ -56,6 +68,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       if (offline || !config.key || !canUseModel()) throw term('当前只允许本地恢复，未发起模型请求');
       if(config.direct && !route){
         const trace=await config.direct.run('fault',{owned:true,probe:method?undefined:check,detail:{
+          navigation,
           target:typeof faultLabel==='string' && /^[\p{Script=Han}「」 ，、]{1,64}$/u.test(faultLabel)?faultLabel:goal,
           monitor:contextInfo.monitor,requirements:contextInfo.requirements,expected:contextInfo.expected,
         }});
@@ -159,7 +172,7 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
             if (sdkDevice && sdkMode && !replay && !generic && !state.summary.actions.length && state.summary.kind==='navigation' && goal==='clear-overlay') throw term('遮挡已消失，交还原脚本核对');
             if (sdkDevice && !replay && (generic || sdkMode)) {
               const borrowedAt=clock();
-              const execute=()=>runDevice({goal,scroll:!!options.scroll,record,check,note,method:options.method,steps:generic?saved.steps:undefined,faultLabel:options.automatic?label:undefined,route:options.route,anchor:options.anchor});
+              const execute=()=>runDevice({goal,scroll:!!options.scroll,record,check,note,method:options.method,navigation:options.navigation,steps:generic?saved.steps:undefined,faultLabel:options.automatic?label:undefined,route:options.route,anchor:options.anchor});
               const result=await (options.automatic?execute():pause(execute));
               borrowed=clock()-borrowedAt;
               if (result) {
@@ -342,9 +355,11 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
     const start=clock();
     const item={reason:method?'page-operation':'wait-failed',finding:'locator-miss',status:'failed',source:'local',calls:0,tokens:0};
     report.diagnostics.push(item);
+    const navigation=!method && !route?navigationGoal(target):undefined;
+    let destinationOnly=false;
     const probe=async()=>{
       if(uncertain())return;
-      try {const result=await check();return !uncertain() && result?.ok?result:undefined;}
+      try {const result=await check(destinationOnly);return !uncertain() && result?.ok?result:undefined;}
       catch {return undefined;}
     };
     try {
@@ -368,14 +383,15 @@ export function createTakeover({id,caseRepo,config,observe,lease,info=()=>({}),r
       if (failedFaults.has(failureKey)) {scheduler.avoid();item.message='同一现场本轮已尝试恢复，跳过重复联网';return;}
       const before=report.records.length;
       if(target) {
-        const name=/^(微信支付|支付宝支付)$/.test(target.text)?target.text:'目标控件';
+        const name=navigation?navigation.area+'「'+navigation.text+'」':/^(微信支付|支付宝支付)$/.test(target.text)?target.text:'目标控件';
         label=`寻找${name}`;
         log(`[页面识别] ${surface==='web'?'H5':'原生'} · ${label}`);
       }
       const transient=!route && ['intro','dialog'].includes(kind);
-      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature,shared,transient,method});
+      const guard=checkpoint(label,{automatic:true,scope:key,goal,scroll:!route,route,anchor:signature,shared,transient,method,navigation});
       let directResult;
-      const acted=await guard.recover({check:async()=>{
+      const acted=await guard.recover({check:async clicked=>{
+        if(navigation && clicked===true)destinationOnly=true;
         const result=await probe();
         if(config.direct && !route && result)directResult=result;
         return Boolean(result);

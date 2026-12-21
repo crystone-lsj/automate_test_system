@@ -16,8 +16,8 @@ export async function startDirectService(descriptor,workerURL=new URL(import.met
   const worker=new Worker(workerURL,{workerData:{socket,token,descriptor:settings,port:ports?.port2},
     transferList:ports?[ports.port2]:[],execArgv:[]});
   let checking;
-  if(ports)ports.port1.on('message',async()=>{
-    checking=Promise.resolve().then(probe).catch(()=>false);
+  if(ports)ports.port1.on('message',async destinationOnly=>{
+    checking=Promise.resolve().then(()=>probe(destinationOnly===true)).catch(()=>false);
     ports.port1.postMessage(await checking);
   });
   function receive(){
@@ -32,15 +32,19 @@ export async function startDirectService(descriptor,workerURL=new URL(import.met
   }
   worker.on('error',()=>{});
   try{await receive();}catch(error){ports?.port1.close();await worker.terminate();throw error;}
-  return {endpoint:{socket,token},async close(){
+  return {endpoint:{socket,token},async canContinue(){
+    const result=receive();worker.postMessage('progress');return await result;
+  },async progress(){
+    const result=receive();worker.postMessage('state');return await result;
+  },async close(){
     try{const result=receive();worker.postMessage('close');return await result;}
     finally{ports?.port1.close();await worker.terminate();await checking;}
   }};
 }
 if(!isMainThread && workerData?.descriptor){
   const {socket,token,descriptor,port}=workerData;
-  if(port)descriptor.probe=async()=>{
-    const response=once(port,'message');port.postMessage('probe');return (await response)[0];
+  if(port)descriptor.probe=async destinationOnly=>{
+    const response=once(port,'message');port.postMessage(destinationOnly===true);return (await response)[0];
   };
   const device=directDevice(descriptor);
   await device.start();
@@ -57,7 +61,9 @@ if(!isMainThread && workerData?.descriptor){
     }catch{send({error:'设备工具执行失败'});}
   });
   server.listen(socket);await once(server,'listening');await chmod(socket,0o600);
-  parentPort.once('message',async()=>{
+  parentPort.on('message',async message=>{
+    if(message==='progress')return parentPort.postMessage(!active && !closing && device.canContinue());
+    if(message==='state')return parentPort.postMessage(!active && !closing ? device.progress():undefined);
     closing=true;server.close();server.closeAllConnections();await active?.catch(()=>{});
     parentPort.postMessage(await device.finish());
   });

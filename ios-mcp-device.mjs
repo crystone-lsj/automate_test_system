@@ -5,6 +5,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bundleId, request, wdaPort } from './ios-device-session.mjs';
+import {actionPolicy} from './agent/action-policy.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
 export const redact = value => String(value ?? '').replace(/https?:\/\/\S+/gi, '[网址]').replace(/(?:\+?86[ -]?)?1\d{2}[ -]?\d{4}[ -]?\d{4}|sk-[\w-]{12,}|[\w.+-]+@[\w.-]+\.\w+|[a-zA-Z0-9_-]{32,}/g, '[已隐藏]').slice(0, 130);
@@ -14,10 +15,11 @@ export const orderTab = label => /^(待付款|待支付|已付款|已支付|已�
 // Entry points open an in-app view. Payment and order mutations are distinct.
 export const commerceEntry = value => /^(?:买课|去买课|选课购课|购课|去购课|购买课程|课程购买|购课中心|选课中心|家长缴费|课程缴费|缴费中心|订单中心|我的订单|订单详情|查看订单详情|购课记录|购买记录|支付记录|去结算|结算|查看优惠券)$/.test(String(value??'').normalize('NFKC').replace(/\s/g,''));
 const normal = s => String(s || '').replace(/\s+/g, ' ').trim();
+const precheck = message => Object.assign(new Error(message), {code:'DEVICE_PRECHECK'});
 const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch { return ''; } };
 const native = 'NATIVE_APP';
 
-export function nativeElements(xml) {
+export function nativeElements(xml,allowBusinessWrites=false,allowPaymentEntry=false) {
   const list = [];
   for (const [, role, tag] of xml.matchAll(/<XCUIElementType(\w+)\b([^>]*)>/g)) {
     const attr = key => (tag.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] || '').replace(/&#10;|&#xA;/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
@@ -25,7 +27,8 @@ export function nativeElements(xml) {
     const label = normal(attr('label') || attr('name'));
     const [x,y,width,height] = ['x','y','width','height'].map(k => Number(attr(k)));
     if (!label || width <= 0 || height <= 0 || /^(Other|WebView)$/.test(role) && label.length > 100) continue;
-    const blocked = [label,attr('name')].some(text=>sensitive.test(text) && !orderTab(text) && !commerceEntry(text));
+    const blocked = [label,attr('name')].some(text=>sensitive.test(text) && !orderTab(text) && !commerceEntry(text) &&
+      !(allowBusinessWrites && actionPolicy({label:text,role},['business-write',...(allowPaymentEntry?['payment-entry']:[])]).allowed));
     list.push({ role, label: redact(label), x, y, width, height, clickable: !blocked && attr('enabled') !== 'false' &&
       /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role) && label.length < 110 });
   }
@@ -126,7 +129,8 @@ export function webTarget({selector,text,scope},direction,expectedPage) {
 }
 
 const webScript = `return (${webSnapshot.toString()})(...arguments);`;
-export function deviceTools({ session, folder, caseRepo, initialContext = native, isolatedRoot, agentOnly = false, remaining, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
+export function deviceTools({ session, folder, caseRepo, initialContext = native, isolatedRoot, agentOnly = false, allowBusinessWrites = false, allowPaymentEntry = false, remaining, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
+  const directGrants=['business-write',...(allowPaymentEntry?['payment-entry']:[])];
   let wdaId, snapshot, context = initialContext, playerSeen = false;
   function budget(limit) {
     if (!remaining) return limit;
@@ -198,14 +202,15 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
   }
   async function observe(surface, filter = '') {
     const tree = surface === native ? await source() : undefined;
-    const state = surface === native ? {page:native, nodes:nativeElements(tree),blocked:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/.test(tree)} : await web('read');
+    const protectedNative=allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/;
+    const state = surface === native ? {page:native, nodes:nativeElements(tree,allowBusinessWrites,allowPaymentEntry),blocked:protectedNative.test(tree)} : await web('read');
     if (surface === native) {
       if (!progress(state.nodes) && state.nodes.some(n=>/专属探索|拍照上传|播放视频讲解/.test(n.label))) playerSeen=false;
     }
     const key = randomUUID().slice(0,12);
     snapshot={...state,key,surface};
     const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
-      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label))),...(el.search?{search:true}:{})}))
+      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed)),...(el.search?{search:true}:{})}))
       .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
     const hints=agentOnly && tree?{
       hasWebView:/<XCUIElementTypeWebView\b[^>]*visible="true"/.test(tree),
@@ -257,11 +262,13 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
       await direct('/wda/swipe',{direction:args.direction==='down'?'up':'down'});
       return {direction:args.direction};
     }
+    const playerMayHaveMoved=name==='go_back' && playerSeen;
+    const rejectBeforeTap=message=>playerMayHaveMoved?new Error(message):precheck(message);
     if(name === 'go_back') {
       if (playerSeen) await playerProgress();
       const state=await observe(native);
       const back=state.elements.filter(el=>el.clickable && el.role==='Button' && /^(返回|后退|Back|backBtn(?:\.png)?|icon.white.back(?:\.png)?|pc.back.icon(?:\.png)?)$/i.test(el.label));
-      if(back.length!==1) throw new Error('未找到唯一返回按钮，请读取控件后选择。');
+      if(back.length!==1) throw rejectBeforeTap('未找到唯一返回按钮，请读取控件后选择。');
       args={id:back[0].id};
     }
     if (!['go_back','click_element','input_text'].includes(name)) throw new Error('未知设备操作');
@@ -270,17 +277,18 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     const [key,num]=args.id.split('.');
     const index=Number(num);
     const el=view?.nodes[index];
-    if (!el || view.key!==key || !Number.isInteger(index)) throw new Error('元素已失效，请重新观察页面。');
+    if (!el || view.key!==key || !Number.isInteger(index)) throw rejectBeforeTap('元素已失效，请重新观察页面。');
     const search=name==='input_text';
-    if ((sensitive.test(el.label) && !(agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label)))) || (search ? !el.search : !el.clickable)) throw new Error('该控件不允许此操作，请由业务用例处理。');
+    if ((sensitive.test(el.label) && !(agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed))) || (search ? !el.search : !el.clickable)) throw rejectBeforeTap('该控件不允许此操作，请由业务用例处理。');
     if (view.surface === native) {
       const tree=await source();
-      if(agentOnly && /<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/.test(tree)) throw Error('当前界面已切换至受保护状态');
-      const fresh=nativeElements(tree);
-      if (!fresh[index] || digest(fresh[index])!==digest(el)) throw new Error('控件已变化，请重新观察页面。');
+      if(agentOnly && (allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/).test(tree)) throw rejectBeforeTap('当前界面已切换至受保护状态');
+      const fresh=nativeElements(tree,allowBusinessWrites,allowPaymentEntry);
+      if (!fresh[index] || digest(fresh[index])!==digest(el)) throw rejectBeforeTap('控件已变化，请重新观察页面。');
       await direct('/wda/tap',{x:Math.round(el.x+el.width/2),y:Math.round(el.y+el.height/2)});
     } else {
-      if(context!==view.surface || !await web(search?'search':'click',{index,...(search?{text:args.text}:{})},view.page,JSON.stringify(el))) throw new Error('网页控件已变化，请重新观察页面。');
+      if(context!==view.surface) throw precheck('网页上下文已变化，请重新观察页面。');
+      if(!await web(search?'search':'click',{index,...(search?{text:args.text}:{})},view.page,JSON.stringify(el))) throw precheck('网页控件已变化，请重新观察页面。');
     }
     if (el.label==='播放视频讲解') playerSeen=true;
     if (name==='go_back') playerSeen=false;
@@ -289,10 +297,12 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
   const recorded = mcpSegments({ repo: caseRepo, perform, view: () => snapshot, context: () => context, views });
   async function invoke(name,args={}) {
     const started=Date.now();
-    let result;
+    let result,failure;
     try { result=await recorded(name,args);return result; }
+    catch(error){failure=error;throw error;}
     finally {
       const event={at:started-begun,tool:name,context:context===native?'native':'web',ok:!!result,ms:Date.now()-started,
+        ...(failure?{failure:failure.code==='DEVICE_PRECHECK'?'precheck':'unknown'}:{}),
         ...(result?.segment?{segment:result.segment}:{}), ...(result?.executed?{role:result.role,label:result.label}:{}), ...(result?.matched!==undefined?{matched:result.matched}:{}), ...(result?.durationSeconds?{currentSeconds:result.currentSeconds,durationSeconds:result.durationSeconds}:{})};
       await mkdir(folder,{recursive:true});
       if (agentOnly) delete event.label;

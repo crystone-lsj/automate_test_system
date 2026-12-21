@@ -9,7 +9,7 @@ import {executionContext} from '../agent/execution-context.mjs';
 import {aiScheduler} from '../agent/ai-scheduler.mjs';
 import {createBusiness} from '../analysis/workspace.mjs';
 import suite from '../学什么测试用例仓库/cases/parent-payment.mjs';
-const cases=suite.cases.slice(0,2),[first,second]=cases;
+const cases=['cart-from-home','empty-cart-to-checkout'].map(id=>suite.cases.find(c=>c.id===id)),[first,second]=cases;
 const repo=resolve('学什么测试用例仓库');
 function fixture(t){
   const tools=mkdtempSync(join(tmpdir(),'memory54-'));

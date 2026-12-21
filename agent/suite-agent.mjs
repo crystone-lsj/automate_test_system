@@ -71,6 +71,8 @@ export function suiteAgent({suite,config,scheduler,business,proactive=true,explo
     },
     bindMemory(store){memory=store;business?.bindMemory?.(store);},
     async select(cases){
+      // Stateful suites establish empty states before creating any orders.
+      if(suite.preserveCaseOrder===true)return cases[0];
       const choices=cases.map(c=>({id:c.id,goal:safeTitle(c.title)}));
       const action=await decide('suite',choices.map(c=>`case:${c.id}`),{pending:choices});
       return cases.find(c=>`case:${c.id}`===action);

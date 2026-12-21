@@ -1,5 +1,6 @@
 import {directHandoff,needsHandoff} from './agent/direct-handoff.mjs';
 import {continuousSession} from './agent/continuous-session.mjs';
+import {caseScript} from './agent/case-script.mjs';
 import {snapshots} from './evidence/snapshots.mjs';
 import {scanList} from './evidence/list-scanner.mjs';
 import {verificationSession} from './verification/assertion-engine.mjs';
@@ -531,7 +532,7 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
   console.log(`测试设备 ${device.hardwareProperties.deviceType} · ${device.deviceProperties?.osVersionNumber ?? '系统版本未知'}`);
 
   driverTimedOut = false;
-  session = await driver.start({ deviceId, interactive:interactive || Boolean(leader), hybrid: ['after-class-homework','parent-payment'].includes(baseSuite.id) || suite.id.startsWith('case:hw-'),
+  session = await driver.start({ deviceId, interactive:interactive || Boolean(leader), hybrid: baseSuite.hybrid===true || ['after-class-homework','parent-payment'].includes(baseSuite.id) || suite.id.startsWith('case:hw-'),
     onStage(value) { stage = value; if (value === 'Start WebDriverAgent') console.log(value); } });
 
   stage = '核对真机已安装版本';
@@ -569,7 +570,7 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
   installedOnce = true;
   let screenReader;
   const app = createApp({
-    now: timing.now, preferFirstStudent:baseSuite.id==='parent-payment', firstStudent: baseSuite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
+    now: timing.now, preferFirstStudent:baseSuite.preferFirstStudent===true || baseSuite.id==='parent-payment', firstStudent: baseSuite.id === 'after-class-homework' || suite.id.startsWith('case:hw-'),
     request:runtime.request, mobile:runtime.mobile, nativeRequest:runtime.nativeRequest,
     phone, password, beginPage, setStage, observePage,
     locator: { resolve: resolveTarget, recognize, note: noteLocal,
@@ -691,19 +692,20 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   execution.reset(testCase.id);
   const branch=testCase.learned;
   const checks=[],snapshotsForCase=snapshots();
+  const scriptContext=await caseScript(testCase,caseRepo);
   runtime.request.captureSnapshot=snapshotsForCase.capture;
   let trace,activeStep,taskRequirements,analysisResult,assertionRecord,assertionScreen;
   const director=mode==='replay' || branch?.discovery?undefined:leader;
   if(!director)business?.begin(testCase);
   monitor=(director || sharedAgent && mode==='recovery')?runMonitor():undefined;
   const directRecords=[];
-  const canHandOff=()=>!!session && startupPassed && !driverTimedOut && !paymentHandoffUnresolved &&
-    execution.current().caseId===testCase.id && !['handoff','manual','submission','startup'].includes(execution.current().phase) &&
-    !['manual','payment','submit','write'].includes(execution.current().intent) && !Object.values(execution.ledger()).includes('unknown');
-  const direct=sharedAgent && !branch && !['script','replay'].includes(mode)?directHandoff({
+  const canHandOff=()=>!!session && execution.current().caseId===testCase.id;
+  const direct=sharedAgent && mode!=='script'?directHandoff({
     shared:sharedAgent,device:borrowedDevice,lease,timing:{exclude:timing.exclude,invalidate:stability.invalidate},
     context:execution.current,enabled:canHandOff,scheduler,tools,work,
-    progress:()=>monitor?.snapshot(execution.ledger())??{},
+    progress:()=>monitor?.snapshot(execution.ledger())??{
+      writes:Object.entries(execution.ledger()).map(([action,status])=>({action,status}))},
+    script:()=>scriptContext,
     record:entry=>{
       directRecords.push(entry);
       for(const action of entry.actions??[])if(action.before && action.after)director?.transition(action);
@@ -786,9 +788,10 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     progress.step('准备测试数据');
     input = await testCase.prepare?.();
   } catch (error) {
+    await direct?.run('exception',{detail:{failure:'prepare',message:safe(error.message)}}).catch(()=>{});
     const skipped = safe(`测试数据未就绪：${error.message}`);
     console.error(`跳过 ${title} · ${skipped}`);
-    results.push({ title, skipped, time: secondsSince(prepareStarted),codex:director?await finishPilot(false):undefined });
+    results.push({ title, skipped, time: secondsSince(prepareStarted),codex:director||directRecords.length?await finishPilot(false):undefined });
     process.exitCode = 1;
     return false;
   }
@@ -809,24 +812,24 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
     recovery=await runnerRecovery({id:testCase.id,suite:baseSuite.id,scheduler,failedFaults,caseRepo,lease,timing,device:borrowedDevice,
       discoverOnSuccess:proactiveAgent && (!direct || !director),
       onTransition:director?.transition,
-      diagnose:director && !branch?async item=>{
-        if(assertionRecord?.classification)return assertionRecord.classification;
-        if(direct && (!needsHandoff('incident',{failure:item.reason}) || !canHandOff() ||
-          directRecords.some(r=>r.step===execution.current().stepId)))return 'INSUFFICIENT_EVIDENCE';
+      diagnose:direct || director && !branch?async item=>{
+        if(assertionRecord?.classification && !direct)return assertionRecord.classification;
         progress.activity(`[异常接管] ${item.reason} · 按当前设备状态开放已授权能力`);
-        const snapshot=monitor.snapshot(execution.ledger());
-        const canControl=session && !driverTimedOut && !paymentHandoffUnresolved &&
-          !Object.values(execution.ledger()).includes('unknown') && execution.current().caseId===testCase.id;
-        const detail={failure:item.reason,review:assertionRecord,monitor:snapshot};
+        const snapshot=monitor?.snapshot(execution.ledger());
+        const canControl=canHandOff();
+        const detail={failure:item.reason,message:cleanEvidence(safe(item.error?.message)),review:assertionRecord,monitor:snapshot};
         if(direct && canControl && canHandOff()){
-          await direct.run('incident',{detail});
+          const probe=runtime.readProbe(item.error)??(typeof testCase.resumeWhen==='function'?
+            ()=>runtime.request.confirmPage(()=>testCase.resumeWhen(app,input,execution.info({activeStep}))):undefined);
+          await direct.run('incident',{detail,probe});
           return 'INSUFFICIENT_EVIDENCE';
         }
         if(!direct && canControl){
           const tools=planningDevice({device:borrowedDevice,lease,context:execution.current,render:renderFrame,log:progress.activity,
             enabled:()=>!!session && !driverTimedOut && !paymentHandoffUnresolved && !Object.values(execution.ledger()).includes('unknown')});
           analysisResult=await director.incident({...tools,...detail,screen:assertionScreen});
-        }else analysisResult=await director.analyze(detail);
+        }else if(direct)return 'DEVICE_UNAVAILABLE';
+        else if(director)analysisResult=await director.analyze(detail);
         return analysisResult;
       }:undefined,
       visualFallback:!direct && director && !branch && navigation.autoObserve?
@@ -1074,6 +1077,7 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   } catch (error) {
     const message = describeFailure(error);
     if (error.code==='IOS_OPTIONAL_ABSENT' || branch?.discovery && !driverTimedOut && !paymentHandoffUnresolved && error.code!=='IOS_PAYMENT_HANDOFF') {
+      await handleException(error);
       const codex=await finishPilot(false);
       console.log(`跳过 ${title} · ${message}`);
       results.push({title,skipped:message,optional:true,time:secondsSince(caseStarted),pages:pageTimings(),evidence:await finalEvidence(),codex});
@@ -1246,6 +1250,7 @@ try {
     const task=process.env.IOS_BUSINESS_TASK?JSON.parse(await readFile(process.env.IOS_BUSINESS_TASK,'utf8')):{};
     business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,offline:!!sdkRecovery,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
     sharedAgent=continuousSession({...recoveryConfig,business});
+    await sharedAgent.connect().catch(error=>console.warn(`主 Agent 会话待首次异常时重试：${safe(error.message)}`));
     for(const item of business.catalog())console.log(`[业务资料] ${item.kind} · ${item.revision??''} ${item.status??'已加载'} ${item.count??''}`);
   }
   if(selection==='agent'){

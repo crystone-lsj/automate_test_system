@@ -44,7 +44,7 @@ export function exceptionHandler({report,lease,observe,info,clock,pause,diagnose
       item.step=identifier(context.activeStep);
       if(incident){
         item.source='sdk';
-        const result=await pause(()=>incident({...item,startup}));
+        const result=await pause(()=>incident({...item,startup,error}));
         item.detail=`主 Agent 异常复核 · ${result??'INSUFFICIENT_EVIDENCE'}`;
         return false;
       }

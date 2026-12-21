@@ -80,7 +80,12 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
       if (name==='verify_step'||name==='wait_for_element') {event.matched=!!result.matched;return {matched:event.matched};}
       if(name==='get_playback_progress')return {detected:result.detected!==false,currentSeconds:result.currentSeconds,durationSeconds:result.durationSeconds};
       return {executed:name,context,observeAgain:true,...(result?.goalReached?{goalReached:true}:{})};
-    } catch {
+    } catch(error) {
+      if(error.code==='DEVICE_PRECHECK'){
+        event.retryable=true;
+        if(writes.has(name))changes--;
+        return deny(error.message);
+      }
       if (writes.has(name)||name==='switch_context') stopped=true;
       return deny(stopped?'设备操作结果不确定，本轮已停止':'设备读取失败');
     } finally {busy=false;}

@@ -14,12 +14,39 @@ import {directHandoff,needsHandoff} from '../agent/direct-handoff.mjs';
 import {aiScheduler} from '../agent/ai-scheduler.mjs';
 import {faultRuntime} from '../agent/fault-runtime.mjs';
 import {directDevice} from '../agent/direct-device.mjs';
+import {caseScript} from '../agent/case-script.mjs';
+import {actionPolicy} from '../agent/action-policy.mjs';
+import {deviceTools,nativeElements} from '../ios-mcp-device.mjs';
 
 const control=(label,id=label)=>({id,label,role:'Button',clickable:true});
-test('successful reads, fresh pages, terminal results and failed restores cannot trigger handoff',async()=>{
+test('the live lease may make business changes and tap in-app payment, but excludes credentials',()=>{
+  const grants=['business-write','payment-entry'];
+  for(const label of ['加入选课单','删除','提交作业','确认订单','确认支付','立即付款'])
+    assert.equal(actionPolicy({label},grants).allowed,true,label);
+  for(const label of ['选择该地址','选用该券','微信支付'])
+    assert.equal(actionPolicy({label,role:'Button'},grants).allowed,true,label);
+  for(const label of ['输入密码','验证码','支付密码','退出登录'])
+    assert.equal(actionPolicy({label},grants).allowed,false,label);
+  const xml=['提交作业','确认支付','支付密码'].map((label,i)=>
+    `<XCUIElementTypeButton visible="true" enabled="true" label="${label}" x="0" y="${i*50}" width="80" height="40"/>`).join('');
+  assert.deepEqual(nativeElements(xml,true,true).map(e=>e.clickable),[true,true,false]);
+  assert.deepEqual(nativeElements(xml).map(e=>e.clickable),[false,false,false]);
+});
+
+test('handoff includes the complete case implementation while redacting secrets',async t=>{
+  const repo=await mkdtemp(join(tmpdir(),'case-script-'));t.after(()=>rm(repo,{recursive:true,force:true}));
+  const {mkdir}=await import('node:fs/promises');await mkdir(join(repo,'cases'));
+  await writeFile(join(repo,'cases','demo.mjs'),"const id='sample';\nconst password='secret';\nasync function check(app){ await app.openOrders(); }\n");
+  const script=await caseScript({id:'sample',title:'示例',async run(app){await app.openOrders();}},repo);
+  assert.match(JSON.stringify(script),/openOrders/);
+  assert.doesNotMatch(JSON.stringify(script),/password|secret/);
+  assert.equal(script.files.length,1);
+});
+test('successful reads stay local while every failure category can trigger handoff',async()=>{
   for(const why of ['unknown-page','new-entry'])assert.equal(needsHandoff(why),false);
-  for(const failure of ['restore','handoff','script','assertion','session-lost'])assert.equal(needsHandoff('incident',{failure}),false);
-  for(const status of ['PASS','FAIL'])assert.equal(needsHandoff('assertion',{check:{status}}),false);
+  for(const failure of ['restore','handoff','script','assertion','session-lost'])assert.equal(needsHandoff('incident',{failure}),true);
+  assert.equal(needsHandoff('assertion',{check:{status:'PASS'}}),false);
+  assert.equal(needsHandoff('assertion',{check:{status:'FAIL'}}),true);
   assert.ok(needsHandoff('assertion',{check:{status:'UNKNOWN'}}));
   let reads=0;
   const runtime=faultRuntime({request:async()=>++reads,context:()=>({stepId:'unexpected',intent:'observe'}),
@@ -80,14 +107,20 @@ test('one SDK thread across planning, direct MCP exploration and recovery with n
         if(prompt.includes('own the live device')){
           assert.ok(lease.busy());
           const first=await tool('get_native_elements');assert.equal(first.elements[0].label,'订单详情');
+          if(calls.length===4){
+            assert.equal(first.atOrigin,true);
+            assert.match(prompt,/订单详情/);
+            return {usage:{input_tokens:8,output_tokens:1},finalResponse:'目标已显示，仍在原页'};
+          }
           const detail=await tool('click_element',{id:first.elements[0].id});
           assert.equal(detail.executed,'click_element');
-          if(calls.length===4){
+          if(calls.length===5){
+            assert.match(prompt,/仍在同一次设备接管/);
             assert.equal(detail.goalReached,true);assert.equal((await tool('go_back')).done,true);
             return {usage:{input_tokens:10,output_tokens:2},finalResponse:'已恢复'};
           }
           assert.equal(detail.observeAgain,false);assert.equal(detail.elements[0].label,'返回');
-          assert.equal(detail.elements[1].clickable,false);
+          assert.equal(detail.elements[1].clickable,true);
           assert.ok((await tool('compare_evidence',{text:'返回'})).counts.includes(1));
           assert.equal((await tool('go_back')).atOrigin,true);
         }else{
@@ -107,16 +140,22 @@ test('one SDK thread across planning, direct MCP exploration and recovery with n
     enabled:()=>true,context:()=>({caseId:'cart',stepId:'orders'}),log(){},record:r=>events.push(r),scheduler:aiScheduler(),timing:{exclude:fn=>fn()},start:config=>startDirectService(config,pathToFileURL(entry))});
   for(const reason of ['incident','assertion','fault']){
     let probes=0;
-    const result=await direct.run(reason,{detail:{failure:'locator',check:{status:'UNKNOWN'}},
-      probe:reason==='fault'?async()=>{lease.assertOwner();return ++probes===2;}:undefined});
+    const navigation=reason==='fault'?{text:'订单详情',area:'订单列表',destination:'订单详情页',title:'订单详情'}:undefined;
+    const result=await direct.run(reason,{detail:{failure:'locator',check:{status:'UNKNOWN'},navigation},
+      probe:reason==='fault'?async clicked=>{lease.assertOwner();probes++;return clicked===true;}:undefined});
+    if(navigation){
+      assert.ok(probes>=3);
+      assert.equal(events.at(-1).calls,2);
+      assert.equal(events.at(-1).tokens,21);
+    }
     assert.ok(result,JSON.stringify(events));assert.equal(result.actions.length,reason==='fault'?1:2);
     assert.equal(result.goalReached,reason==='fault');assert.ok(!lease.busy());
   }
-  await plan();assert.equal(starts,1);assert.deepEqual(calls,['low','high','high','low','low']);
+  await plan();assert.equal(starts,1);assert.deepEqual(calls,['low','high','high','low','low','low']);
   assert.doesNotMatch(JSON.stringify(events),/sessionId|\.sock|fake/);
 });
 
-test('an interrupted model releases control and a failed restore cannot trigger another handoff',async()=>{
+test('an interrupted model releases control and another error may reopen the same session',async()=>{
   const lease=exclusiveDevice(),records=[];let closed=0;
   const handoff=directHandoff({lease,enabled:()=>true,context:()=>({caseId:'x'}),scheduler:aiScheduler(),
     device:{session:()=>1,foreground:async()=>true,uncertain:()=>false,context:()=>null,info:()=>({})},
@@ -125,8 +164,8 @@ test('an interrupted model releases control and a failed restore cannot trigger 
       closed++;return {actions:[{action:'click_element'}],restored:false};
     }})});
   await handoff.run('fault');
-  assert.equal(await handoff.run('incident',{detail:{failure:'restore'}}),undefined);
-  assert.equal(records[0].status,'interrupted');assert.equal(closed,1);assert.equal(lease.busy(),false);
+  assert.ok(await handoff.run('incident',{detail:{failure:'restore'}}));
+  assert.equal(records[0].status,'interrupted');assert.equal(closed,2);assert.equal(lease.busy(),false);
 });
 
 test('a command timeout revokes control and never retries a write',async()=>{
@@ -139,6 +178,39 @@ test('a command timeout revokes control and never retries a write',async()=>{
   assert.ok((await d.call('click_element',{id:'订单详情'})).error);
   assert.ok((await d.call('go_back')).error);assert.equal(writes,1);
   const result=await d.finish();assert.ok(result.uncertain);assert.ok(!result.restored);
+});
+
+test('a back-button lookup failure leaves the agent able to inspect and tap a fresh element',async t=>{
+  const folder=await mkdtemp(join(tmpdir(),'back-precheck-'));t.after(()=>rm(folder,{recursive:true,force:true}));
+  let returned=false,taps=0;
+  const xml=()=>returned
+    ? '<XCUIElementTypeStaticText visible="true" label="课程详情" x="20" y="100" width="100" height="40"/>'
+    : '<XCUIElementTypeImage visible="true" label="返回" x="20" y="50" width="40" height="40"/>';
+  const wdaFetch=async(url)=>{
+    let response;
+    if(url.endsWith('/wda/activeAppInfo'))response={value:{bundleId:'com.student.learnwhat'}};
+    else if(url.endsWith('/status'))response={sessionId:'fake'};
+    else if(url.endsWith('/source'))response={value:xml()};
+    else if(url.endsWith('/wda/tap')){taps++;returned=true;response={value:{}};}
+    else throw Error(`unexpected WDA route: ${url}`);
+    return {ok:true,json:async()=>response};
+  };
+  const agent=directDevice({session:'fake',folder,deadline:Date.now()+15000},options=>deviceTools({...options,wdaFetch}));
+  await agent.start();
+  assert.equal((await agent.call('get_playback_progress')).executed,'get_playback_progress');
+  assert.equal(agent.canContinue(),true);
+  assert.match((await agent.call('go_back')).error,/唯一返回按钮/);
+  assert.equal(agent.progress().uncertain,false);
+  assert.equal(agent.canContinue(),true);
+  const page=await agent.call('get_native_elements');
+  assert.equal(page.elements[0].label,'返回');
+  assert.equal(page.elements[0].clickable,true);
+  assert.equal((await agent.call('click_element',{id:page.elements[0].id})).executed,'click_element');
+  assert.equal(taps,1);
+  const trace=await agent.finish();
+  assert.equal(trace.uncertain,false);
+  assert.deepEqual(trace.tools.map(event=>[event.tool,event.ok,event.retryable??false]),
+    [['get_playback_progress',true,false],['go_back',false,true],['get_native_elements',true,false],['click_element',true,false]]);
 });
 
 test('protected stages cannot start a handoff or borrow a second owner',async()=>{
@@ -177,9 +249,10 @@ test('production CLI continues after new UI and only hands off the blocked check
     backend.sdkSession=async()=>{
       console.log('DIRECT_THREAD');return {close(){},async runDevice({endpoint,goal}){
         if(!endpoint)throw Error('no direct channel');
-        const plan=JSON.parse(goal.split(' 只补齐')[0]);
+        const plan=JSON.parse(goal.split(' 你已接管')[0]);
         if(plan.reason!=='fault'||plan.nextOperation?.action!=='snapshot-unpaid'||plan.nextOperation.instruction!=='进入待付款'||
-          plan.followingStep?.action!=='select-home-cart'||plan.nextOperation.expected!=='pending-orders-before')throw Error('wrong checkpoint');
+          plan.followingStep?.action!=='select-home-cart'||plan.nextOperation.expected!=='pending-orders-before'||
+          !plan.caseScript?.methods?.run)throw Error('wrong checkpoint');
         globalThis.recovered=true;console.log('DIRECT_FAULT');
         return {tokens:2};
       }};
@@ -219,7 +292,7 @@ test('real cart plan separates the blocked baseline from the subsequent shopping
     assert.match(s.followingStep.instruction,/选课首页购物车/);
     throw Error('fixture stop');
   }}};
-  await assert.rejects(runTools(suite.cases[0].agentTools(app),{
+  await assert.rejects(runTools(suite.cases.find(entry=>entry.id==='cart-from-home').agentTools(app),{
     beforeTool:async step=>{monitor.start(step.options[0]);return step.action;},afterTool:assert.fail,
   }),/fixture stop/);
 });
