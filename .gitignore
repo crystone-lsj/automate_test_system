@@ -3,6 +3,8 @@
 /.ios-smoke-tools/
 /.ios-smoke.local.zsh
 /reports/
+__pycache__/
+*.py[cod]
 
 # 本地截图和团队分发包
 /teamcity-mono-repo-test.png
