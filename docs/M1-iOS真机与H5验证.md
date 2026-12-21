@@ -76,15 +76,19 @@ python -S -m unittest discover -s tests/contract -v
 - iPad 悬浮标签和课程卡片边缘相交。Tapwright 的遮挡列表包含边缘相交，原来会误拒两个标签。现在只对标签核查实际点击中心；课程列表滚动后，授课模式文字可提供页面线索，但被挡住的开关仍不可点击。确认订单只读标题也与可点击性分开，必须再由 DOM 核对页面。
 - iPad 首次客服返回未成功，复核仍在客服页；单独返回成功。加入转场只读等待后，从首页重跑完整链路通过。没有证据将首次失败归因于转场，单次成功也不能证明稳定性。禁止自动重复发送返回。
 
-### 客服页阻塞与下一步
+### 客服页复测：iPad 重新安装构建号 1
 
 WDA 的可访问性树能读到独立客服标题和底部输入框，视觉定位可以找到返回箭头。它们能证明导航状态，无法证明内部 frame 的加载情况。iPhone 调试时 Web Inspector 只列出原班级详情，向该文档查询会超时。当前在客服页排除标题明确为详情的后台候选，若无可检查的前台文档则报告阻塞。DOM 失败不占用 WDA 操作队列。
 
-本地 iOS 源码中，`RootWebViewController.m` 的 `OnlineServiceAction` 推入 `GSRootBridgeWebVC` 打开 qiyuservice；学什么的 `AXXBaseWeexComponent.m` 在 iOS 16.4 及以上设置了 `inspectable = YES`。源码不能证明该 IPA 中的具体客服实例配置。需在相同测试构建上核对前台实例、Web Inspector 页面枚举与客服 frame 加载事件。跨域 frame 若无法读取内部 DOM，可在测试构建添加只读加载状态观测点；不得把缺失证据标成通过。
+本用例的诊断弹窗调用 `hbdGSStudy.toPushPage`，经 `toPushH5Page:` 进入 `GSTeacherInfoWebController`，由基类 `GSWebViewController` 创建 WKWebView。与 `OnlineServiceAction` 是不同入口。在该基类开启 inspectable 后，重装的 iPad 构建运行 `python -m platforms.ios service --device iPad --build 1`，结果如下（上表仍为旧包数据）：
+
+- 首轮客服页读取期间控件树发生变化，快照过期，DOM 记录为 blocked。WDA 重新确认标题、输入框和视觉箭头，返回同一班级，弹窗消失，回到首页。
+- 第二轮首次读取也过期。用新快照重读一次，Web Inspector 确认客服根节点、标题、返回按钮及一个可见且设置了 src 的 iframe。内部文档为 `inner_unavailable`，无法通过外层脚本检查聊天输入框或内容。导航再次通过。新包尚未在 iPhone 复测。
+- 只有快照过期时重读一次，无重复点击。缺失、超时或再次过期时继续单独记录 DOM 阻塞，并按原规则核实 WDA 与视觉证据后返回；页面错误或候选不唯一时停止。DOM 成功时也使用同一 WDA 返回路径。
 
 ### 验收边界
 
 - 本机完成依赖检查、独立 WDA 源码校验与签名构建、签名验证以及测试 IPA 元数据检查。两台设备已有正确构建，本次未覆盖安装。仍需在干净 Mac 验证从零安装、签名部署、启动。
-- 标准库离线契约测试 21/21 通过，另通过 `node --check platforms/ios/observe.js`。包含快照过期、控制权切换、迟到结果、同页多文档、坐标错误、遮挡和未知回执。需要补真机旋转及缩放、同域多窗口、输入和 WDA 在发送中断连的专项；重连成功不等同于验证发送中断。
+- 标准库离线契约测试 23/23 通过，另通过 `node --check platforms/ios/observe.js`。包含客服 DOM 重读与阻塞、控制权切换、迟到结果、同页多文档、坐标错误、遮挡和未知回执。需要补真机旋转及缩放、同域多窗口、输入和 WDA 在发送中断连的专项；重连成功不等同于验证发送中断。
 - 订单页本次仅验证可读性。课程列表存在同名，候选按当前画面内的卡片和标题定位；iPad 列表未直接提供班号，进入详情后才确定班号。指定班级的完整身份匹配与断言须在业务运行器中核对。
 - 主入口：[专项 CLI](../platforms/ios/__main__.py)；[iOS 适配器](../platforms/ios/adapter.py)；[只读观察器](../platforms/ios/web.py)；[离线测试](../tests/contract/test_ios.py)。

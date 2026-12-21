@@ -24,6 +24,8 @@
   let page = "unknown";
   if (one("main.class-list-home")) {
     page = "list";
+    if (one(".class-list-home__skeleton-list,.class-list-home__mode-error")) facts.push("list_unready");
+    if (one(".course-list-feedback--empty")) facts.push("list_empty");
     const mode = text(one("main.class-list-home .class-mode-tabs__item.is-active"));
     if (mode) facts.push("mode:" + mode);
     const cards = shown("article.bx-course-card.is-clickable, article.course-card");
@@ -48,7 +50,7 @@
     cards.forEach((card, i) => {
       const code = text(one(".summary-code,.class-code,[data-class-code]", card));
       const rank = ranked.indexOf(card);
-      facts.push("card:" + JSON.stringify([rank, names[i], code || null, i]));
+      facts.push("card:" + JSON.stringify([rank, names[i], code || null, allCards.indexOf(card)]));
       if (names[i]) {
         anchor("candidate_" + rank, one(".bx-course-card__title,.course-card__title", card));
       }
@@ -86,8 +88,11 @@
   } else if (one(".qiyu-service") || /在线客服|客服中心|七鱼/.test(document.title) ||
              frames.some(e => /qiyukf|qiyu/.test(e.src))) {
     page = "service";
+    if (one(".qiyu-service")) facts.push("service_root");
     const title = text(one(".qiyu-service .app-nav-bar .title"));
-    if (/^(在线客服|客服中心)$/.test(title)) facts.push("service_title");
+    if (/^(在线客服|客服中心)$/.test(title)) facts.push("service_title", "dom_service_title");
+    if (shown(".qiyu-service .app-nav-bar .left-area .back-btn").length === 1)
+      facts.push("dom_service_back");
     if (frames.length === 1 && frames[0].getAttribute("src") &&
         !shown(".qiyu-service .loading-wrap").length) facts.push("frame_present");
     facts.push("visible_frames:" + frames.length);

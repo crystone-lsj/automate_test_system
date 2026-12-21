@@ -51,10 +51,14 @@ class NavigationQueue:
     """Bindings are trusted inputs from the runner. Callers only name an intent."""
 
     def __init__(self, adapter: DeviceAdapter, context: DeviceContext,
-                 run_id: str, attempt_id: str, bindings: Mapping[str, Binding]):
+                 run_id: str, attempt_id: str, bindings: Mapping[str, Binding], *,
+                 ledger=None, case_id: str = ""):
         self._lock = Lock()
         self._adapter = adapter
         self._bindings = dict(bindings)
+        self._ledger = ledger
+        self._case_id = case_id
+        self._sequence = 0
         self._ticket = Ticket(run_id, attempt_id, context, Owner.SCRIPT, 0, "")
         self._latest: Snapshot | None = None
         self._checkpoint: Checkpoint | None = None
@@ -135,7 +139,7 @@ class NavigationQueue:
             self.events.append(Event(self._ticket, check.resume_at, "resume"))
             return check.resume_at
 
-    def _resolve(self, ticket: Ticket, intent: str):
+    def _resolve(self, ticket: Ticket, intent: str, index=None):
         snap = self._latest
         if snap is None or ticket != self._ticket:
             raise AdapterError(ErrorCode.STALE)
@@ -151,18 +155,40 @@ class NavigationQueue:
             raise AdapterError(ErrorCode.PAGE)
         if binding.action not in ctx.capabilities:
             raise AdapterError(ErrorCode.MISSING, binding.action)
-        targets = [el for el in snap.elements if el.role == binding.role and el.actionable]
+        role = binding.role
+        if index is not None:
+            if type(index) is not int or index < 0 or "{index}" not in role:
+                raise AdapterError(ErrorCode.DENIED)
+            role = role.replace("{index}", str(index))
+        targets = [el for el in snap.elements if el.role == role and el.actionable]
         if len(targets) != 1:
             raise AdapterError(ErrorCode.TARGET)
         if targets[0].snapshot_id != ticket.snapshot_id:
             raise AdapterError(ErrorCode.STALE)
         return binding, targets[0]
 
-    def execute(self, ticket: Ticket, node_id: str, intent: str) -> tuple[Ticket, Snapshot]:
+    def _reserve(self, ticket, intent, binding):
+        write = binding.write
+        if write:
+            if (not self._ledger or not self._case_id or not write.object_key.strip()
+                    or not 1 <= write.occurrence <= write.limit
+                    or (write.script_only and ticket.owner != Owner.SCRIPT)):
+                raise AdapterError(ErrorCode.DENIED, "缺少有效写入授权")
+            key, count = "object:" + write.object_key, write.occurrence
+        else:
+            if not self._ledger:
+                return None
+            self._sequence += 1
+            key, count = "navigation:" + ticket.attempt_id, self._sequence
+        return self._ledger.reserve(ticket, self._case_id, intent, key, count)
+
+    def execute(self, ticket: Ticket, node_id: str, intent: str, *, index=None) -> tuple[Ticket, Snapshot]:
         with self._lock:
             receipt = None
+            reservation = None
             try:
-                binding, target = self._resolve(ticket, intent)
+                binding, target = self._resolve(ticket, intent, index)
+                reservation = self._reserve(ticket, intent, binding)
                 self._latest = None  # consume even if the transport fails
                 if binding.action == Capability.TAP:
                     receipt = self._adapter.tap(target)
@@ -176,6 +202,9 @@ class NavigationQueue:
                     raise AdapterError(ErrorCode.UNKNOWN)
                 if not receipt.sent:
                     raise AdapterError(ErrorCode.OFFLINE)
+                if reservation:
+                    self._ledger.finish(reservation, "confirmed", receipt)
+                    reservation = None
                 self.events.append(Event(ticket, node_id, "sent", intent, receipt))
                 current, snap = self._observe()
                 if binding.expected_parent and snap.page != binding.expected_parent:
@@ -192,6 +221,9 @@ class NavigationQueue:
                         raise AdapterError(ErrorCode.PAGE, f"预期 {binding.expected_parent}，实际 {snap.page}")
                 return current, snap
             except AdapterError as exc:
+                if reservation:
+                    state = "unknown" if exc.code == ErrorCode.UNKNOWN else "not_sent"
+                    self._ledger.finish(reservation, state, receipt)
                 if exc.code == ErrorCode.UNKNOWN:
                     self._blocked = True
                 self.events.append(Event(ticket, node_id, "error", intent, receipt, exc.code))

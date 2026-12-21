@@ -8,6 +8,7 @@ import struct
 from device.contract import AdapterError, Binding, Capability, ErrorCode
 from device.queue import NavigationQueue, Owner
 from device.registry import Registry
+from runner.service import observe_service as read_service
 from .adapter import IOSAdapter
 from .host import APP, WDA, discover, installed
 
@@ -33,6 +34,10 @@ WEB_ACTIONS = {
     "dialog_service": ("detail", None), "leave_service": ("service", "detail"),
     "leave_detail": ("detail", "list"), "leave_list": ("list", "home"),
 }
+
+
+def observe_service(queue, ticket, timeout):
+    read_service(queue, ticket, timeout, lambda: wait_page(queue, "service"), emit)
 
 
 def check_service(queue, ticket, snap, timeout):
@@ -83,16 +88,7 @@ def check_service(queue, ticket, snap, timeout):
         if name == "leave_service":
             if not {"service_title", "service_input"} <= data:
                 raise AdapterError(ErrorCode.ASSERTION, "客服标题和输入框未就绪")
-            try:
-                web = queue.observe_webview(ticket, timeout)
-            except AdapterError as exc:
-                if exc.code not in {ErrorCode.MISSING, ErrorCode.TIMEOUT, ErrorCode.STALE}:
-                    raise
-                emit(service_dom="blocked", reason=str(exc))
-            else:
-                emit(service_dom="observed", frame_present="frame_present" in web.evidence,
-                     frame=sorted(e for e in web.evidence if e.startswith("frame:")),
-                     frame_input=any(e.startswith("frame_input:") for e in web.evidence))
+            observe_service(queue, ticket, timeout)
             ticket, snap = wait_page(queue, "service")
         if name == "leave_detail" and "dialog_absent" not in data:
             raise AdapterError(ErrorCode.ASSERTION, "诊断弹窗未消失")
@@ -207,14 +203,22 @@ def run(args):
         emit(page=snap.page, viewport=snap.viewport, scale=snap.scale, controls=len(snap.elements))
         if args.mode == "inspect" or snap.page == "unknown":
             labels = {"选课", "我的", "我的订单", "科学思维", "美育", "在线网课", "线下面授",
-                      "班级详情", "在线客服", "客服中心", "确认订单"}
+                      "班级详情", "在线客服", "客服中心", "确认订单", "全部", "已退费", "待付款", "已付款",
+                      "您还没有任何订单", "返回", "上一页"}
             emit(markers=[(c.label, c.role, c.rect, c.selected, c.enabled, c.covers)
                           for c in adapter.screen.items if c.label in labels],
+                 roles=[(e.role, e.actionable) for e in snap.elements
+                        if e.role in {"orders:all", "返回", "上一页"}],
+                 evidence=sorted(e for e in snap.evidence if not e.startswith("grade:")),
+                 grade_detected=any(e.startswith("grade:") for e in snap.evidence),
                  tab_count=sum(c.role == "tab" for c in adapter.screen.items))
             if snap.page == "service":
                 emit(back_points=[point for e, point in adapter.points.items() if e.role == "visual:back"],
                      insets=adapter.screen.insets, evidence=sorted(snap.evidence))
         if args.mode in {"courses", "h5-roundtrip", "service", "scroll"}:
+            if args.mode == "service" and snap.page == "mine":
+                queue.execute(ticket, "home", "home")
+                ticket, snap = wait_page(queue, "home")
             if snap.page == "home":
                 emit(subject_candidates=sum(e.role == "subject:美育" for e in snap.elements))
                 queue.execute(ticket, "list", "art")

@@ -74,6 +74,14 @@ class ActionReceipt:
 
 
 @dataclass(frozen=True)
+class WriteGrant:
+    object_key: str
+    occurrence: int
+    limit: int
+    script_only: bool = False
+
+
+@dataclass(frozen=True)
 class Binding:
     platform: str
     app_id: str
@@ -83,6 +91,7 @@ class Binding:
     action: Capability
     expected_parent: str | None = None
     direction: str | None = None
+    write: WriteGrant | None = None
 
 
 @dataclass(frozen=True)

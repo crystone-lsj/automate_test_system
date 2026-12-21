@@ -18,6 +18,8 @@ def identify(screen):
     if screen.alert:
         return "alert"
     labels = {c.label for c in screen.items if c.enabled}
+    if {"我的订单", "已退费", "待付款", "全部", "已付款"} <= {c.label for c in screen.items}:
+        return "orders"
     if "班级详情" in labels:
         return "detail"
     # A title is read-only evidence. Overlap in the accessibility tree must
@@ -53,6 +55,12 @@ def role(item):
 
 
 def screen_role(item, screen):
+    if item.role == "button" and item.label == "全部" and identify(screen) == "mine":
+        x, y, _, h = item.rect
+        titles = [c for c in screen.items if c.label == "我的订单" and c.enabled
+                  and c.rect[0]+c.rect[2] < x and abs(c.rect[1]+c.rect[3]/2-y-h/2) < h/2]
+        if len(titles) == 1:
+            return "orders:all"
     if item.label in {"在线网课", "线下面授"} and identify(screen) == "list":
         return "mode:" + item.label
     # A subject name also occurs in course cards. Bind only a row of peer icons.
@@ -182,6 +190,23 @@ class IOSAdapter:
                 evidence.add("keyboard")
             if any(c.label == "我的订单" and c.enabled for c in screen.items):
                 evidence.add("my_orders")
+            labels = {c.label.strip() for c in screen.items}
+            if identify(screen) == "home":
+                for c in screen.items:
+                    if c.role == "button" and re.fullmatch(
+                            r"(?:[一二三四五六七八九十\d]+年级|[初高][一二三]|幼儿园|幼小衔接|学前班|[大中小]班)", c.label):
+                        evidence.add("grade:" + c.label)
+            if labels & {"点击登录", "验证码登录", "密码登录", "选择学员", "同意并进入"}:
+                evidence.add("login_required")
+            if identify(screen) == "orders":
+                if "您还没有任何订单" in labels:
+                    evidence.add("orders_empty")
+                if any(re.match(r"^(订单(号|编号)[:：]\S+|(?:共\d+个?课程)?"
+                                r"(?:(?:应|实)付(?:金额|款)|(?:转班退款|退费|退款)金额)[:：]?[¥￥]?[\d.]+)",
+                                re.sub(r"\s", "", label)) for label in labels):
+                    evidence.add("order_row")
+                if any(c.selected and c.label in {"待付款", "已退费", "已付款"} for c in screen.items):
+                    evidence.add("wrong_order_tab")
             self.screen = screen
             snap = Snapshot(self.context, sid, screen.app, identify(screen),
                                    frozenset(evidence), items, screen.size,

@@ -9,7 +9,7 @@ import zipfile
 
 from device.contract import AdapterError, DeviceContext, ErrorCode
 from device.queue import Checkpoint, NavigationQueue, Owner
-from platforms.ios.__main__ import check_order
+from platforms.ios.__main__ import check_order, observe_service
 from platforms.ios.adapter import IOSAdapter
 from platforms.ios.geometry import target_point
 from platforms.ios.host import APP
@@ -105,6 +105,34 @@ class IOSContract(unittest.TestCase):
         self.assertEqual(errors, [ErrorCode.STALE])
         self.assertEqual(changed.page, "detail")
         self.assertNotIn("dom:list", changed.evidence)
+
+    def test_service_refresh_uses_new_ticket_and_distinguishes_native_title(self):
+        queue = Mock()
+        queue.observe.return_value = ("fresh", Mock(page="service", elements=[Mock(role="visual:back")]))
+        queue.observe_webview.side_effect = [
+            AdapterError(ErrorCode.STALE),
+            Mock(evidence={"dom:service", "service_root", "service_title", "frame:0:inner_unavailable"}),
+        ]
+        with patch("platforms.ios.__main__.emit") as emit:
+            observe_service(queue, "old", 1000)
+        self.assertEqual([c.args[0] for c in queue.observe_webview.call_args_list], ["old", "fresh"])
+        result = emit.call_args.kwargs
+        self.assertTrue(result["root"])
+        self.assertFalse(result["title"])
+        self.assertEqual(result["frame"], ["frame:0:inner_unavailable"])
+        queue.execute.assert_not_called()
+
+    def test_service_missing_or_timed_out_is_blocked_but_ambiguity_stops_navigation(self):
+        queue = Mock()
+        for code in (ErrorCode.MISSING, ErrorCode.TIMEOUT):
+            queue.observe_webview.side_effect = AdapterError(code)
+            with patch("platforms.ios.__main__.emit") as emit:
+                observe_service(queue, "current", 1000)
+            self.assertEqual(emit.call_args.kwargs["service_dom"], "blocked")
+        queue.observe_webview.side_effect = AdapterError(ErrorCode.TARGET)
+        with self.assertRaises(AdapterError):
+            observe_service(queue, "current", 1000)
+        queue.execute.assert_not_called()
 
     def test_only_unique_visible_webview_of_expected_page(self):
         doc = dict(visible=True, ready=True, page="list", facts=["cards:4"])
