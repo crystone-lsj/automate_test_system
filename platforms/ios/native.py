@@ -1,0 +1,131 @@
+"""Only this module talks to Tapwright. One runner per physical device."""
+import asyncio
+import os
+import time
+from dataclasses import dataclass
+
+from device.contract import AdapterError, ErrorCode
+from .host import APP, CACHE, WDA
+
+
+@dataclass(frozen=True)
+class Control:
+    ref: str
+    role: str
+    label: str
+    rect: tuple[float, float, float, float]
+    selected: bool
+    enabled: bool
+    covers: tuple = ()
+
+
+@dataclass(frozen=True)
+class Screen:
+    app: str
+    size: tuple[int, int]
+    scale: float
+    items: tuple[Control, ...]
+    alert: bool
+    keyboard: bool
+    insets: tuple[float, float]
+
+
+def actionable(element):
+    if not element.enabled or element.secure:
+        return False
+    if element.role != "tab":
+        return not element.covered_by
+    # Floating iPad tabs overlap adjacent tabs and card edges. Test the
+    # actual centre used by Session.tap, not intersection of bounding boxes.
+    x, y = element.center
+    return not any(left <= x <= left+w and top <= y <= top+h
+                   for left, top, w, h in (bar.rect for bar in element.covered_by))
+
+
+class Tapwright:
+    def __init__(self, serial):
+        os.environ["TAPWRIGHT_HOME"] = str(CACHE / "tapwright")
+        os.environ["TAPWRIGHT_HANDS"] = "runner"
+        from tapwright import store, ui
+        from tapwright.device import Device
+        from tapwright.session import Session
+
+        self.target = ui.Target
+        store.save_state(runner_id=WDA + ".xctrunner")
+        self.loop = asyncio.Runner()
+        self.session = Session(Device(udid=serial, log=lambda *_: None))
+
+    def call(self, coro, timeout=12, *, sending=False):
+        try:
+            return self.loop.run(asyncio.wait_for(coro, timeout))
+        except Exception as exc:
+            if not sending and type(exc).__name__ == "PasscodeNeeded":
+                raise AdapterError(ErrorCode.DENIED, "请在设备上用锁屏密码解锁后重试") from None
+            code = ErrorCode.TIMEOUT if isinstance(exc, TimeoutError) else ErrorCode.OFFLINE
+            raise AdapterError(ErrorCode.UNKNOWN if sending else code, type(exc).__name__) from None
+
+    def start(self):
+        self.call(self.session.ensure(), 80)
+        if self.call(self.session.locked()):
+            raise AdapterError(ErrorCode.DENIED, "请先解锁设备")
+
+    def front(self):
+        return self.call(self.session.foreground_bundle_id())
+
+    def launch(self, app):
+        if self.front() != app:
+            self.call(self.session.launch(app), 25, sending=True)
+            time.sleep(1)
+        if self.front() != app:
+            raise AdapterError(ErrorCode.PAGE, "应用未进入前台")
+
+    def screen(self, app):
+        if self.front() != app:
+            raise AdapterError(ErrorCode.DENIED, "已离开被测应用")
+        snap = self.call(self.session.snapshot(timeout=10), 14)
+        if not snap.app or snap.app[1] != app or snap.tree.truncated:
+            raise AdapterError(ErrorCode.STALE, "前台变化或树不完整")
+        scale = snap.scale or self.call(self.session.read_scale())
+        if not scale:
+            raise AdapterError(ErrorCode.MISSING, "屏幕缩放不可用")
+        items = tuple(Control(e.ref, e.role, e.label, tuple(e.rect), e.selected,
+                              actionable(e),
+                              tuple((b.kind, b.rect) for b in e.covered_by)) for e in snap.tree.items)
+        return Screen(app, tuple(map(round, self.session.screen)), scale, items,
+                      bool(snap.tree.alert), snap.tree.keyboard,
+                      (snap.tree.top_inset or 0, snap.tree.bottom_inset or 0))
+
+    def capture(self):
+        return self.call(self.session.screenshot_png())
+
+    def navigate(self, point):
+        if self.front() != APP:
+            raise AdapterError(ErrorCode.DENIED)
+        self.call(self.session.tap(self.target(x=point[0], y=point[1])), 18, sending=True)
+
+    def scroll_list(self, bounds, direction):
+        if self.front() != APP:
+            raise AdapterError(ErrorCode.DENIED)
+        x, y, span = bounds
+        dy = span * (0.28 if direction == "down" else -0.28)
+        self.call(self.session.scroll(x, y+dy, x, y-dy), 18, sending=True)
+
+    def send(self, action, item, value):
+        if self.front() != APP:
+            raise AdapterError(ErrorCode.DENIED)
+        target = self.target(ref=item.ref)
+        if action == "input":
+            command = self.session.type_text(value, target=target, submit=False)
+        elif action == "scroll":
+            x, y, w, h = item.rect
+            start, end = (0.75, 0.25) if value == "down" else (0.25, 0.75)
+            command = self.session.scroll(x+w/2, y+h*start, x+w/2, y+h*end)
+        else:
+            command = self.session.tap(target)
+        self.call(command, 18, sending=True)
+
+    def close(self):
+        try:
+            self.call(self.session.close(), 12)
+        finally:
+            self.loop.close()

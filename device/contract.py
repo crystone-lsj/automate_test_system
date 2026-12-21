@@ -82,6 +82,7 @@ class Binding:
     role: str
     action: Capability
     expected_parent: str | None = None
+    direction: str | None = None
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from threading import Lock
+import time
 
 from .contract import (ActionReceipt, AdapterError, Binding, Capability,
                        DeviceAdapter, DeviceContext, ErrorCode, Snapshot)
@@ -78,6 +79,19 @@ class NavigationQueue:
         with self._lock:
             self._require_owner(owner)
             return self._observe()
+
+    def observe_webview(self, ticket: Ticket, timeout_ms: int) -> Snapshot:
+        with self._lock:
+            if ticket != self._ticket or self._latest is None:
+                raise AdapterError(ErrorCode.STALE)
+            original = self._latest
+        observed = self._adapter.observe_webview(original, timeout_ms)
+        with self._lock:
+            if (ticket != self._ticket or self._latest is not original or
+                    replace(observed, elements=original.elements, evidence=original.evidence) != original):
+                raise AdapterError(ErrorCode.STALE)
+            self._latest = observed
+            return observed
 
     def reconnect(self, owner: Owner) -> tuple[Ticket, Snapshot]:
         with self._lock:
@@ -154,6 +168,8 @@ class NavigationQueue:
                     receipt = self._adapter.tap(target)
                 elif binding.action == Capability.BACK and binding.expected_parent:
                     receipt = self._adapter.back(target, binding.expected_parent)
+                elif binding.action == Capability.SCROLL and binding.direction in {"up", "down"}:
+                    receipt = self._adapter.scroll(target, binding.direction)
                 else:
                     raise AdapterError(ErrorCode.DENIED)
                 if not receipt.outcome_known or receipt.before_id != ticket.snapshot_id:
@@ -163,7 +179,17 @@ class NavigationQueue:
                 self.events.append(Event(ticket, node_id, "sent", intent, receipt))
                 current, snap = self._observe()
                 if binding.expected_parent and snap.page != binding.expected_parent:
-                    raise AdapterError(ErrorCode.PAGE)
+                    # A push/pop animation can still expose the source page.
+                    # Observe only: the back action has already been sent.
+                    deadline = time.monotonic() + 3
+                    while (snap.foreground == ticket.context.app_id and
+                           snap.page in {binding.page, "unknown"} and time.monotonic() < deadline):
+                        time.sleep(0.2)
+                        current, snap = self._observe()
+                        if snap.page == binding.expected_parent:
+                            break
+                    if snap.page != binding.expected_parent:
+                        raise AdapterError(ErrorCode.PAGE, f"预期 {binding.expected_parent}，实际 {snap.page}")
                 return current, snap
             except AdapterError as exc:
                 if exc.code == ErrorCode.UNKNOWN:
