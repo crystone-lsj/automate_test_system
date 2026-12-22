@@ -1,9 +1,29 @@
+import {setTimeout as sleep} from 'node:timers/promises';
+
 const defaultPageTimeoutMs = 45_000;
 
 export function createPageTiming(clock = () => performance.now()) {
   let paused=0, frozen;
+  let scriptAccepting=true, activeCommands=0;
   const excluded=()=>paused+(frozen===undefined?0:clock()-frozen);
   const now=()=>Date.now()-Math.round(excluded());
+  function beginScriptCommand(){
+    if(!scriptAccepting)throw Object.assign(Error('脚本动作已暂停，设备控制权正在交接'),{code:'SCRIPT_PAUSED'});
+    activeCommands++;
+    let released=false;
+    return ()=>{
+      if(released)return;
+      released=true;
+      activeCommands=Math.max(0,activeCommands-1);
+    };
+  }
+  async function stopScript({timeout=5000}={}){
+    scriptAccepting=false;
+    const end=Date.now()+timeout;
+    while(activeCommands>0 && Date.now()<end)await sleep(5);
+    return {stopped:activeCommands===0,activeCommands};
+  }
+  function resumeScript(){scriptAccepting=true;}
   async function pause(run) {
     if (frozen!==undefined) throw Error('页面计时已暂停');
     frozen=clock();
@@ -78,5 +98,7 @@ export function createPageTiming(clock = () => performance.now()) {
     step = undefined;
   }
 
-  return { now, pause, exclude:run=>frozen===undefined?pause(run):run(), begin, stage, remaining, command, observe, snapshot, clear, stability };
+  return { now, pause, exclude:run=>frozen===undefined?pause(run):run(), begin, stage, remaining, command, observe, snapshot, clear, stability,
+    beginScriptCommand, assertScriptActive:()=>{if(!scriptAccepting)throw Object.assign(Error('脚本动作已暂停，设备控制权正在交接'),{code:'SCRIPT_PAUSED'});},
+    stopScript, resumeScript, scriptState:()=>({accepting:scriptAccepting,activeCommands}) };
 }

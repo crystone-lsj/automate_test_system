@@ -17,6 +17,8 @@ import {directDevice} from '../agent/direct-device.mjs';
 import {caseScript} from '../agent/case-script.mjs';
 import {actionPolicy} from '../agent/action-policy.mjs';
 import {deviceTools,nativeElements} from '../ios-mcp-device.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {createPageTiming} from '../ios-page-timing.mjs';
 
 const control=(label,id=label)=>({id,label,role:'Button',clickable:true});
 test('the live lease may make business changes and tap in-app payment, but excludes credentials',()=>{
@@ -53,6 +55,25 @@ test('successful reads stay local while every failure category can trigger hando
     recovery:()=>({fault:assert.fail,discoverOnSuccess:false,discoverDirect:assert.fail})});
   const read=()=>runtime.request('GET','/source');
   assert.equal(await runtime.request.attempt('ok',read,read),1);assert.equal(reads,1);
+});
+
+test('handoff waits for every script device command to finish before starting Agent control',async()=>{
+  const timing=createPageTiming(),lease=exclusiveDevice();
+  const release=timing.beginScriptCommand();
+  let started=false,activeAtStart;
+  const handoff=directHandoff({lease,timing,enabled:()=>true,context:()=>({caseId:'payment',stepId:'channels'}),
+    scheduler:aiScheduler(),device:{session:()=>1,context:()=> 'WEBVIEW_1',uncertain:()=>false,foreground:async()=>true,info:()=>({}),folder:'/tmp'},
+    shared:{connect:async()=>({direct:async()=>{started=true;return {tokens:0};}})},
+    start:async()=>{activeAtStart=timing.scriptState();return {endpoint:{},progress:()=>({moves:0}),canContinue:()=>false,close:async()=>({actions:[],restored:true})};},
+    record(){},log(){}});
+  const running=handoff.run('fault');
+  await delay(20);
+  assert.equal(started,false,'脚本命令未结束时不应启动 Agent');
+  release();
+  const result=await running;
+  assert.equal(result.scriptStopped,true);
+  assert.deepEqual(activeAtStart,{accepting:false,activeCommands:0});
+  assert.deepEqual(timing.scriptState(),{accepting:true,activeCommands:0});
 });
 test('direct channel allows shopping and order navigation, fences mutations and stops on no progress',async()=>{
   const controls=['订单详情','买课','购买课程','去结算','取消订单','立即付款','确认下单','提交作业','删除'].map(s=>control(s));

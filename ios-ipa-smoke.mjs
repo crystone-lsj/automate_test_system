@@ -157,6 +157,14 @@ async function directWda(route, body, timeout = 4500) {
 }
 async function nativeRequest(route, body) {
   lease.assertOwner();
+  // Native reads are also used by the post-handoff probe. Mutating WDA
+  // commands must go through the script gate so a handoff cannot overlap a
+  // scripted tap or swipe. The source read remains available for the probe
+  // while the script is paused.
+  const tracked = route !== '/source';
+  if (tracked) timing.assertScriptActive?.();
+  const releaseScriptCommand = tracked ? timing.beginScriptCommand?.() : undefined;
+  try {
   if (!wdaSession) {
     wdaSession = (await directWda('/status', null, 1800)).sessionId;
     if (!wdaSession) throw new Error('无法读取本轮 WDA 会话');
@@ -164,6 +172,7 @@ async function nativeRequest(route, body) {
   const read=async()=> (await directWda(`/session/${encodeURIComponent(wdaSession)}${route}`, body, timing.remaining(5500))).value;
   if(route==='/source' && !body && shouldSettle())return stability.native(read,timing.remaining(15000));
   return read();
+  } finally { releaseScriptCommand?.(); }
 }
 
 const lease=exclusiveDevice();
@@ -207,9 +216,13 @@ const navigation=planningDevice({device:borrowedDevice,lease,context:execution.c
   enabled:()=>!!session && (startupPassed || !!startupDirector) && !driverTimedOut && !paymentHandoffUnresolved});
 const xml = value => String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 
-function mobile(command, args = {}, timeout) {
+async function mobile(command, args = {}, timeout) {
   lease.assertOwner();
-  return request('POST', `/session/${session}/execute/sync`, { script: `mobile: ${command}`, args: [args] }, timeout);
+  timing.assertScriptActive?.();
+  const releaseScriptCommand=timing.beginScriptCommand?.();
+  try {
+    return await request('POST', `/session/${session}/execute/sync`, { script: `mobile: ${command}`, args: [args] }, timeout);
+  } finally { releaseScriptCommand?.(); }
 }
 
 function beginPage(title, options) {
@@ -247,7 +260,9 @@ async function pageRequest(method, route, body, timeout = 15_000) {
 }
 async function deviceCommand(method, route, body, timeout = 15_000) {
   lease.assertOwner();
+  timing.assertScriptActive?.();
   const maximum = timing.remaining(timeout);
+  const releaseScriptCommand=timing.beginScriptCommand?.();
   const start = performance.now();
   let label,failed=true;
   if (/^\/element\/[^/]+\/(click|clear|value)$/.test(route)) {
@@ -279,6 +294,7 @@ async function deviceCommand(method, route, body, timeout = 15_000) {
     }
     throw error;
   } finally {
+    releaseScriptCommand?.();
     monitor?.command(method,route,performance.now()-start,failed);
     if (label) {
       const elapsed=performance.now()-start;
@@ -701,7 +717,8 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   const directRecords=[];
   const canHandOff=()=>!!session && execution.current().caseId===testCase.id;
   const direct=sharedAgent && mode!=='script'?directHandoff({
-    shared:sharedAgent,device:borrowedDevice,lease,timing:{exclude:timing.exclude,invalidate:stability.invalidate},
+    shared:sharedAgent,device:borrowedDevice,lease,timing:{exclude:timing.exclude,invalidate:stability.invalidate,
+      stopScript:timing.stopScript,resumeScript:timing.resumeScript},
     context:execution.current,enabled:canHandOff,scheduler,tools,work,
     progress:()=>monitor?.snapshot(execution.ledger())??{
       writes:Object.entries(execution.ledger()).map(([action,status])=>({action,status}))},

@@ -16,6 +16,26 @@ export function directHandoff({shared,device,lease,timing,context,enabled,progre
     const invoke=async()=>{
       const ctx=context();
       lease.assertOwner();
+      let scriptPaused=false;
+      let scriptStopped=false;
+      const resumeScript=()=>{
+        if(scriptPaused){timing.resumeScript?.();scriptPaused=false;}
+      };
+      try{
+      const stopScript=timing.stopScript;
+      if(stopScript){
+        scriptPaused=true;
+        const state=await stopScript({timeout:5000});
+        const observed=timing.scriptState?.();
+        const stopped=(state===true || state?.stopped===true)
+          && (!observed || (observed.activeCommands===0 && observed.accepting===false));
+        if(!stopped){
+          log(`[主 Agent 直控] 脚本动作未完全停止，未取得设备控制权${observed ? `（在途 ${observed.activeCommands}）` : ''}`);
+          return {scriptStopped:false,goalReached:false,restored:false,uncertain:false,actions:[],tools:[],denials:[]};
+        }
+        scriptStopped=true;
+        log('[主 Agent 直控] 脚本动作已停止（在途 0），开始设备接管');
+      }
       if(!enabled())return;
       if(!await device.foreground().catch(()=>false)){
         record({reason,step:ctx.stepId,status:'unavailable',verification:'unavailable',actions:[],calls:0,tokens:null,ms:0,
@@ -89,8 +109,9 @@ export function directHandoff({shared,device,lease,timing,context,enabled,progre
         if(service){try{trace=await service.close();}catch{device.timeout();}}
         timing.invalidate?.();running=false;
         if(verified && trace)trace.goalReached=true;
+        if(trace)trace.scriptStopped=scriptStopped;
         const sum=key=>turns.length && turns.every(t=>Number.isSafeInteger(t?.[key]))?turns.reduce((n,t)=>n+t[key],0):undefined;
-        record({reason,step:ctx.stepId,nextOperation:operation,followingStep,...trace,inputTokens:sum('inputTokens'),outputTokens:sum('outputTokens'),ms:Date.now()-since,calls:turns.length,tokens:sum('tokens')??null,
+        record({reason,step:ctx.stepId,scriptStopped,nextOperation:operation,followingStep,...trace,inputTokens:sum('inputTokens'),outputTokens:sum('outputTokens'),ms:Date.now()-since,calls:turns.length,tokens:sum('tokens')??null,
           explanation:clean(turns.at(-1)?.explanation).slice(0,1000),verification:probe?'script':'unavailable',
           status:trace?.goalReached?'verified':error?'interrupted':!probe?'unverified':trace?.restored?'returned':'inspected'});
         log(`[主 Agent 直控] ${!service?'未取得控制权':!trace?'归还失败':'已归还'} · ${trace?.actions.length??0} 次操作`);
@@ -99,6 +120,7 @@ export function directHandoff({shared,device,lease,timing,context,enabled,progre
       if(trace?.uncertain)throw Object.assign(Error('设备状态不确定，停止接管'),{code:'RESTORE_FAILED'});
       if(error && !trace?.actions.length)log('[主 Agent 直控] 本次接管未完成，未重发设备操作');
       return trace;
+      } finally { resumeScript(); }
     };
     return owned?invoke():timing.exclude(()=>lease.borrow(invoke));
   }
