@@ -42,6 +42,60 @@ def read(path):
     return data
 
 
+def validate_migration(root, manifest):
+    """Require the M5 migration ledger to match the executable YAML catalog."""
+    path = root / "migration.yaml"
+    require(path.is_file(), "缺少 M5 迁移台账 migration.yaml")
+    plan = read(path)
+    fields(plan, "baseline target platform_defaults exploration gaps suites".split())
+    require(plan["target"] == "flows/{suite}/{id}.yaml", "M5 目标路径模板错误")
+    defaults = plan["platform_defaults"]
+    require(isinstance(defaults, dict) and set(defaults) == {"ios", "android"}
+            and all(isinstance(value, str) and value for value in defaults.values()),
+            "M5 平台迁移状态不完整")
+    require(isinstance(plan["baseline"], dict) and plan["baseline"], "M5 基线记录缺失")
+    require(isinstance(plan["exploration"], list) and isinstance(plan["gaps"], list),
+            "M5 探索或缺口清单格式错误")
+    require(set(plan["suites"]) == set(manifest["suites"]), "M5 套件台账与 suites.yaml 不一致")
+
+    published = set()
+    for suite, row in plan["suites"].items():
+        fields(row, ["source", "cases"], ["data", "expect", "effects", "checkout_only"])
+        require(isinstance(row["source"], str) and row["source"], f"{suite}: M5 来源缺失")
+        case_rows = row["cases"]
+        require(isinstance(case_rows, list) and case_rows, f"{suite}: M5 用例清单为空")
+        ids = []
+        for case in case_rows:
+            fields(case, ["id", "batch", "data", "expect", "effects"], ["ios", "checkout"])
+            cid = case["id"]
+            require(isinstance(cid, str) and re.fullmatch(r"[a-z][a-z0-9_.-]*", cid),
+                    f"{suite}: M5 用例 ID 无效")
+            require(isinstance(case["batch"], str) and case["batch"] in {"A", "B", "C", "D"},
+                    f"{cid}: M5 批次无效")
+            require(all(isinstance(case[key], str) and case[key]
+                        for key in ("data", "expect", "effects")),
+                    f"{cid}: M5 数据、验收或副作用说明缺失")
+            ids.append(cid)
+        require(len(ids) == len(set(ids)), f"{suite}: M5 用例 ID 重复")
+        require(ids == manifest["suites"].get(suite), f"{suite}: M5 台账顺序或用例集合不一致")
+        published.update(ids)
+        for cid in ids:
+            flow = root / "flows" / suite / f"{cid}.yaml"
+            require(flow.is_file(), f"{cid}: M5 目标 YAML 缺失")
+
+    for item in plan["exploration"]:
+        fields(item, ["id", "target", "data", "expect", "effects"])
+        require(isinstance(item["id"], str) and item["id"] not in published,
+                "M5 探索任务不能覆盖正式用例")
+        target = (root / item["target"]).resolve()
+        require(target.is_relative_to(root.resolve()) and str(target).endswith(".yaml"),
+                f"{item['id']}: M5 探索目标路径无效")
+    for item in plan["gaps"]:
+        fields(item, ["source", "status"])
+        require(all(isinstance(item[key], str) and item[key] for key in ("source", "status")),
+                "M5 缺口记录不完整")
+
+
 def fields(row, required, optional=()):
     require(isinstance(row, dict) and set(required) <= row.keys() <= set(required) | set(optional),
             f"缺少必要字段或有未知字段，必需: {', '.join(required)}")
@@ -242,6 +296,7 @@ def load(root, platform, policies):
     fields(manifest, ["schema", "suites"])
     require(type(manifest["schema"]) is int and manifest["schema"] == 1
             and isinstance(manifest["suites"], dict), "不支持的用例 schema")
+    validate_migration(root, manifest)
     require(platform in policies, f"未注册平台: {platform}")
     app, roles = policies[platform]
     data = read(root / "bindings" / platform / "navigation.yaml")

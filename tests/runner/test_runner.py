@@ -136,13 +136,25 @@ class RunnerTest(unittest.TestCase):
         import shutil
         for folder in ("flows", "bindings"):
             shutil.copytree(ROOT / folder, self.base / folder)
-        shutil.copy(ROOT / "suites.yaml", self.base)
+        for name in ("suites.yaml", "migration.yaml"):
+            shutil.copy(ROOT / name, self.base)
         shutil.copy(ROOT / "README.md", self.base)
         for source in (ROOT / "requirements").glob("*/test-plan.md"):
             target = self.base / source.relative_to(ROOT)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(source,target)
         load(self.base, "ios", {"ios": POLICY})
+        migration = self.base / "migration.yaml"
+        original_migration = migration.read_text()
+        for old, new in [
+                ("- {id: ios-startup", "- {id: missing-startup"),
+                ("target: \"flows/{suite}/{id}.yaml\"", "target: \"legacy/{suite}/{id}.yaml\""),
+                ("platform_defaults: {ios: pending_migration, android: pending_review}",
+                 "platform_defaults: {ios: pending_migration}")]:
+            migration.write_text(original_migration.replace(old, new, 1))
+            with self.subTest(new=new), self.assertRaises(Invalid):
+                load(self.base, "ios", {"ios": POLICY})
+        migration.write_text(original_migration)
         service = next(self.base.glob("flows/*/science-diagnosis-service.yaml"))
         bindings = self.base / "bindings/ios/navigation.yaml"
         for path, old, new in [
