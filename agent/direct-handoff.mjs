@@ -64,7 +64,7 @@ export function directHandoff({shared,device,lease,timing,context,enabled,progre
         const plan={reason,goal,case:ctx.caseId,step:ctx.stepId,page:ctx.pageId,phase:ctx.phase,intent:ctx.intent,
           expected:ctx.expectedState,previousPage:ctx.previousPage,recentSteps:ctx.history,
           nextOperation:operation,followingStep,completed,writes,caseScript:script(),...detail};
-        const task=JSON.stringify(plan)+' 你已接管本次异常的真机。先观察，再按完整用例脚本及当前进度探索、恢复页面。每次操作后重新读取页面。原脚本会独立检查目标；未确认前不要宣称通过。注意已有写入状态，避免重复产生订单或提交。可点击被测 App 内的支付入口和确认按钮；进入第三方支付 App 后立即停止，不执行真实扣款。登录凭据由宿主管理。';
+        const task=JSON.stringify(plan)+' 你已接管本次异常的真机。先观察，再按完整用例脚本及当前进度探索、恢复页面。页面首屏没有目标时，先判断内容是否仍可向下滚动，使用 scroll_page 逐段向下探索并在每次滚动后重新读取页面，不要把“当前首屏未显示”当成“页面没有入口”。每次操作后重新读取页面。原脚本会独立检查目标；未确认前不要宣称通过。注意已有写入状态，避免重复产生订单或提交。可点击被测 App 内的支付入口和确认按钮；进入第三方支付 App 后立即停止，不执行真实扣款。登录凭据由宿主管理。';
         await decide(task);
         if(recheck && !verified)await recheck(false);
         // Keep the physical lease across model turns. A read-only turn may
