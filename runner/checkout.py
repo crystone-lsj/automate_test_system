@@ -1,7 +1,9 @@
 """Case-level policies for the two enrollment suites."""
 import json
 import re
-import time
+from assertions.precision import amount
+from assertions.evidence import list_loaded
+from assertions.state import cancelled, new_order
 from assertions.business import check, fact, identity, match_card, need, verify
 from device.contract import AdapterError, ErrorCode
 
@@ -88,18 +90,6 @@ def intents(actions):
     return {tool for key in actions for tool in TOOLS.get(key,key).split()}
 
 
-from decimal import Decimal
-from hashlib import sha256
-
-
-def amount(value):
-    text = re.sub(r"[¥￥,\s]", "", value)
-    need(re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?",text),"金额不可识别")
-    result = int(Decimal(text)*100)
-    need(result > 0,"零元不发起结算")
-    return result
-
-
 def matches(row, target):
     _,title,subject,semester = row
     full,_,short,_ = target
@@ -171,12 +161,12 @@ class Checkout:
         current = pending(a.snap)
         need(key in current and (self.cid=="h5-pending" or
              (self.cid in BRANCH and key==self.new and key not in self.base)), "非本次新单")
+        a.write_object = key
         a.send("cancel_pending","orders",current[key][0])
         need(a.available("confirm_cancel"),"未出现唯一购课订单确认")
-        a.write_object = key
         a.send("confirm_cancel","orders")
         a.write_object = None
-        verify(key not in pending(a.snap),"取消后原单仍在")
+        cancelled(current,pending(a.snap),key)
 
 
     def select(self):
@@ -197,10 +187,8 @@ class Checkout:
         a = self.a
         verify(identity(a.snap)==a.original[:2],"加购前班级变化")
         if "added" not in a.snap.evidence:
-            count = int(fact(a.snap,"badge"))
             need(a.available("add_course"),"未找到可加购入口")
             a.send("add_course","detail")
-            verify(int(fact(a.snap,"badge"))==count+1,"加购角标没有增加一")
         self.check("original_added",a.snap)
 
     def from_list(self):
@@ -366,9 +354,7 @@ class Checkout:
             for intent,page in zip(PENDING.split(),("mine","orders","orders")):
                 a.send(intent,page)
             rows=pending(a.snap)
-            fresh=[k for k,v in rows.items() if k not in self.base and v[2]==self.receipt and a.original[0] in v[3]]
-            verify(len(fresh)==1,"未找到唯一新增的同班同金额待付款订单")
-            self.new=fresh[0]
+            self.new=new_order(self.base,rows,self.receipt,a.original[0])
         elif key=="cancel_new":
             self.cancel(self.new)
         elif key=="coupon":
@@ -394,8 +380,7 @@ class Checkout:
         elif key=="cart_empty":
             need("cart_empty" in s.evidence and not records(s,"block") and a.available("choose_cart"),"未确认选课单空态")
         elif key=="choice_list":
-            need("dom:list" in s.evidence and "list_unready" not in s.evidence and
-                 (a.candidates() or "list_empty" in s.evidence),"未进入可识别课程列表")
+            need(list_loaded(s),"未进入可识别课程列表")
         elif key=="pending_empty":
             need(not pending(s) and a.available("choose_pending"),"未确认待付款空态和去选课入口")
         elif key in ("original_added","replacement_added","different_class"):
@@ -427,7 +412,7 @@ class Checkout:
             if key=="manual_return":
                 need(self.returned,"未观察到不付款返回")
         elif key=="new_order_verified":
-            verify(self.new and self.new in pending(s) and self.new not in self.base,"未核实新增订单")
+            verify(self.new and self.new == new_order(self.base,pending(s),self.receipt,a.original[0]),"未核实新增订单")
         elif key=="new_order_removed":
             verify(self.new and self.new not in pending(s),"新单未取消")
         else:

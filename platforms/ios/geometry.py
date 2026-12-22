@@ -43,12 +43,26 @@ def service_title(screen):
 
 def service_back(snapshot, screen, png):
     """Recognize a single left chevron in the title's row, in either orientation."""
+    if snapshot.page != "service":
+        raise AdapterError(ErrorCode.PAGE)
+    return chevron(snapshot, service_title(screen), png)
+
+
+def course_back(snapshot, png):
+    width,height = snapshot.viewport
+    titles = [e for e in snapshot.elements if e.rect and e.kind in {"text","header"}
+              and e.rect[1] < height*.16 and abs(e.rect[0]+e.rect[2]/2-width/2) < width*.15
+              and (snapshot.page=="list" or snapshot.page=="detail" and e.label=="班级详情")]
+    if len(titles)!=1 or {"diagnosis_dialog","keyboard","login_required"} & snapshot.evidence:
+        raise AdapterError(ErrorCode.TARGET)
+    return chevron(snapshot,titles[0].rect,png)
+
+
+def chevron(snapshot, title, png):
     from io import BytesIO
     from PIL import Image
 
-    if snapshot.page != "service":
-        raise AdapterError(ErrorCode.PAGE)
-    x, y, _, h = service_title(screen)
+    x,y,_,h = title
     im = Image.open(BytesIO(png)).convert("L")
     k = snapshot.scale
     left, top = 0, round(y*k)
@@ -59,7 +73,7 @@ def service_back(snapshot, screen, png):
         raise AdapterError(ErrorCode.TARGET, "无返回图标")
     x0, y0, x1, y1 = box
     w, ht = x1-x0, y1-y0
-    if not (0.4 < w/ht < 0.85 and 0.4*h*k < ht < h*k):
+    if not (0.4 < w/ht < 0.85 and (.4 if snapshot.page=="service" else .32)*h*k < ht < h*k):
         raise AdapterError(ErrorCode.TARGET, "导航栏图标不唯一")
     centers = []
     for row in range(y0, y1):

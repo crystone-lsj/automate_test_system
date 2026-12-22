@@ -138,9 +138,10 @@ class RunnerTest(unittest.TestCase):
             shutil.copytree(ROOT / folder, self.base / folder)
         shutil.copy(ROOT / "suites.yaml", self.base)
         shutil.copy(ROOT / "README.md", self.base)
-        source = Path("requirements/parent-payment-checkout-branches/test-plan.md")
-        (self.base / source).parent.mkdir(parents=True)
-        shutil.copy(ROOT / source, self.base / source)
+        for source in (ROOT / "requirements").glob("*/test-plan.md"):
+            target = self.base / source.relative_to(ROOT)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source,target)
         load(self.base, "ios", {"ios": POLICY})
         service = next(self.base.glob("flows/*/science-diagnosis-service.yaml"))
         bindings = self.base / "bindings/ios/navigation.yaml"

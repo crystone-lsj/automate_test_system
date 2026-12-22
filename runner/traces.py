@@ -32,8 +32,10 @@ def signature(snap):
     # Never persist positions, chat, AX ids or the class selected on a previous run.
     facts = {"service_title", "service_input", "dialog_absent", "my_orders", "keyboard",
              "dom:detail", "dom:list", "login_required", "wrong_order_tab"}
+    # A chat title and input can settle before the local back chevron. The
+    # back action still has to resolve its own unique, freshly checked target.
     roles = {"web:dialog_service", "web:dialog_consult", "notice:close", "web:notice_close",
-             "web:diagnose", "visual:back"}
+             "web:diagnose"}
     return [snap.page, sorted(facts & snap.evidence),
             sorted({e.role for e in snap.elements if e.actionable} & roles)]
 
@@ -46,7 +48,7 @@ def require(ok, reason):
 class Trace:
     def __init__(self, root, plan, ctx, replay, events):
         self.root, self.replay, self.events = root, replay, events
-        self.scope = {"schema": 2, "platform": ctx.platform, "app": ctx.app_id,
+        self.scope = {"schema": 3, "platform": ctx.platform, "app": ctx.app_id,
                       "build": ctx.build, "device": ctx.device_key,
                       "cases": [[f.id, f.revision, f.binding_revision]
                                 for f in plan]}
@@ -100,11 +102,23 @@ class Trace:
             require(self.saved is None, "禁止回放写入")
             self.safe = False
         snap = attempt.snap
-        label = "live:" + live.selector if live else binding.role
+        if live:
+            # The host independently classified the touch. Never persist text,
+            # pixels or private identifiers, nor promote any possible write.
+            from .privacy import protected
+            if protected(snap) or live.tool == "input":
+                self.safe = False
+            row = dict(case=attempt.flow.id, node=attempt.node, intent=intent, before=signature(snap),
+                       repair=attempt.intent, phase="after" if attempt.sent else "before",
+                       primary=live.primary, gesture=live.record())
+            if self.saved is not None:
+                require(all(self.peek().get(k)==v for k,v in row.items()), "探索路径已变化")
+            return row
+        label = binding.role
         role = label.replace("{index}", str(index))
         # The host resolves the live card against current fixture data. FusionTest
         # sees the logical selector, never a prior rank or device handle.
-        elements = [UIElement(i, snap.page, label if (e is live.element if live else e.role == role) else e.role)
+        elements = [UIElement(i, snap.page, label if e.role == role else e.role)
                     for i, e in enumerate(snap.elements)
                     if e.actionable and e.snapshot_id == snap.snapshot_id]
         matches = [item for item in elements if item.label == label]
@@ -113,12 +127,6 @@ class Trace:
         action = Action(binding.action.value, matches[0].index, label)
         row = dict(case=attempt.flow.id, node=attempt.node, intent=intent, before=signature(snap),
                    action=asdict(record_action(action, elements)))
-        if live:
-            row["selector"] = live.selector
-            row["primary"] = live.primary
-        if repair:
-            row["repair"] = attempt.intent
-            row["phase"] = "after" if attempt.sent else "before"
         if self.saved is not None:
             expected = self.peek()
             require(all(expected.get(k) == v for k, v in row.items()), "步骤或动作前页面不符")

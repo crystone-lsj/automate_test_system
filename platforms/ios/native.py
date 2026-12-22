@@ -120,6 +120,35 @@ class Tapwright:
             raise AdapterError(ErrorCode.DENIED)
         self.call(self.session.tap(self.target(x=point[0], y=point[1])), 18, sending=True)
 
+    def gesture(self, command):
+        tool, p = command.tool, command.points
+        if tool == "back":
+            back = self.call(self.session.back_point())
+            if not back.point or back.hosted:
+                raise AdapterError(ErrorCode.TARGET, "未识别系统返回键，可根据截图定位返回入口")
+            p = back.point
+        if self.front() != APP:
+            raise AdapterError(ErrorCode.DENIED)
+        if tool == "swipe":
+            operation = self.session.swipe(*p, duration_ms=command.duration_ms)
+        elif tool == "hide_keyboard":
+            operation = self.session.dismiss_keyboard()
+        elif tool == "input":
+            operation = self.session.type_text(command.text, target=self.target(x=p[0], y=p[1]),
+                                               submit=False)
+        else:
+            target = self.target(x=p[0], y=p[1])
+            operation = (self.session.tap(target, hold_ms=command.duration_ms)
+                         if tool == "long_press" else self.session.tap(target))
+        self.call(operation, 18, sending=True)
+        if tool == "double_tap":
+            try:
+                if self.front() != APP:
+                    raise AdapterError(ErrorCode.UNKNOWN)
+                self.call(self.session.tap(target), 18, sending=True)
+            except AdapterError:
+                raise AdapterError(ErrorCode.UNKNOWN, "双击部分发送") from None
+
     def scroll_list(self, bounds, direction):
         if self.front() != APP:
             raise AdapterError(ErrorCode.DENIED)

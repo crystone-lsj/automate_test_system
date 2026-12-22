@@ -101,6 +101,7 @@
       }
       if (requests.length === 1) anchor("diagnose", requests[0]);
     } else if (dialogs.length === 1 && dialogs[0].innerText.includes("诊断")) {
+      facts.push("diagnosis_dialog");
       const cancel = [...dialogs[0].querySelectorAll("button,[role=button]")].filter(e =>
         visible(e) && /^(取消|放弃诊断)$/.test(text(e)));
       if (cancel.length === 1) anchor("abandon", cancel[0]);
@@ -120,6 +121,8 @@
     if (/\/afterClass\/(required|optional)(\/|$)/i.test(path)) {
       page = /\/required/i.test(path) ? "practice" : "topic";
       record("assignment", [params.get("classId"),params.get("lessonId")]);
+      const lesson = text(one(".lesson-title,.course-title,.pad-required__lesson-title"));
+      if (lesson) facts.push("assignment_title:"+lesson);
       const exercise = e => text(e).match(/温故知新|课堂落实|自我巩固/)?.[0];
       const active = exercise(one(".pad-required__tab.is-active,.result-tabs .active"));
       if (active) facts.push("active:" + active);
@@ -148,6 +151,17 @@
       shown(".accessory-group__row").forEach((e,i)=>{
         const parent = e.closest(".lesson-item");
         const button = one(".accessory-group__button",e);
+        const link = button?.closest("a[href]") || one("a[href]",e);
+        const query = link ? new URL(link.href, location.href).searchParams : null;
+        // Only project the two business keys, never the URL or component state.
+        let classId = query?.get("classId") || parent?.dataset.classId || params.get("classId");
+        let lessonId = query?.get("lessonId") || parent?.dataset.lessonId;
+        for (let vm = e.__vueParentComponent; vm && !lessonId; vm = vm.parent) {
+          const props = vm.props || {};
+          lessonId = props.lessonId || props.lesson?.lessonId || props.lessonInfo?.lessonId;
+          classId ||= props.classId || props.lesson?.classId;
+        }
+        record("work_identity",[i,classId ? String(classId) : null,lessonId ? String(lessonId) : null]);
         record("work",[i,text(one(".accessory-group__title",e.closest(".accessory-group"))),
           text(one(".accessory-group__label",e)),text(button),
           parent && text(one(".lesson-title,.course-title",parent))]);
@@ -207,14 +221,24 @@
     facts.push("active_method:"+text(one(".order-pay-method--active strong",root)));
     const total = text(one(".order-summary__total-money,.order-summary__benefit-payable .order-money", root));
     if (total) facts.push("total:" + total);
-    root.querySelectorAll(".order-course-card__title-row strong").forEach((e,i) =>
-      facts.push("course:" + i + ":" + text(e)));
+    root.querySelectorAll(".order-course-card__title-row strong").forEach((e,i) => {
+      facts.push("course:" + i + ":" + text(e));
+      const card = e.closest(".order-course-card");
+      if (!card || !text(e)) return;
+      const subject = text(one(".subject-tag,.order-course-card__subject",card));
+      const terms = [...new Set([...card.innerText.matchAll(/秋季|春季|寒假|暑假|暑期/g)].map(m=>m[0]))];
+      facts.push("enrollment:" + JSON.stringify([text(e),subject,terms]));
+    });
     const methods = one(".order-pay-methods", root);
     if (methods && methods.getAttribute("aria-busy") !== "true" && !one(".order-pay-methods__error", root))
       facts.push("methods_ready");
     const buttons = [...root.querySelectorAll("button.order-pay-method")];
     facts.push("method_count:" + buttons.length);
-    buttons.forEach((e,i)=>anchor("method_"+i,e));
+    buttons.forEach((e,i)=>{
+      anchor("method_"+i,e);
+      facts.push("channel:"+JSON.stringify([i,text(one("strong",e)),
+        !e.matches(':disabled,[aria-disabled="true"]') && visible(e)]));
+    });
     buttons.forEach(e =>
       facts.push("method:" + text(one("strong",e)) + ":" + !e.matches(':disabled,[aria-disabled="true"]')));
   } else if (one(".qiyu-service") || /在线客服|客服中心|七鱼/.test(document.title) ||

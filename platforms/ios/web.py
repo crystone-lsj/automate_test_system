@@ -28,6 +28,8 @@ def inspect_web(serial, app, page, timeout_ms, *, stall_reply=False):
         if stall_reply and not reply["sent"]:
             raise AdapterError(ErrorCode.MISSING, "超时前未发出 H5 查询: " + reply["stage"])
         raise AdapterError(ErrorCode.TIMEOUT, "Web Inspector: " + reply["stage"])
+    if page == "__inventory__":
+        return reply["documents"]
     return evidence(reply["documents"], page)
 
 
@@ -43,7 +45,7 @@ def evidence(documents, page):
     if len(visible) != 1:
         raise AdapterError(ErrorCode.TARGET, "多个可见 WKWebView")
     doc = visible[0]
-    if page == "unknown" and doc["page"] in {"list", "cart", "learning", "courses", "lessons", "practice", "topic"}:
+    if page == "unknown" and doc["page"] in {"list", "detail", "service", "order", "cart", "learning", "courses", "lessons", "practice", "topic"}:
         page = doc["page"]
     if doc["page"] != page:
         raise AdapterError(ErrorCode.PAGE, "DOM 与原生页面不一致")
@@ -77,6 +79,9 @@ async def collect(serial, bundle, expected, stall_reply, state):
                 app, page = pair.application, pair.page
                 if app.bundle != bundle or not app.active or page.type_ not in {
                         WirTypes.PAGE, WirTypes.WEB, WirTypes.WEB_PAGE}:
+                    continue
+                if expected == "__inventory__":
+                    docs.append({"type":str(page.type_), "attached":bool(page.web_connection_id)})
                     continue
                 if expected == "service" and "详情" in (page.web_title or ""):
                     continue  # The suspended class detail cannot answer WebKit queries.

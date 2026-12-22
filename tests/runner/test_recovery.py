@@ -24,7 +24,13 @@ class Planner:
 
     def choose(self, context, timeout):
         self.contexts.append(context)
-        return context["actions"][0], 42
+        assert "actions" not in context and "controls" not in context
+        # Emulate the model using the raw fallback tree, never a ranked list.
+        for e in context["business"].get("elements",[]):
+            if e["kind"] in {"notice:close","orders:all","web:diagnose",
+                             "web:dialog_service","web:dialog_consult"}:
+                return {"tool":"tap_element","ref":e["ref"]},42
+        return {"tool":"stop"},42
 
 
 class Drift(Journey):
@@ -223,4 +229,139 @@ class RecoveryTest(unittest.TestCase):
         device = TitleOnly()
         self.assertEqual(self.journey(device), "BLOCKED")
         self.assertEqual(device.commands[-1], "web:dialog_service")
-        self.assertFalse(self.planner.contexts)
+        self.assertEqual(self.planner.contexts[-1]["business"]["verification"]["state"], "missing")
+
+    def test_orders_visual_swipe_and_tap_relocate_in_new_process(self):
+        from io import BytesIO
+        from PIL import Image
+        from runner.privacy import frame
+
+        class Orders(Journey):
+            def __init__(self, offset):
+                super().__init__()
+                self.offset, self.visible = offset, False
+
+            def observe(self):
+                snap = super().observe()
+                if self.page == "mine":
+                    elements = tuple(replace(e,label="我的订单",rect=(self.offset,380,90,84))
+                                     if e.role=="orders:all" else e for e in snap.elements
+                                     if self.visible or e.role!="orders:all")
+                    return replace(snap,elements=elements)
+                return snap
+
+            def screenshot(self,snap):
+                buf = BytesIO()
+                Image.new("RGB",(1170,2532),"white" if self.visible else "gray").save(buf,"PNG")
+                return buf.getvalue()
+
+            def gesture(self, cmd):
+                if cmd.tool == "swipe":
+                    self.visible = True
+                    return self._send(replace(self.observe().elements[0],snapshot_id=cmd.snapshot_id),"mine")
+                assert self.visible and self.offset < cmd.points[0] < self.offset+90
+                assert 380 < cmd.points[1] < 464
+                return self._send(Element(cmd.snapshot_id,"orders","orders:all",True),"orders")
+
+        self.plan = self.plan[:2]
+        requests = iter([{"tool":"swipe","points":[500,820,500,340]},
+                         {"tool":"tap","points":[500,500]}])
+
+        def choose(context, timeout):
+            self.assertNotIn("actions",context)
+            self.assertNotIn("controls",context)
+            self.assertNotIn("elements",context["business"])
+            self.assertTrue(context["image"])
+            if context["recent"]:
+                self.assertTrue(context["recent"][-1]["changed"])
+            return next(requests),1
+
+        with patch("runner.recovery.frame",frame), patch.object(self.planner,"choose",side_effect=choose):
+            self.assertEqual(self.journey(Orders(150),explore=["open-orders:orders"]),"PASS")
+            token = self.events[-1]["digest"]
+            with patch("runner.traces.os.getpid",return_value=-1):
+                self.assertEqual(self.journey(Orders(230),token),"PASS")
+
+    def test_private_address_never_requests_screenshot(self):
+        class Address(Journey):
+            def observe(self):
+                snap = super().observe()
+                return replace(snap, page="address_form", elements=(
+                    Element(snap.snapshot_id,"field","input",True,"测试收货人","input"),))
+
+            def screenshot(self,snap):
+                raise AssertionError("地址页不应调用截图")
+
+        self.assertEqual(self.journey(Address()),"BLOCKED")
+        context = self.planner.contexts[-1]
+        self.assertTrue(context["masked"])
+        self.assertNotIn("image",context)
+        self.assertNotIn("测试收货人",json.dumps(context,ensure_ascii=False))
+
+    def test_screenshot_failure_falls_back_to_current_controls(self):
+        from device.contract import AdapterError, ErrorCode
+        device = Drift(notice=True)
+        with patch.object(device,"screenshot",side_effect=AdapterError(ErrorCode.TIMEOUT)):
+            self.assertEqual(self.journey(device),"PASS")
+        context = self.planner.contexts[0]
+        self.assertNotIn("image",context)
+        self.assertIn("elements",context["business"])
+        self.assertNotIn("actions",context)
+
+    def test_hw04_recheck_before_binding_requires_origin_and_matching_lesson(self):
+        flow = load(ROOT,"ios",{"ios":POLICY})["hw-04"]
+        d = Journey()
+        a = Attempt(flow,d,d.context,"run",None,self.log)
+        a.snap = replace(d.observe(),page="lessons",evidence=frozenset({
+            "homework_course:一年级寒假C+", 'work:[0,"巩固练习","温故知新","去提交","第一讲"]',
+            'work_identity:[0,"C","L1"]'}))
+        a.begin_node(next(n for n in flow.nodes if n["id"]=="required_task"))
+        a.sent = True
+        b = a.business
+        b.exercise,b.lesson = "温故知新","第一讲"
+        b.source_ids = ("C","L1")
+        a.snap = replace(a.snap,page="practice",elements=(
+            Element(a.snap.snapshot_id,"capture","web:capture",True),),
+            evidence=frozenset({"pending:温故知新"}))
+        self.assertEqual(a.assess(a.snap)["state"],"missing")
+        a.snap = replace(a.snap,evidence=a.snap.evidence | {'assignment:["C","L2"]'})
+        self.assertEqual(a.assess(a.snap)["state"],"mismatch")
+        self.assertIsNone(b.bound)
+        self.assertFalse(a.failed)
+        a.snap = replace(a.snap,evidence=frozenset({"pending:温故知新",'assignment:["C","L1"]'}))
+        self.assertTrue(a.ready(a.snap))
+        b.source_ids = (None,None)
+        self.assertFalse(a.ready(a.snap))
+        b.source_clicked = True
+        self.assertTrue(a.ready(a.snap))
+
+    def test_visually_open_orders_without_any_registered_control(self):
+        from io import BytesIO
+        from PIL import Image
+        from policy.ledger import Ledger
+        from runner.privacy import frame
+
+        class NoOrdersRef(Journey):
+            def observe(self):
+                snap = super().observe()
+                if self.page == "mine":
+                    return replace(snap,elements=tuple(e for e in snap.elements if e.role!="orders:all"))
+                return snap
+
+            def gesture(self, cmd):
+                self.point = cmd.points
+                return self._send(Element(cmd.snapshot_id,"","orders",True),"orders")
+
+        d = NoOrdersRef()
+        flow = self.plan[1]
+        image = BytesIO()
+        Image.new("RGB",(1170,2532),"white").save(image,"PNG")
+        ledger = Ledger(self.base/"orders.sqlite")
+        self.addCleanup(ledger.close)
+        trace = Trace(self.base,[flow],d.context,None,self.log)
+        session = Session(trace,self.planner)
+        with patch("runner.recovery.frame",frame), patch.object(d,"screenshot",return_value=image.getvalue()), \
+                patch.object(self.planner,"choose",return_value=({"tool":"tap","points":[500,500]},1)):
+            self.assertEqual(Attempt(flow,d,d.context,"run",ledger,self.log,session=session).run(),"PASS")
+        self.assertEqual(d.point,(195,422))
+        self.assertFalse(trace.safe,"无可信锚点的点击不能盲目晋级")

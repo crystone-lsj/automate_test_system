@@ -2,6 +2,7 @@
 from dataclasses import replace
 from importlib.metadata import version, PackageNotFoundError
 import re
+import math
 import json
 from threading import RLock
 import time
@@ -11,7 +12,8 @@ from device.contract import (ActionReceipt, AdapterError, Capability, DeviceCont
                              Element, ErrorCode, Snapshot)
 from .host import APP, WDA, DeviceLease, discover, installed
 from .native import Tapwright
-from .geometry import service_back, service_title, target_point
+from .course import highlighted_mode, project
+from .geometry import course_back, service_back, service_title, target_point
 
 
 def identify(screen):
@@ -260,7 +262,14 @@ class IOSAdapter:
                 self.lease = self.context = self.latest = self.serial = None
                 self.launched = False
 
-    def observe(self):
+    def observe_transition(self):
+        return self.observe(visual=True, transition=True)
+
+    def observe_agent(self):
+        # Unknown screens are navigable by sight. WebKit is an optional query.
+        return self.observe(visual=True)
+
+    def observe(self, *, visual=False, transition=False):
         with self.lock:
             self.latest = None
             self.points.clear()
@@ -322,13 +331,30 @@ class IOSAdapter:
                                    frozenset(evidence), items, screen.size,
                                    "portrait" if height >= width else "landscape",
                                    screen.scale, time.time_ns() // 1_000_000)
-            if snap.page == "service":
+            snap = project(snap)
+            if not transition and snap.page in {"list","detail"} and not screen.alert and not screen.keyboard:
+                try:
+                    png = self.native.capture()
+                    if not visual and page == "list":
+                        mode = highlighted_mode(snap,png)
+                        if mode:
+                            snap = replace(snap,evidence=snap.evidence | {mode,"visual_mode"})
+                    point = course_back(snap,png)
+                except AdapterError as exc:
+                    if exc.code not in {ErrorCode.TARGET,ErrorCode.MISSING,ErrorCode.TIMEOUT,ErrorCode.STALE}:
+                        raise
+                else:
+                    back = Element(sid,"course:back","web:back",True,"返回","button",
+                                   (*point,1,1),"visual","header")
+                    self.points[back] = point
+                    snap = replace(snap,elements=snap.elements+(back,))
+            if not transition and snap.page == "service":
                 try:
                     service_title(screen)
                     snap = replace(snap, evidence=snap.evidence | {"service_title", "service_input"})
                     point = service_back(snap, screen, self.native.capture())
                 except AdapterError as exc:
-                    if exc.code != ErrorCode.TARGET:
+                    if exc.code not in {ErrorCode.TARGET, ErrorCode.MISSING, ErrorCode.TIMEOUT}:
                         raise
                 else:
                     back = Element(sid, "visual:back", "visual:back", True, "返回", "button",
@@ -337,7 +363,7 @@ class IOSAdapter:
                     snap = replace(snap, elements=items + (back,))
             self.latest = snap
             serial = self.serial
-        if snap.page != "unknown" or "login_required" in evidence:
+        if visual or snap.page != "unknown" or "login_required" in evidence:
             return snap
         # Some H5 lists have no native title. The inspector must not block WDA.
         from .web import inspect_web
@@ -366,6 +392,21 @@ class IOSAdapter:
             raise
         if fresh == self.screen:
             return
+        # WDA may renumber the same nodes during WebKit inspection.
+        if (target is None or target.source=="dom") and replace(fresh,items=()) == replace(self.screen,items=()):
+            if tuple(replace(c,ref="") for c in fresh.items) == tuple(replace(c,ref="") for c in self.screen.items):
+                self.screen = fresh
+                return
+        # The H5 list renders its cards as Web Inspector attaches. Discarding a
+        # complete document just because its skeleton vanished loses the first
+        # usable observation. This exception is read-only: dispatch rechecks
+        # against the settled tree and still expires old DOM targets.
+        if (target is None and self.latest.page == "list" and identify(fresh) == "list"
+                and self._same_surface(self.screen,fresh)
+                and self._list_header(self.screen) == self._list_header(fresh)
+                and self._list_header(fresh)):
+            self.screen = fresh
+            return
         # A new chat message changes the AX tree. Only the local back arrow
         # can be rebound: same app, geometry and unique title/input, then
         # _send independently re-detects the arrow against fresh pixels.
@@ -388,12 +429,65 @@ class IOSAdapter:
             self.latest = None
             raise AdapterError(ErrorCode.STALE, "页面或控件变化")
 
+    @staticmethod
+    def _list_header(screen):
+        return sorted((c.label,c.selected,c.rect) for c in screen.items
+                      if c.label in {"线下面授","在线网课"} or
+                      (c.role in {"header","text"} and c.rect[1] < screen.size[1]*.12))
+
     def screenshot(self, snapshot):
         with self.lock:
-            self._refresh(snapshot.snapshot_id)
+            self._check(snapshot.snapshot_id)
+            before = self.screen
             image = self.native.capture()
-            self._refresh(snapshot.snapshot_id)
+            after = self._active().screen(APP)
+            # A rotating banner must not discard a screenshot. Recheck visible privacy
+            # markers and layout, without pinning the entire AX tree or its refs.
+            if not self._same_surface(before, after):
+                raise AdapterError(ErrorCode.STALE, "截图期间页面变化")
             return image
+
+    @staticmethod
+    def _same_surface(before, after):
+        def surface(s):
+            markers = frozenset((i.label, i.rect) for i in s.items
+                                if i.role in {"header", "password"} or
+                                re.search("登录|密码|验证码|地址|收货人|所在地区|选择学员", i.label))
+            return (s.app, s.size, s.scale, s.alert, s.keyboard, identify(s), markers)
+        return surface(before) == surface(after)
+
+    def gesture(self, command):
+        with self.lock:
+            self._check(command.snapshot_id)
+            snap = self.latest
+            tool, points = command.tool, command.points
+            arity = {"tap":2, "long_press":2, "double_tap":2, "swipe":4, "input":2,
+                     "back":0, "hide_keyboard":0}
+            if (self.uncertain or arity.get(tool) != len(points) or
+                    any(not math.isfinite(v) or not 0 <= v < snap.viewport[i % 2]
+                        for i,v in enumerate(points)) or
+                    (tool in {"long_press","swipe"} and not 100 <= command.duration_ms <= 3000) or
+                    (tool == "input" and (not command.text or not command.text.isprintable()))):
+                raise AdapterError(ErrorCode.DENIED)
+            fresh = self._active().screen(APP)
+            if not self._same_surface(self.screen, fresh):
+                raise AdapterError(ErrorCode.STALE)
+            self.latest = None
+            start = time.monotonic()
+            try:
+                self.native.gesture(command)
+            except AdapterError as exc:
+                self.uncertain = exc.code == ErrorCode.UNKNOWN
+                raise
+            return ActionReceipt(uuid4().hex, True, True, command.snapshot_id, None,
+                                 round((time.monotonic()-start)*1000))
+
+    def list_webviews(self, snapshot, timeout_ms):
+        from .web import inspect_web
+        with self.lock:
+            self._check(snapshot.snapshot_id)
+            serial = self.serial
+        return inspect_web(serial, APP, "__inventory__", timeout_ms)
 
     def observe_webview(self, snapshot, timeout_ms):
         from .web import inspect_web
@@ -406,14 +500,38 @@ class IOSAdapter:
         # Never wait on Web Inspector while holding the native lock.
         evidence = inspect_web(serial, APP, snapshot.page, timeout_ms)
         with self.lock:
+            previous = self.screen
             self._refresh(snapshot.snapshot_id)
             if self.latest is not snapshot:
                 raise AdapterError(ErrorCode.STALE)
+            if previous != self.screen:
+                # AX refs from the original observation may have been reused.
+                native = tuple(Element(snapshot.snapshot_id,c.ref,screen_role(c,self.screen,snapshot.page),
+                                       c.enabled and not self.screen.alert,c.label,c.role,c.rect,
+                                       selected=c.selected) for c in self.screen.items)
+                snapshot = replace(snapshot,elements=native)
+            if snapshot.page == "unknown":
+                pages = [f[4:] for f in evidence if f.startswith("dom:")]
+                if len(pages) == 1:
+                    snapshot = replace(snapshot, page=pages[0])
             visual = {e: p for e, p in self.points.items() if e.role == "visual:back"}
             self.points = visual | web_targets(snapshot, evidence, self.screen)
             facts = frozenset(f for f in evidence if not f.startswith(("control:", "caption:")))
-            self.latest = replace(snapshot, evidence=snapshot.evidence | facts,
-                                  elements=snapshot.elements + tuple(e for e in self.points if e not in visual))
+            base = snapshot.evidence
+            items = snapshot.elements
+            if snapshot.page in {"list","detail"}:
+                # Do not mix two independent card rankings, or bind the same button twice.
+                if snapshot.page == "list" and any(v.startswith("cards:") for v in facts):
+                    base = frozenset(v for v in base if not v.startswith(("card:", "cards:", "first_y:")))
+                if "native_class" in base and any(v.startswith("class:") for v in facts):
+                    native = [json.loads(v[6:]) for v in base if v.startswith("class:")]
+                    web = [json.loads(v[6:]) for v in facts if v.startswith("class:")]
+                    if native != web:
+                        raise AdapterError(ErrorCode.STALE, "原生与 DOM 班级不一致")
+                    base = frozenset(v for v in base if not v.startswith("class:"))
+                items = tuple(e for e in items if not e.role.startswith("web:"))
+            self.latest = replace(snapshot, evidence=base | facts,
+                                  elements=items + tuple(e for e in self.points if e not in visual))
             self.web_at = time.monotonic()
             return self.latest
 
@@ -436,6 +554,9 @@ class IOSAdapter:
                 if target.role == "visual:back":
                     if (value != "detail" or service_back(self.latest, self.screen, self.native.capture())
                             != self.points[target]):
+                        raise AdapterError(ErrorCode.STALE)
+                elif target.ref == "course:back":
+                    if course_back(self.latest,self.native.capture()) != self.points[target]:
                         raise AdapterError(ErrorCode.STALE)
                 elif time.monotonic() - self.web_at > 2:
                     raise AdapterError(ErrorCode.STALE, "DOM 已过期")

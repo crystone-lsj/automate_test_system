@@ -79,6 +79,9 @@ class Homework:
         self.a = attempt
         self.cid = cid = attempt.flow.id
         self.bound = self.exercise = self.question = self.duration = None
+        self.lesson = None
+        self.source_ids = (None, None)
+        self.source_clicked = False
         self.completed = set()
         self.data = {}
         try:
@@ -105,22 +108,48 @@ class Homework:
                 n = 1 if self.cid == "hw-05" and not self.exercise_name else 0
                 need(n < len(rows), "缺少独立未提交练习")
                 i,_,self.exercise,_,self.lesson = rows[n]
+                ids = [r[1:] for r in records(a.snap,"work_identity") if r[0] == i]
+                self.source_ids = tuple(ids[0]) if len(ids) == 1 else (None,None)
+                self.source_clicked = False
                 a.send(key,STEPS[key][0],i)
-                self.bound = fact(a.snap,"assignment")
-                need(all(json.loads(self.bound)), "未绑定课程与讲次")
+                self.bound = self.assignment(a.snap)
                 return
             need(a.available("expand_lesson",0), "当前讲次没有指定作业")
             a.send("expand_lesson","lessons",0)
         raise AdapterError(ErrorCode.MISSING,"讲次查找耗尽")
 
-    def choose_question(self, s):
+    def assignment(self, s):
+        try:
+            ids = json.loads(fact(s,"assignment"))
+        except ValueError:
+            raise AdapterError(ErrorCode.MISSING,"讲次身份格式错误") from None
+        need(isinstance(ids,list) and len(ids)==2 and all(isinstance(v,str) and v for v in ids),
+             "缺少课程或讲次身份")
+        for actual, expected in zip(ids,self.source_ids):
+            if expected:
+                verify(actual == expected,"课程或讲次 ID 不一致")
+        titles = [v.split(":",1)[1] for v in s.evidence if v.startswith("assignment_title:")]
+        if titles:
+            verify(titles == [self.lesson],"讲次名称不一致")
+        # If the source exposes no lesson ID, require provenance from the
+        # exact selected row. A random practice screen cannot bind itself.
+        need(self.bound or (self.exercise and self.lesson and
+             (all(self.source_ids) or self.source_clicked)), "缺少原讲次入口证据")
+        if self.bound:
+            verify(tuple(ids) == self.bound,"非原讲次")
+        return tuple(ids)
+
+    def question_row(self, s):
         rows = [r for r in records(s,"question") if r[1] and not r[2]
                 and all(any(e.actionable and e.role==f"web:{kind}_{r[0]}" for e in s.elements) for kind in ("photo","video"))]
         # An already submitted answer must not shift the index of the next case.
         desired = 1 if self.cid == "hw-06" else 0
         matches = [r for r in rows if r[0] == desired]
         need(len(matches)==1, "目标题未开放、已提交或缺少视频/拍照入口")
-        self.index, self.question = matches[0][:2]
+        return matches[0][:2]
+
+    def choose_question(self, s):
+        self.index, self.question = self.question_row(s)
 
     def wait_video(self, full):
         a = self.a
@@ -207,16 +236,19 @@ class Homework:
         a = self.a
         need(s.page == next(p for p,c in STEPS.values() if c==key),"作业页不符")
         if key=="learning_ready":
-            need(a.available("all_courses"),"没有全部课程")
+            need("courses_visible" in s.evidence or a.available("all_courses"),"没有全部课程")
         elif key=="courses_loaded":
             need(records(s,"learning_card"),"课程未加载")
         elif key=="same_class":
             verify(fact(s,"homework_course")==self.course,"未回到原作业课程")
         elif s.page in ("practice","topic"):
-            verify(self.bound and fact(s,"assignment")==self.bound,"非原讲次")
+            self.assignment(s)
             if s.page=="topic":
-                rows=[r for r in records(s,"question") if r[1]==self.question]
-                need(self.question and len(rows)==1,"原题缺失")
+                question = self.question
+                if key == "question_available" and not question:
+                    _,question = self.question_row(s)
+                rows=[r for r in records(s,"question") if r[1]==question]
+                need(question and len(rows)==1,"原题缺失")
                 _,_,result,wrong=rows[0]
                 if key=="original_wrong":
                     need(result,"判题结果未加载")

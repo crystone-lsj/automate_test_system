@@ -70,6 +70,16 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class Gesture:
+    """Screen points in the current device orientation, never screenshot pixels."""
+    snapshot_id: str
+    tool: str
+    points: tuple[float, ...] = ()
+    text: str = ""
+    duration_ms: int = 0
+
+
+@dataclass(frozen=True)
 class ActionReceipt:
     action_id: str
     sent: bool
@@ -124,6 +134,7 @@ class DeviceAdapter(Protocol):
     def observe(self) -> Snapshot: ...
     def screenshot(self, snapshot: Snapshot) -> bytes: ...
     def observe_webview(self, snapshot: Snapshot, timeout_ms: int) -> Snapshot: ...
+    def gesture(self, command: Gesture) -> ActionReceipt: ...
     def tap(self, target: Element) -> ActionReceipt: ...
     def input(self, target: Element, value: str) -> ActionReceipt: ...
     def scroll(self, target: Element, direction: str) -> ActionReceipt: ...

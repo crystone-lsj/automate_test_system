@@ -7,7 +7,7 @@ from threading import Lock
 import time
 
 from .contract import (ActionReceipt, AdapterError, Binding, Capability,
-                       DeviceAdapter, DeviceContext, Element, ErrorCode, Snapshot)
+                       DeviceAdapter, DeviceContext, Element, ErrorCode, Gesture, Snapshot)
 
 
 class Owner(StrEnum):
@@ -65,9 +65,14 @@ class NavigationQueue:
         self._blocked = False
         self.events: list[Event] = []
 
-    def _observe(self) -> tuple[Ticket, Snapshot]:
+    def _observe(self, *, transition=False) -> tuple[Ticket, Snapshot]:
         self._latest = None
-        snap = self._adapter.observe()
+        observe = self._adapter.observe
+        if transition:
+            observe = getattr(self._adapter, "observe_transition", observe)
+        elif self._ticket.owner == Owner.AGENT:
+            observe = getattr(self._adapter, "observe_agent", observe)
+        snap = observe()
         if (snap.context != self._ticket.context or not snap.snapshot_id
                 or snap.snapshot_id == self._ticket.snapshot_id):
             raise AdapterError(ErrorCode.STALE)
@@ -92,10 +97,34 @@ class NavigationQueue:
         observed = self._adapter.observe_webview(original, timeout_ms)
         with self._lock:
             if (ticket != self._ticket or self._latest is not original or
-                    replace(observed, elements=original.elements, evidence=original.evidence) != original):
+                    (observed.page != original.page and (original.page != "unknown" or
+                     "dom:" + observed.page not in observed.evidence)) or
+                    replace(observed, page=original.page, elements=original.elements, evidence=original.evidence) != original):
                 raise AdapterError(ErrorCode.STALE)
             self._latest = observed
             return observed
+
+    def annotate(self, ticket, source, observed):
+        """Pin a read-only interpretation; never replace controls or the device identity."""
+        with self._lock:
+            self._require_owner(Owner.AGENT)
+            if (self._blocked or ticket != self._ticket or source is not self._latest
+                    or source.foreground != ticket.context.app_id
+                    or source.page not in ("unknown", observed.page)
+                    or not source.evidence <= observed.evidence
+                    or replace(observed, page=source.page, evidence=source.evidence) != source):
+                raise AdapterError(ErrorCode.STALE)
+            self._latest = observed
+            return observed
+
+    def list_webviews(self, ticket, timeout_ms):
+        with self._lock:
+            self._require_owner(Owner.AGENT)
+            if ticket != self._ticket or not self._latest:
+                raise AdapterError(ErrorCode.STALE)
+            if not hasattr(self._adapter, "list_webviews"):
+                raise AdapterError(ErrorCode.MISSING)
+            return self._adapter.list_webviews(self._latest, timeout_ms)
 
     def screenshot(self, ticket: Ticket) -> bytes:
         with self._lock:
@@ -179,7 +208,7 @@ class NavigationQueue:
             self._latest = None
             self._change_owner(Owner.SCRIPT)
 
-    def _resolve(self, ticket: Ticket, intent: str, index=None, live=None):
+    def _resolve(self, ticket: Ticket, intent: str, index=None, live=None, replay=False):
         snap = self._latest
         if snap is None or ticket != self._ticket:
             raise AdapterError(ErrorCode.STALE)
@@ -187,9 +216,8 @@ class NavigationQueue:
         binding = self._bindings.get(intent)
         if live is not None:
             binding, element = live
-            if (index is not None or binding.revision != "live" or
-                    (binding.write and ticket.owner != Owner.AGENT) or
-                    binding.action not in {Capability.TAP, Capability.BACK, Capability.SCROLL} or
+            self._require_owner(Owner.SCRIPT if replay else Owner.AGENT)
+            if (index is not None or binding.revision != "live" or (replay and binding.write) or
                     snap.page == "alert" or "login_required" in snap.evidence):
                 raise AdapterError(ErrorCode.DENIED)
         if (self._blocked or snap.foreground != ctx.app_id or not binding
@@ -202,6 +230,10 @@ class NavigationQueue:
             raise AdapterError(ErrorCode.PAGE)
         if binding.action not in ctx.capabilities:
             raise AdapterError(ErrorCode.MISSING, binding.action)
+        if live is not None and isinstance(element, Gesture):
+            if element.snapshot_id != ticket.snapshot_id:
+                raise AdapterError(ErrorCode.STALE)
+            return binding, element
         role = binding.role
         if index is not None:
             if type(index) is not int or index < 0 or "{index}" not in role:
@@ -230,16 +262,20 @@ class NavigationQueue:
             key, count = "navigation:" + ticket.attempt_id, self._sequence
         return self._ledger.reserve(ticket, self._case_id, intent, key, count)
 
-    def execute(self, ticket: Ticket, node_id: str, intent: str, *, index=None,
-                live: tuple[Binding, Element] | None = None) -> tuple[Ticket, Snapshot]:
+    def execute(self, ticket: Ticket, node_id: str, intent: str, *, index=None, object_key=None,
+                live: tuple[Binding, Element | Gesture] | None = None, replay=False) -> tuple[Ticket, Snapshot]:
         with self._lock:
             receipt = None
             reservation = None
             try:
-                binding, target = self._resolve(ticket, intent, index, live)
+                binding, target = self._resolve(ticket, intent, index, live, replay)
+                if object_key and binding.write:
+                    binding = replace(binding, write=replace(binding.write, object_key=object_key))
                 reservation = self._reserve(ticket, intent, binding)
                 self._latest = None  # consume even if the transport fails
-                if binding.action == Capability.TAP:
+                if isinstance(target, Gesture):
+                    receipt = self._adapter.gesture(target)
+                elif binding.action == Capability.TAP:
                     receipt = self._adapter.tap(target)
                 elif binding.action == Capability.BACK and binding.expected_parent:
                     receipt = self._adapter.back(target, binding.expected_parent)
@@ -255,7 +291,9 @@ class NavigationQueue:
                     self._ledger.finish(reservation, "confirmed", receipt)
                     reservation = None
                 self.events.append(Event(ticket, node_id, "sent", intent, receipt))
-                current, snap = self._observe()
+                # The first frame after a push is often a loading shell. Don't attach a
+                # blocking Web Inspector until the runner actually reads the destination.
+                current, snap = self._observe(transition=not binding.expected_parent)
                 if binding.expected_parent and snap.page != binding.expected_parent:
                     # A push/pop animation can still expose the source page.
                     # Observe only: the back action has already been sent.

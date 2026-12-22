@@ -72,7 +72,7 @@ def execute(plan, registry, app, args):
                 trace.invalidate()
             break
         events("agent_summary", incidents=session.incidents, recovered=session.recovered,
-               model_calls=session.calls, tokens=session.tokens, operations=session.operations)
+               model_calls=session.calls, vision_calls=session.vision_calls, tokens=session.tokens, operations=session.operations)
     except (AdapterError, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, AdapterError) else "用户中断"
         events("blocked", reason=reason)
