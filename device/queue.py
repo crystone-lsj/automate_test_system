@@ -218,7 +218,7 @@ class NavigationQueue:
             binding, element = live
             self._require_owner(Owner.SCRIPT if replay else Owner.AGENT)
             if (index is not None or binding.revision != "live" or (replay and binding.write) or
-                    snap.page == "alert" or "login_required" in snap.evidence):
+                    snap.page == "alert"):
                 raise AdapterError(ErrorCode.DENIED)
         if (self._blocked or snap.foreground != ctx.app_id or not binding
                 or (binding.platform, binding.app_id) != (ctx.platform, ctx.app_id)):

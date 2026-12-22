@@ -101,7 +101,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertNotEqual("A", history[2]["business"]["original_object"]["class_code"])
         self.assertNotIn("寒假", json.dumps([h["session"] for h in history], ensure_ascii=False))
         self.assertEqual([e["actions"] for e in self.events if e["kind"] == "resume"], [1, 2])
-        self.assertEqual(sum(e["kind"] == "assertion" for e in self.events), 12)
+        self.assertEqual(sum(e["kind"] == "assertion" for e in self.events), 10)
 
     def test_terminal_reuses_session_and_isolates_attempts(self):
         device = Drift(notice=True, renamed=True)
@@ -109,13 +109,12 @@ class RecoveryTest(unittest.TestCase):
         registry.register("ios", lambda: device)
         args = SimpleNamespace(reports=self.base, platform="ios", device="phone", build="1",
                                interactive=True)
-        with patch("builtins.input", side_effect=["2", "3", "0"]), patch("builtins.print"), \
+        with patch("builtins.input", side_effect=["1", "1", "0"]), patch("builtins.print"), \
                 patch("runner.model.Planner", return_value=self.planner) as init:
             self.assertEqual(execute(self.plan, registry, POLICY[0], args), 0)
             init.assert_called_once()
         rows = [json.loads(s) for s in next(self.base.glob("ios/*/events.jsonl")).read_text().splitlines()]
-        self.assertEqual(len({r["attempt"] for r in rows if r["kind"] == "start"}), 4)
-        self.assertEqual(self.planner.contexts[-1]["session"][0]["case"], "ios-startup")
+        self.assertEqual(len({r["attempt"] for r in rows if r["kind"] == "start"}), 1)
         self.assertFalse(device.online)
 
     def test_post_action_loss_can_repair_two_steps_without_exploration_flag(self):

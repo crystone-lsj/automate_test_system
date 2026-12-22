@@ -15,7 +15,7 @@ from device.queue import Owner
 from .traces import digest, signature
 from . import runtime
 from .tools import READS, anchor, controls, locate, pixels, resolve, same_pixels, validate
-from .privacy import clean, frame, protected
+from .privacy import clean, frame, login_surface, protected
 
 
 def safe_document(flow):
@@ -86,6 +86,14 @@ class Session:
         self.history = []
         self.vision_calls = 0
         self.calls = self.tokens = self.incidents = self.operations = self.recovered = 0
+        # Kept in memory for the current run only. It is added to model input
+        # only while the app's own login form is visible and never to events,
+        # traces, checkpoints or replay files.
+        self.credentials = None
+
+    def set_credentials(self, phone, password):
+        if isinstance(phone, str) and isinstance(password, str) and phone and password:
+            self.credentials = (phone, password)
 
     def attach(self, trace):
         self.trace = trace
@@ -198,6 +206,11 @@ class Session:
                        original_bound=bool(a.original), recent=[dict(r) for r in recent],
                        masked=private, session=self.history.copy(), incident=self.incidents,
                        observation=query, feedback=feedback)
+        if login_surface(a.snap) and self.credentials:
+            context["login_credentials"] = {
+                "phone": self.credentials[0], "password": self.credentials[1],
+                "scope": "仅用于被测 App 当前登录表单"
+            }
         image,size = capture if not private else (None,None)
         if image:
             context.update(image=b64encode(image).decode("ascii"), image_size=size)
@@ -290,7 +303,12 @@ class Session:
                     a.ticket,a.snap = a.queue.reconnect(Owner.AGENT)
                     a.log("reconnected",epoch=a.ticket.context.session_epoch)
                     continue
-                if err.code in {ErrorCode.STALE,ErrorCode.MISSING,ErrorCode.TIMEOUT} and idle < 3:
+                # Agent owns diagnosis of page, assertion and capability
+                # failures. Keep observing until the bounded incident budget
+                # is exhausted. Device loss is handled separately above.
+                if err.code in {ErrorCode.STALE, ErrorCode.MISSING, ErrorCode.TIMEOUT,
+                                ErrorCode.TARGET, ErrorCode.PAGE, ErrorCode.DENIED,
+                                ErrorCode.ASSERTION} and idle < 5:
                     idle += 1
                     time.sleep(.35)
                     continue

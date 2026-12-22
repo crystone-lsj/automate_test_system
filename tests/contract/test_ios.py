@@ -13,6 +13,7 @@ from platforms.ios.__main__ import check_order, observe_service
 from platforms.ios.adapter import IOSAdapter
 from platforms.ios.geometry import target_point
 from platforms.ios.host import APP
+from platforms.ios import host
 from platforms.ios.native import Control, Screen, actionable
 from platforms.ios.provision import ipa_build
 from platforms.ios.web import evidence
@@ -76,6 +77,65 @@ class IOSContract(unittest.TestCase):
             self.adapter.tap(self.adapter.observe().elements[1])
         self.assertEqual(caught.exception.code, ErrorCode.DENIED)
         self.driver.send.assert_called_once()
+
+    @patch("platforms.ios.host.devicectl")
+    def test_wired_device_discovery_does_not_require_pairing_state(self, devicectl):
+        devicectl.return_value = {"devices": [{
+            "hardwareProperties": {"udid": "iphone-udid", "deviceType": "iPhone"},
+            "connectionProperties": {"transportType": "wired"},
+        }]}
+        self.assertEqual(host.discover_devices()[0]["hardwareProperties"]["deviceType"], "iPhone")
+        self.assertEqual(host.discover("iPhone"), "iphone-udid")
+
+    @patch("platforms.ios.host.subprocess.check_output")
+    def test_devicectl_reads_json_written_to_a_file(self, check_output):
+        def write_json(command, **_):
+            output = Path(command[command.index("--json-output") + 1])
+            output.write_text('{"result":{"devices":[{"identifier":"iphone"}]}}', encoding="utf-8")
+            return b""
+
+        check_output.side_effect = write_json
+        self.assertEqual(host.devicectl("list", "devices"), {"devices": [{"identifier": "iphone"}]})
+        command = check_output.call_args.args[0]
+        self.assertNotEqual(command[command.index("--json-output") + 1], "-")
+
+    @patch("platforms.ios.host.devicectl")
+    def test_new_coredevice_properties_schema_is_normalized(self, devicectl):
+        devicectl.return_value = {"devices": [{
+            "identifier": "iphone-coredevice-id",
+            "properties": {
+                "deviceType": "iPhone 16 Pro",
+                "transportType": "USB",
+            },
+        }]}
+        devices = host.discover_devices()
+        self.assertEqual(devices[0]["hardwareProperties"]["deviceType"], "iPhone")
+        self.assertEqual(devices[0]["hardwareProperties"]["udid"], "iphone-coredevice-id")
+        self.assertEqual(devices[0]["connectionProperties"]["transportType"], "wired")
+
+    @patch("platforms.ios.host.devicectl")
+    def test_available_local_network_device_is_selected_but_unavailable_is_ignored(self, devicectl):
+        devicectl.return_value = {"devices": [
+            {
+                "identifier": "available-phone",
+                "hardwareProperties": {"deviceType": "iPhone", "udid": "phone-udid"},
+                "connectionProperties": {
+                    "transportType": "localNetwork",
+                    "pairingState": "paired",
+                    "tunnelState": "disconnected",
+                },
+            },
+            {
+                "identifier": "old-ipad",
+                "hardwareProperties": {"deviceType": "iPad", "udid": "ipad-udid"},
+                "connectionProperties": {
+                    "pairingState": "paired",
+                    "tunnelState": "unavailable",
+                },
+            },
+        ]}
+        self.assertEqual(host.discover("iPhone"), "phone-udid")
+        self.assertEqual(host.discover_devices()[0]["hardwareProperties"]["deviceType"], "iPhone")
 
     def test_late_dom_does_not_block_or_modify_new_native_page(self):
         snap = self.adapter.observe()

@@ -1,10 +1,28 @@
 #!/bin/zsh
-set -eu
+set -euo pipefail
 
 project_dir=${0:A:h}
 source "$project_dir/本地环境.zsh"
 load_local_signing
-choose_test_node
+
+find_python() {
+  local candidate
+  for candidate in \
+    "${IOS_SMOKE_PYTHON:-}" \
+    "$project_dir/.ios-smoke-tools/runner-venv/bin/python" \
+    "$project_dir/.ios-smoke-tools/ft-tw-poc/bin/python" \
+    "$(command -v python3.12 2>/dev/null || true)" \
+    "$(command -v python3 2>/dev/null || true)"; do
+    if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)' 2>/dev/null; then
+      python_bin="$candidate"
+      return 0
+    fi
+  done
+  print -u2 '需要 Python 3.12。请先运行「安装学什么测试环境.command」。'
+  return 1
+}
+
+find_python
 
 if (( $# > 1 )); then
   print -u2 '请只传入一个 IPA 文件。'
@@ -32,48 +50,47 @@ if [[ ! -f "$ipa" || ${ipa:l} != *.ipa ]]; then
   exit 2
 fi
 if [[ -n ${IOS_SMOKE_EXPECTED_BYTES:-} ]]; then
+  if [[ ! ${IOS_SMOKE_EXPECTED_BYTES} =~ '^[0-9]+$' ]]; then
+    print -u2 'TeamCity 产物大小无效。'
+    exit 2
+  fi
   ipa_bytes=$(/usr/bin/stat -f '%z' "$ipa")
   if [[ "$ipa_bytes" != "$IOS_SMOKE_EXPECTED_BYTES" ]]; then
     print -u2 '下载文件大小与这次构建的产物不匹配。'
     exit 2
   fi
 fi
-if [[ ! -x "$project_dir/.ios-smoke-tools/node_modules/.bin/appium" ]]; then
-  print -u2 '请先运行「安装学什么测试环境.command」。'
-  exit 2
-fi
 
-default_case_repo="$project_dir/学什么测试用例仓库"
-if [[ -z ${IOS_TEST_CASE_REPO:-} ]]; then
-  print '请输入本地用例仓库的目录路径。'
-  if [[ -d "$default_case_repo" ]]; then
-    print -r -- "回车使用 $default_case_repo"
-    IFS= read -r 'IOS_TEST_CASE_REPO?用例仓库路径：' || exit 1
-    IOS_TEST_CASE_REPO=${IOS_TEST_CASE_REPO:-$default_case_repo}
-  else
-    IFS= read -r 'IOS_TEST_CASE_REPO?用例仓库路径：' || exit 1
+if [[ -n ${IOS_SMOKE_DEVICE:-} ]]; then
+  device=$IOS_SMOKE_DEVICE
+  if [[ "$device" != iPhone && "$device" != iPad ]]; then
+    print -u2 'IOS_SMOKE_DEVICE 只能是 iPhone 或 iPad。'
+    exit 2
   fi
-fi
-if [[ "$IOS_TEST_CASE_REPO" == '~/'* ]]; then
-  IOS_TEST_CASE_REPO="$HOME/${IOS_TEST_CASE_REPO#\~/}"
-fi
-if [[ -z "$IOS_TEST_CASE_REPO" || ! -d "$IOS_TEST_CASE_REPO" ]]; then
-  print -u2 '找不到用例仓库，请输入包含 suites.mjs 的文件夹路径。'
-  exit 2
-fi
-export IOS_TEST_CASE_REPO=${IOS_TEST_CASE_REPO:A}
+else
+  device=$(cd "$project_dir" && "$python_bin" - <<'PY'
+from platforms.ios.host import discover_devices
 
-typeset -a runner_options
-task_dir=
-if [[ -z ${IOS_TEST_SUITE:-} ]]; then
-  cd "$project_dir"
-  task_dir=$(/usr/bin/mktemp -d "$project_dir/.ios-smoke-tools/task.XXXXXX")
-  trap 'rm -f "$task_dir/task.json"; rmdir "$task_dir"' EXIT
-  export IOS_BUSINESS_TASK="$task_dir/task.json"
-  "$node_bin" "$project_dir/analysis/terminal.mjs" "$IOS_BUSINESS_TASK" || exit 2
-  [[ -f "$IOS_BUSINESS_TASK" ]] || exit 0
-  IOS_TEST_SUITE=$("$node_bin" -p 'JSON.parse(require("node:fs").readFileSync(process.env.IOS_BUSINESS_TASK,"utf8")).suite')
-  runner_options+=(--interactive)
+try:
+    matches = discover_devices()
+except Exception as error:
+    raise SystemExit(str(error))
+
+if len(matches) != 1:
+    found = ", ".join(item.get("hardwareProperties", {}).get("deviceType", "未知")
+                       for item in matches) or "无"
+    raise SystemExit(f"需要恰好一台可用的 iPhone 或 iPad，当前发现 {len(matches)} 台（{found}）。")
+print(matches[0]["hardwareProperties"]["deviceType"])
+PY
+  ) || exit 1
+fi
+case_repo=${IOS_TEST_CASE_REPO:-$project_dir/学什么测试用例仓库}
+if [[ "$case_repo" == "~/"* ]]; then
+  case_repo="$HOME/${case_repo#\~/}"
+fi
+if [[ ! -d "$case_repo" || ! -f "$case_repo/suites.yaml" ]]; then
+  print -u2 '找不到 YAML 用例仓库或 suites.yaml。'
+  exit 2
 fi
 
 lock_dir="$project_dir/.ios-smoke-tools/one-click.lock"
@@ -81,26 +98,38 @@ if ! mkdir "$lock_dir" 2>/dev/null; then
   print -u2 '已有一轮测试在运行，请等它结束后再启动。'
   exit 1
 fi
-trap 'rmdir "$lock_dir"; if [[ -n ${task_dir:-} ]]; then rm -f "$task_dir/task.json"; rmdir "$task_dir"; fi' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+print -r -- "$$" > "$lock_dir/pid"
+trap 'rm -f "$lock_dir/pid"; rmdir "$lock_dir" 2>/dev/null || true' EXIT
 
-runs_dir="$project_dir/reports"
-mkdir -p "$runs_dir"
-run_id=$(/bin/date +%Y%m%d-%H%M%S)
-run_dir=$(/usr/bin/mktemp -d "$runs_dir/$run_id.XXXXXX")
-report_xml="$run_dir/ios-smoke.xml"
-report_html="$run_dir/index.html"
-
-printf '测试包：%s\n' "${ipa:t}"
 cd "$project_dir"
-result=0
-IOS_TEST_SUITE="$IOS_TEST_SUITE" IOS_SMOKE_REPORT_PATH="$report_xml" "$node_bin" "$project_dir/ios-ipa-smoke.mjs" "$ipa" "${runner_options[@]}" || result=$?
+build=$($python_bin - "$ipa" <<'PY'
+from pathlib import Path
+import sys
+from platforms.ios.provision import ipa_build
+print(ipa_build(Path(sys.argv[1])))
+PY
+)
 
-/usr/bin/python3 "$project_dir/ios-report.py" "$report_xml" "$report_html" "${ipa:t}" "$result"
-
-printf '本地报告：%s\n' "$report_html"
-if ! /usr/bin/open "$report_html"; then
-  print -u2 '未能打开浏览器，请使用上面的报告路径。'
+print "测试设备：$device"
+print "测试包构建：$build"
+print '正在校验并安装签名 WDA 和测试 IPA。'
+if [[ ${IOS_SMOKE_SKIP_WDA_INSTALL:-0} == 1 ]]; then
+  "$python_bin" -m platforms.ios.provision --device "$device" --ipa "$ipa"
+else
+  "$python_bin" -m platforms.ios.provision --device "$device" --install-wda --ipa "$ipa"
 fi
-exit "$result"
+
+typeset -a runner_options
+runner_options=(--platform ios --device "$device" --build "$build" --cases "$case_repo" --reports "$project_dir/reports")
+if [[ -n ${IOS_TEST_CASE:-} ]]; then
+  IFS=',' read -rA requested <<< "$IOS_TEST_CASE"
+  for case_id in $requested; do
+    runner_options+=(--case "$case_id")
+  done
+else
+  runner_options+=(--interactive)
+fi
+
+runner_status=0
+"$python_bin" -m runner "${runner_options[@]}" || runner_status=$?
+exit "$runner_status"

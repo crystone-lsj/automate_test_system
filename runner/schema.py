@@ -109,8 +109,11 @@ def names(values):
 
 
 # A rule cannot be removed by deleting a checkpoint from the flow.
+SESSION_CASES = {"ios-startup", "ios-login"}
+
 CASES = {
-    "ios-startup": ("signed_in_student", ["startup.session"], ["open_profile", "select_home"]),
+    "ios-startup": ("app_launchable", ["startup.session"], []),
+    "ios-login": ("signed_in_student", ["startup.login"], []),
     "open-orders": ("signed_in_student", ["startup.session", "orders.list"],
                     ["open_profile", "open_all_orders", "leave_orders", "select_home"]),
     "pending-orders": ("signed_in_student", ["startup.session", "orders.list", "orders.pending"],
@@ -197,7 +200,8 @@ class Flow:
 def load_flow(path, suite, cid, platform, bindings):
     raw = read(path)
     fields(raw, "id platforms requires rules source allow forbid fixture checkpoints".split(),
-           ("entry", "finish", "acceptance", "source_lines"))
+           ("entry", "finish", "acceptance", "source_lines", "startup", "startup_guards",
+            "session", "login_guards"))
     require(raw["id"] == cid and cid in CASES and platform in names(raw["platforms"])
             and set(raw["platforms"]) <= {"ios", "android"}, f"{cid}: 平台或用例错误")
     fixture, rules, actions = CASES[cid]
@@ -216,7 +220,59 @@ def load_flow(path, suite, cid, platform, bindings):
     require(data["id"] == fixture, f"{cid}: 前置数据不符")
     finish = raw.get("finish", [])
     entry = raw.get("entry", {})
-    require(entry == ({"orders": "leave_orders"} if cid == "ios-startup" else {}), "入口隔离策略错误")
+    startup = raw.get("startup", [])
+    if cid in SESSION_CASES:
+        expected_session = "startup" if cid == "ios-startup" else "login"
+        require(raw.get("session") == expected_session,
+                f"{cid}: session 类型错误")
+        require(entry == {} and finish == [] and isinstance(startup, list) and startup,
+                f"{cid}: 会话用例必须只有独立步骤")
+        require(isinstance(startup, list) and startup, f"{cid} 必须声明独立会话步骤")
+        guards = raw.get("login_guards", [])
+        require(isinstance(guards, list) and all(isinstance(v, str) and v for v in guards),
+                f"{cid}: 登录标记格式错误")
+        setup_kinds = {"tap_if_present", "tap_unique_if_present", "dismiss_row_arrow_if_present",
+                       "password_login_if_present", "tap_first_card_if_present", "wait_for_labels"}
+        setup_ids = set()
+        for step in startup:
+            require(isinstance(step, dict), "启动步骤必须是映射")
+            fields(step, ["id", "kind"], ("labels", "roles", "title", "arrow_role", "arrow_size",
+                                           "right_margin", "row_tolerance", "edge_tolerance", "input_roles",
+                                           "consent_words", "submit_labels", "submit_roles", "headers",
+                                           "min_width_ratio", "settle_seconds", "required"))
+            require(isinstance(step["id"], str) and re.fullmatch(r"[a-z][a-z0-9_.-]*", step["id"])
+                    and step["id"] not in setup_ids, "启动步骤 ID 无效或重复")
+            require(step["kind"] in setup_kinds, f"未知启动步骤类型: {step['kind']}")
+            if "required" in step:
+                require(type(step["required"]) is bool, f"{cid}/{step['id']}: required 必须是布尔值")
+            setup_ids.add(step["id"])
+        required = set()
+        try:
+            required = {Capability(value) for value in names(raw["requires"])}
+        except ValueError:
+            raise Invalid(f"{cid}: requires 包含未知设备能力") from None
+        require(set(names(raw["requires"])) == {value.value for value in required},
+                f"{cid}: requires 格式错误")
+        require(Capability.UI_TREE in required and Capability.TAP in required,
+                f"{cid}: 会话用例至少需要 ui_tree 和 tap")
+        if cid == "ios-login":
+            require(Capability.INPUT in required and
+                    any(step["kind"] == "password_login_if_present" for step in startup),
+                    "ios-login 缺少账号输入步骤")
+        content = (root / source).read_bytes()
+        if "source_lines" in raw:
+            anchors = raw["source_lines"]
+            require(isinstance(anchors, list) and anchors and all(isinstance(a, str) and a for a in anchors),
+                    f"{cid}: 需求定位无效")
+            lines = content.decode().splitlines()
+            matches = [[line for line in lines if line.startswith(a)] for a in anchors]
+            require(all(len(group) == 1 for group in matches), f"{cid}: 需求定位缺失或不唯一")
+            content = "\n".join(group[0] for group in matches).encode()
+        return Flow(suite, cid, tuple(rules), (), (), {}, frozenset(required), {}, 0, raw,
+                    sha256(path.read_bytes() + content).hexdigest())
+    else:
+        require(startup == [], f"{cid}: 只有会话用例可以声明启动步骤")
+    require(entry == {}, "入口隔离策略错误")
     require(finish == (checkout.finish(cid) if payment else homework.finish(cid) if hw else ["leave_detail", "leave_list"] if service or actions[-1] in
                         ("leave_map", "back_to_original_class") else []), f"{cid}: 退出路径不符")
     if service:

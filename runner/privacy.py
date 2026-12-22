@@ -16,6 +16,17 @@ PUBLIC_UI = {"返回", "上一页", "关闭", "取消", "确定", "下一步", "
              "收货人名字", "手机号", "手机号码", "详细地址", "获取验证码", "+新建地址"} | PRIVATE_TITLES
 
 
+def login_surface(snap):
+    """Whether the foreground surface is the app's own login form."""
+    if snap.page == "login" or "login_required" in snap.evidence:
+        return True
+    labels = {e.label.strip() for e in snap.elements}
+    return {"密码登录", "验证码登录"} <= labels or (
+        any(e.kind.lower() in {"password", "securetextfield"} for e in snap.elements)
+        and any("登录" in e.label for e in snap.elements)
+    )
+
+
 def protected(snap):
     if snap.page in PROTECTED or {"login_required", "address_view"} & snap.evidence:
         return True

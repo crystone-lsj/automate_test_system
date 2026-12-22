@@ -1,0 +1,124 @@
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from device.contract import AdapterError, DeviceContext, ErrorCode, Capability, Element, Snapshot
+from platforms.ios.adapter import IOSAdapter
+from platforms.ios.bindings import POLICY
+from runner.engine import Attempt
+from runner.privacy import login_surface, protected
+from runner.schema import load
+from runner.tools import resolve
+from tests.contract.fake import FakeDevice
+
+
+def control(label, role="button", *, enabled=True, selected=False, rect=(0, 0, 100, 44)):
+    return SimpleNamespace(label=label, role=role, enabled=enabled, selected=selected, rect=rect)
+
+
+def page(*items, size=(1024, 1366)):
+    return SimpleNamespace(items=items, size=size)
+
+
+class StartupTest(unittest.TestCase):
+    def test_agent_can_use_configured_credentials_on_protected_login_surface(self):
+        root = Path(__file__).resolve().parents[2] / "学什么测试用例仓库"
+        flow = load(root, "ios", {"ios": POLICY})["ios-login"]
+        device = FakeDevice()
+        device.context = replace(device.context, app_id=POLICY[0],
+                                 capabilities=frozenset(Capability))
+        attempt = Attempt(flow, device, device.context, "run", None, lambda *a, **k: None)
+        attempt.session.set_credentials("test-phone", "test-password")
+        attempt.snap = Snapshot(
+            device.context, "login-1", POLICY[0], "login",
+            frozenset({"native", "login_required"}),
+            (Element("login-1", "phone", "login:phone", True, "手机号", "textField", (0, 0, 180, 50)),
+             Element("login-1", "password", "login:password", True, "请输入密码", "password", (0, 60, 180, 50))),
+            (390, 844), "portrait", 3, 0)
+        self.assertTrue(login_surface(attempt.snap))
+        self.assertTrue(protected(attempt.snap))
+        command = resolve(attempt, {"tool": "input", "points": [100, 100],
+                                    "text": "test-password"})
+        self.assertEqual(command.tool, "input")
+
+    def test_open_retries_transient_wda_disconnect_before_failing(self):
+        adapter = IOSAdapter("iPad")
+        adapter.serial = "udid"
+        adapter.build = "1"
+        context = DeviceContext("ios", "alias", "com.student.learnwhat", "1", 1,
+                                frozenset({Capability.UI_TREE}))
+        lease = Mock()
+        lease.__enter__ = Mock(return_value=lease)
+        lease.__exit__ = Mock(return_value=None)
+        with patch("platforms.ios.adapter.DeviceLease", return_value=lease), \
+             patch.object(adapter, "_connect", side_effect=[AdapterError(ErrorCode.OFFLINE), context]), \
+             patch("platforms.ios.adapter.time.sleep"):
+            self.assertIs(adapter.open("alias"), context)
+        adapter.close()
+
+    def test_case_privacy_step_prefers_button_over_duplicate_text(self):
+        adapter = IOSAdapter("iPad")
+        adapter.native = Mock()
+        adapter.context = object()
+        adapter.native.send = Mock()
+        screen = page(control("同意并进入", "button"), control("同意并进入", "text"))
+        self.assertTrue(adapter._tap_startup_control(screen, {
+            "id": "privacy", "kind": "tap_if_present",
+            "labels": ["同意并进入"], "roles": ["button", "text"]}))
+        adapter.native.send.assert_called_once()
+
+    def test_grade_step_uses_unique_right_hand_arrow(self):
+        adapter = IOSAdapter("iPad")
+        adapter.native = Mock()
+        adapter.context = object()
+        adapter.native.send = Mock()
+        screen = page(control("设置年级", "text", rect=(100, 80, 120, 44)),
+                      control("", "button", rect=(974, 80, 44, 44)))
+        self.assertTrue(adapter._dismiss_startup_row_arrow(screen, {
+            "id": "grade", "kind": "dismiss_row_arrow_if_present",
+            "title": "设置年级", "arrow_role": "button", "arrow_size": [36, 52],
+            "right_margin": 4}))
+        adapter.native.send.assert_called_once()
+
+    def test_password_step_requires_local_credentials(self):
+        adapter = IOSAdapter("iPad")
+        adapter.native = Mock()
+        adapter.context = object()
+        screen = page(control("手机号", "textField"), control("密码", "secureTextField"))
+        with self.assertRaises(AdapterError) as caught:
+            adapter._password_login_step(screen, {
+                "id": "login", "kind": "password_login_if_present",
+                "input_roles": ["textField", "secureTextField"],
+                "submit_labels": ["登录"]}, None, None)
+        self.assertEqual(caught.exception.code, ErrorCode.MISSING)
+
+    def test_first_card_step_selects_widest_visible_card(self):
+        adapter = IOSAdapter("iPad")
+        adapter.native = Mock()
+        adapter.context = object()
+        adapter.native.send = Mock()
+        screen = page(control("选择学员", "header", rect=(0, 0, 200, 44)),
+                      control("A", "cell", rect=(0, 120, 800, 200)),
+                      control("B", "cell", rect=(0, 360, 600, 200)))
+        self.assertTrue(adapter._tap_first_card_if_present(screen, {
+            "id": "student", "kind": "tap_first_card_if_present",
+            "headers": ["选择学员"], "min_width_ratio": .55}))
+        adapter.native.send.assert_called_once()
+
+    def test_system_alert_handler_does_not_touch_app_content(self):
+        adapter = IOSAdapter("iPad")
+        adapter.native = SimpleNamespace(front=Mock(return_value="com.student.learnwhat"),
+                                         session=SimpleNamespace(snapshot=Mock()),
+                                         call=Mock())
+        adapter.context = object()
+        tree = SimpleNamespace(tree=SimpleNamespace(alert=None))
+        adapter.native.session.snapshot.return_value = tree
+        adapter.native.call.return_value = tree
+        adapter.handle_system_alerts(timeout=.5)
+        adapter.native.front.assert_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

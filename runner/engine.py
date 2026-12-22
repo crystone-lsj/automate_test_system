@@ -220,13 +220,38 @@ class Attempt:
         # Both owners must wait through the native-to-WebView transition.
         # A loading view is not a new navigation decision or a recorded target.
         deadline = time.monotonic() + (30 if page in DOM else 15 if page == "service" else 6)
+        reconnects = 0
         for _ in range(24):
-            self.ticket, self.snap = self.queue.observe(owner)
+            try:
+                self.ticket, self.snap = self.queue.observe(owner)
+            except AdapterError as exc:
+                # A dead WDA/USB session is recoverable before an action is
+                # sent. Rebuild the native session and obtain a fresh ticket.
+                # Agent recovery remains responsible for unknown action
+                # outcomes and for any page that still cannot be observed.
+                if owner == Owner.SCRIPT and exc.code == ErrorCode.OFFLINE and reconnects < 2:
+                    reconnects += 1
+                    old_epoch = self.ticket.context.session_epoch if self.ticket else None
+                    try:
+                        self.ticket, self.snap = self.queue.reconnect(Owner.SCRIPT)
+                    except AdapterError as reconnect_error:
+                        self.log("device_reconnect_failed", phase="observe",
+                                 retry=reconnects, error=reconnect_error.code,
+                                 reason=str(reconnect_error))
+                        raise
+                    self.log("device_reconnected", phase="observe", retry=reconnects,
+                             previous_epoch=old_epoch,
+                             session_epoch=self.ticket.context.session_epoch)
+                    continue
+                raise
             self.sources = ("native",)
             snap = self.snap
             if snap.foreground != snap.context.app_id:
                 raise AdapterError(ErrorCode.DENIED, "离开被测应用")
-            need(snap.page != "alert" and "login_required" not in snap.evidence, "请完成授权或登录")
+            # Script observation is strict. Agent observation must be broad
+            # enough to see and recover an app login form or unknown overlay.
+            if owner == Owner.SCRIPT:
+                need(snap.page != "alert" and "login_required" not in snap.evidence, "请完成授权或登录")
             ready = page is None or snap.page == page
             if page == "orders" and self.intent == "select_pending":
                 ready &= ("pending_empty" in snap.evidence or
@@ -295,6 +320,7 @@ class Attempt:
         self.intent, self.destination, self.index, self.sent = intent, destination, index, False
         self.before = runtime.capture(self)
         self.baseline = None
+        reconnects = 0
         while True:
             try:
                 self.replay_repairs()
@@ -317,6 +343,26 @@ class Attempt:
                     self.verify_change(self.snap)
                 return
             except AdapterError as exc:
+                # OFFLINE here means the transport failed before NavigationQueue
+                # received a sent receipt. The queue consumed the stale ticket,
+                # so reconnect and reacquire the page before retrying the same
+                # script action. UNKNOWN is deliberately excluded because its
+                # business effect cannot be determined safely.
+                if not self.sent and exc.code == ErrorCode.OFFLINE and reconnects < 2:
+                    reconnects += 1
+                    old_epoch = self.ticket.context.session_epoch if self.ticket else None
+                    try:
+                        self.ticket, self.snap = self.queue.reconnect(Owner.SCRIPT)
+                    except AdapterError as reconnect_error:
+                        self.log("device_reconnect_failed", phase="send",
+                                 intent=intent, retry=reconnects,
+                                 error=reconnect_error.code,
+                                 reason=str(reconnect_error))
+                    else:
+                        self.log("device_reconnected", phase="send", intent=intent,
+                                 retry=reconnects, previous_epoch=old_epoch,
+                                 session_epoch=self.ticket.context.session_epoch)
+                        continue
                 self.recover(exc)
                 if self.sent:
                     return

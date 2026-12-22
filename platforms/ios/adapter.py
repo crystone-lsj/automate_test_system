@@ -171,6 +171,7 @@ class IOSAdapter:
         self.launched = False
         self.uncertain = False
         self.points = {}
+        self.startup_guard_labels = frozenset()
 
     def capabilities(self):
         return frozenset({Capability.UI_TREE, Capability.SCREENSHOT, Capability.DOM,
@@ -211,11 +212,22 @@ class IOSAdapter:
                 raise AdapterError(ErrorCode.DENIED, "需要先预检并指定设备别名")
             lease = DeviceLease(self.serial)
             self.lease = lease.__enter__()
-            try:
-                return self._connect(device_key)
-            except BaseException:
-                self.close()
-                raise
+            last = None
+            for attempt in range(3):
+                try:
+                    return self._connect(device_key)
+                except AdapterError as exc:
+                    last = exc
+                    if exc.code not in {ErrorCode.OFFLINE, ErrorCode.TIMEOUT,
+                                        ErrorCode.STALE} or attempt == 2:
+                        break
+                    self._disconnect()
+                    time.sleep(.8 * (attempt + 1))
+                except BaseException:
+                    self.close()
+                    raise
+            self.close()
+            raise last or AdapterError(ErrorCode.OFFLINE)
 
     def _active(self):
         if not self.native or not self.context:
@@ -227,9 +239,288 @@ class IOSAdapter:
             native = self._active()
             if self.launched:
                 raise AdapterError(ErrorCode.DENIED, "同一会话禁止重新启动应用")
-            self.launched = True
             self.latest = None
-            native.launch(APP)
+            try:
+                native.launch(APP)
+            except AdapterError:
+                # Keep the session retryable when the WDA line drops while
+                # bringing the freshly installed app to the foreground.
+                self.launched = False
+                raise
+            self.launched = True
+
+    def _startup_screen(self):
+        try:
+            return self._active().screen(APP)
+        except AdapterError as exc:
+            if exc.code in {ErrorCode.STALE, ErrorCode.TIMEOUT, ErrorCode.PAGE, ErrorCode.DENIED}:
+                return None
+            raise
+
+    def _accept_system_alert(self):
+        native = self._active()
+        try:
+            snap = native.call(native.session.snapshot(timeout=5), 6)
+        except AdapterError as exc:
+            if exc.code in {ErrorCode.STALE, ErrorCode.TIMEOUT, ErrorCode.OFFLINE}:
+                return False
+            raise
+        alert = snap.tree.alert
+        if not alert:
+            return False
+        labels = [
+            "使用App时允许", "使用 App 时允许", "仅在使用期间允许", "仅在使用 App 期间允许",
+            "允许完全访问", "允许访问所有照片",
+            "允许访问所有联系人", "允许跟踪", "允许粘贴", "无线局域网与蜂窝网络",
+            "始终允许", "更改为始终允许", "允许", "允许一次", "好", "确定",
+        ]
+        for label in labels:
+            matches = [e for e in snap.tree.items if e.role == "button" and e.label == label and e.enabled]
+            if not matches:
+                continue
+            native.call(native.session.tap(native.target(ref=matches[0].ref)), 18, sending=True)
+            time.sleep(.6)
+            return True
+        raise AdapterError(ErrorCode.DENIED, f"未识别的系统弹窗：{alert.title}")
+
+    def handle_system_alerts(self, timeout=60):
+        """Handle only operating-system permission alerts.
+
+        App content such as privacy agreements, login forms and business
+        sheets is intentionally outside this method and belongs to the case
+        repository startup plan.
+        """
+        deadline = time.monotonic() + timeout
+        reconnects = 0
+        while time.monotonic() < deadline:
+            try:
+                front = self._active().front()
+            except AdapterError as exc:
+                if exc.code in {ErrorCode.OFFLINE, ErrorCode.TIMEOUT} and reconnects < 2:
+                    reconnects += 1
+                    self.reconnect()
+                    continue
+                front = APP
+            if front == APP:
+                try:
+                    snap = self._active().session.snapshot(timeout=5)
+                    snap = self._active().call(snap, 6)
+                except AdapterError as exc:
+                    if exc.code in {ErrorCode.STALE, ErrorCode.TIMEOUT, ErrorCode.OFFLINE}:
+                        if exc.code in {ErrorCode.OFFLINE, ErrorCode.TIMEOUT} and reconnects < 2:
+                            reconnects += 1
+                            self.reconnect()
+                        time.sleep(.4)
+                        continue
+                    raise
+                if not snap.tree.alert:
+                    return
+                self._accept_system_alert()
+                continue
+            if self._accept_system_alert():
+                continue
+            if front in {"", "com.apple.springboard", "com.apple.tccd"}:
+                time.sleep(.4)
+                continue
+            raise AdapterError(ErrorCode.DENIED, f"系统弹窗处理时前台应用异常：{front}")
+        raise AdapterError(ErrorCode.TIMEOUT, "系统权限弹窗处理超时")
+
+    @staticmethod
+    def _labels(step):
+        labels = step.get("labels", [])
+        return set(labels if isinstance(labels, list) else [labels])
+
+    @staticmethod
+    def _roles(step):
+        roles = step.get("roles", [])
+        return set(roles if isinstance(roles, list) else [roles])
+
+    def _matching_startup_controls(self, screen, step):
+        labels, roles = self._labels(step), self._roles(step)
+        return [c for c in screen.items if c.enabled and
+                (not labels or c.label.strip() in labels) and
+                (not roles or c.role.lower() in {r.lower() for r in roles})]
+
+    def _tap_startup_control(self, screen, step):
+        candidates = self._matching_startup_controls(screen, step)
+        if not candidates:
+            return False
+        buttons = [c for c in candidates if c.role.lower() == "button"]
+        candidates = buttons or candidates
+        if len(candidates) != 1:
+            raise AdapterError(ErrorCode.TARGET, f"启动步骤 {step.get('id', step.get('kind'))} 控件无法唯一确定")
+        self._active().send("tap", candidates[0], None)
+        return True
+
+    def _dismiss_startup_row_arrow(self, screen, step):
+        titles = self._matching_startup_controls(screen, {"labels": step.get("title", "")})
+        if not titles:
+            return False
+        # iPad accessibility trees can expose the same row title more than
+        # once. Pick the visible title nearest the top, then de-duplicate
+        # arrow controls by geometry before deciding whether the target is
+        # unique.
+        title = min(titles, key=lambda item: (item.rect[1], item.rect[0]))
+        width, _ = screen.size
+        min_size, max_size = step.get("arrow_size", [36, 52])
+        margin = step.get("right_margin", 4)
+        candidates = []
+        for item in screen.items:
+            x, y, w, h = item.rect
+            if item.role.lower() != step.get("arrow_role", "button").lower() or not item.enabled:
+                continue
+            same_row = abs((y + h / 2) - (title.rect[1] + title.rect[3] / 2)) <= step.get("row_tolerance", 12)
+            right_edge = abs(width - (x + w) - margin) <= step.get("edge_tolerance", 12)
+            arrow_size = min_size <= w <= max_size and min_size <= h <= max_size
+            if same_row and right_edge and arrow_size:
+                candidates.append(item)
+        unique = {}
+        for item in candidates:
+            key = tuple(round(value, 1) for value in item.rect)
+            unique.setdefault(key, item)
+        candidates = list(unique.values())
+        if len(candidates) != 1:
+            raise AdapterError(ErrorCode.TARGET, f"启动步骤 {step.get('id', step.get('kind'))} 箭头无法唯一确定")
+        self._active().send("tap", candidates[0], None)
+        return True
+
+    def _password_login_step(self, screen, step, phone, password):
+        roles = {r.lower() for r in step.get("input_roles", ["textfield", "securetextfield", "input"])}
+        inputs = [c for c in screen.items if c.enabled and c.role.lower() in roles]
+        if len(inputs) < 2:
+            return False
+        if not phone or not password:
+            raise AdapterError(ErrorCode.MISSING, "启动步骤需要配置测试账号和密码")
+        plain = next((c for c in inputs if "secure" not in c.role.lower() and "password" not in c.role.lower()), inputs[0])
+        secret = next((c for c in inputs if c is not plain and
+                       ("secure" in c.role.lower() or "password" in c.role.lower())), inputs[1])
+        native = self._active()
+        native.send("input", plain, phone)
+        native.send("input", secret, password)
+        try:
+            native.call(native.session.dismiss_keyboard(), 8, sending=True)
+        except AdapterError:
+            pass
+        screen = self._active().screen(APP)
+        consent_words = tuple(step.get("consent_words", []))
+        if consent_words:
+            controls = [c for c in screen.items if c.enabled and not c.selected and
+                        any(word in c.label for word in consent_words)]
+            checkboxes = [c for c in controls if c.role.lower() in {"checkbox", "switch", "toggle"}]
+            controls = checkboxes or controls
+            if len(controls) == 1:
+                native.send("tap", controls[0], None)
+                time.sleep(.3)
+        submit = [c for c in screen.items if c.enabled and
+                  c.label.strip() in set(step.get("submit_labels", [])) and
+                  (not step.get("submit_roles") or c.role.lower() in {r.lower() for r in step["submit_roles"]})]
+        if len(submit) != 1:
+            raise AdapterError(ErrorCode.TARGET, f"启动步骤 {step.get('id', step.get('kind'))} 登录按钮无法唯一确定")
+        native.send("tap", submit[0], None)
+        return True
+
+    def _tap_first_card_if_present(self, screen, step):
+        headers = {str(v).strip() for v in step.get("headers", [])}
+        if not headers or not any(c.label.strip() in headers for c in screen.items):
+            return False
+        width, height = screen.size
+        ratio = float(step.get("min_width_ratio", .55))
+        allowed = {"cell", "button", "text", "statictext"}
+        cards = [c for c in screen.items if c.enabled and c.role.lower() in allowed
+                 and c.label.strip() not in headers and c.rect[1] > height * .12
+                 and c.rect[2] >= width * ratio]
+        if not cards:
+            raise AdapterError(ErrorCode.TARGET, f"启动步骤 {step.get('id', step.get('kind'))} 没有可点击卡片")
+        card = min(cards, key=lambda c: (c.rect[1], c.rect[0], -c.rect[2]))
+        self._active().send("tap", card, None)
+        return True
+
+    def assert_app_ready(self):
+        """Confirm that the app is foregrounded and has a stable native tree."""
+        if self._active().front() != APP:
+            raise AdapterError(ErrorCode.DENIED, "学什么未在前台")
+        screen = self._startup_screen()
+        if screen is None or screen.alert:
+            raise AdapterError(ErrorCode.TIMEOUT, "App 页面尚未稳定")
+        return screen
+
+    def check_login(self):
+        """Check login state through the real 我的 page, then return home."""
+        screen = self.assert_app_ready()
+        if not any(item.label.strip() == "我的" for item in screen.items):
+            raise AdapterError(ErrorCode.TARGET, "未找到我的入口，无法检查登录状态")
+        self._tap_startup_control(screen, {"id": "check_login_profile", "labels": ["我的"],
+                                           "roles": ["tab", "button"]})
+        time.sleep(.8)
+        profile = self._startup_screen()
+        if profile is None:
+            raise AdapterError(ErrorCode.TIMEOUT, "我的页面未稳定")
+        profile_labels = {item.label.strip() for item in profile.items if item.label}
+        logged_in = not bool(self.startup_guard_labels & profile_labels)
+        if not logged_in:
+            return False
+        # Keep the business cases at their common home entry point.
+        if any(item.label.strip() == "选课" for item in profile.items):
+            self._tap_startup_control(profile, {"id": "check_login_home", "labels": ["选课"],
+                                                "roles": ["tab", "button"]})
+            time.sleep(.8)
+            self.assert_app_ready()
+        return True
+
+    def execute_case_setup(self, steps, phone=None, password=None, timeout=180, recover=None):
+        """Execute repository-declared, app-specific startup primitives."""
+        deadline = time.monotonic() + timeout
+        for step in steps:
+            kind = step.get("kind")
+            while time.monotonic() < deadline:
+                try:
+                    if self._active().front() != APP:
+                        self._accept_system_alert()
+                        time.sleep(.4)
+                        continue
+                except AdapterError as exc:
+                    if recover and recover(step, exc):
+                        continue
+                    if exc.code not in {ErrorCode.STALE, ErrorCode.TIMEOUT, ErrorCode.OFFLINE}:
+                        raise
+                screen = self._startup_screen()
+                if screen is None:
+                    time.sleep(.4)
+                    continue
+                try:
+                    if kind in {"tap_if_present", "tap_unique_if_present"}:
+                        handled = self._tap_startup_control(screen, step)
+                    elif kind == "dismiss_row_arrow_if_present":
+                        handled = self._dismiss_startup_row_arrow(screen, step)
+                    elif kind == "password_login_if_present":
+                        handled = self._password_login_step(screen, step, phone, password)
+                    elif kind == "tap_first_card_if_present":
+                        handled = self._tap_first_card_if_present(screen, step)
+                    elif kind == "wait_for_labels":
+                        labels = {c.label.strip() for c in screen.items if c.label}
+                        if set(step.get("labels", [])) <= labels:
+                            handled = True
+                            break
+                        time.sleep(.5)
+                        continue
+                    else:
+                        raise AdapterError(ErrorCode.DENIED, f"未知启动步骤类型：{kind}")
+                    if not handled and step.get("required", False):
+                        raise AdapterError(ErrorCode.TARGET,
+                                           f"启动步骤 {step.get('id', kind)} 未找到目标控件")
+                except AdapterError as exc:
+                    if recover and recover(step, exc):
+                        continue
+                    raise
+                time.sleep(step.get("settle_seconds", .8))
+                break
+            else:
+                raise AdapterError(ErrorCode.TIMEOUT, f"启动步骤超时：{step.get('id', kind)}")
+
+    def configure_case_setup(self, guards=()):
+        """Load repository-declared startup markers used by later guards."""
+        self.startup_guard_labels = frozenset(
+            str(label).strip() for label in guards if str(label).strip())
 
     def health(self):
         with self.lock:
@@ -243,14 +534,45 @@ class IOSAdapter:
             if not self.lease or not self.context:
                 raise AdapterError(ErrorCode.OFFLINE)
             key = self.context.device_key
-            self.latest = None
             self._disconnect()
-            return self._connect(key)
+            last = None
+            for attempt in range(3):
+                try:
+                    # USB enumeration can briefly return no device while the
+                    # tunnel is being rebuilt. Refresh the serial before each
+                    # attempt instead of reusing a dead tunnel identifier.
+                    previous_serial = self.serial
+                    if previous_serial:
+                        try:
+                            self.serial = discover(self.kind)
+                        except AdapterError as discovery_error:
+                            # Keep one fallback to the last paired UDID. A
+                            # short devicectl enumeration gap does not prove
+                            # that the USB device disappeared, and the WDA
+                            # session may be rebuilt through that tunnel.
+                            if discovery_error.code not in {ErrorCode.OFFLINE,
+                                                            ErrorCode.TIMEOUT}:
+                                raise
+                            self.serial = previous_serial
+                    return self._connect(key)
+                except AdapterError as exc:
+                    last = exc
+                    if exc.code not in {ErrorCode.OFFLINE, ErrorCode.TIMEOUT,
+                                        ErrorCode.TARGET, ErrorCode.STALE} or attempt == 2:
+                        raise
+                    time.sleep(.8 * (attempt + 1))
+            raise last or AdapterError(ErrorCode.OFFLINE)
 
     def _disconnect(self):
         native, self.native = self.native, None
         if native:
-            native.close()
+            try:
+                native.close()
+            except (AdapterError, OSError):
+                # A dead USB/WDA line often also makes the close request fail.
+                # The old session is already discarded above, so allow the
+                # caller to build a fresh tunnel and WDA session.
+                pass
 
     def close(self):
         with self.lock:
@@ -309,7 +631,7 @@ class IOSAdapter:
                     if c.role == "button" and re.fullmatch(
                             r"(?:[一二三四五六七八九十\d]+年级|[初高][一二三]|幼儿园|幼小衔接|学前班|[大中小]班)", c.label):
                         evidence.add("grade:" + c.label)
-            if labels & {"点击登录", "验证码登录", "密码登录", "选择学员", "同意并进入"}:
+            if self.startup_guard_labels & labels:
                 evidence.add("login_required")
             if page == "orders":
                 if "您还没有待付款订单" in labels:

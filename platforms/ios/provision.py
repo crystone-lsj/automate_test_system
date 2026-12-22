@@ -50,12 +50,21 @@ def build_wda(team):
         if key not in original:
             raise AdapterError(ErrorCode.MISSING, "找不到 WDA 签名目标")
         pbx.write_text(original.replace(key, f"PRODUCT_BUNDLE_IDENTIFIER = {WDA};"))
+        # Xcode's iOS cross-compilation rejects host include paths such as
+        # /usr/local/include when they arrive through CPATH-like variables.
+        # They are unrelated to the pinned WDA source and make the build fail
+        # before Objective-C compilation starts.
+        build_env = os.environ.copy()
+        for name in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "SDKROOT"):
+            build_env.pop(name, None)
         with (CACHE / "build.log").open("w") as log:
             subprocess.run(["xcodebuild", "-project", project, "-scheme", "WebDriverAgentRunner",
                             "-configuration", "Debug", "-destination", "generic/platform=iOS",
                             "-derivedDataPath", derived, f"DEVELOPMENT_TEAM={team}",
-                            "CODE_SIGN_STYLE=Automatic", "build-for-testing"],
-                           stdout=log, stderr=subprocess.STDOUT, timeout=360, check=True)
+                            "CODE_SIGN_STYLE=Automatic", "-allowProvisioningUpdates",
+                           "-allowProvisioningDeviceRegistration", "build-for-testing"],
+                           stdout=log, stderr=subprocess.STDOUT, timeout=360, check=True,
+                           env=build_env)
     app = derived / "Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
     if plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"] != WDA + ".xctrunner":
         raise AdapterError(ErrorCode.DENIED, "WDA 构建标识错误")

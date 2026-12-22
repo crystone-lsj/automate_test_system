@@ -23,6 +23,9 @@ choose_test_node() {
 
 load_local_signing() {
   local local_config="$project_dir/.ios-smoke.local.zsh"
+  if [[ ! -f "$local_config" ]]; then
+    local_config="$project_dir/ios-smoke-signing.zsh"
+  fi
   if [[ -f "$local_config" ]]; then
     source "$local_config"
   fi

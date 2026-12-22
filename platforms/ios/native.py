@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 
 from device.contract import AdapterError, ErrorCode
-from .host import APP, CACHE, WDA
+from .host import APP, CACHE, WDA, devicectl
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,7 @@ def actionable(element):
 
 class Tapwright:
     def __init__(self, serial):
+        self.serial = serial
         os.environ["TAPWRIGHT_HOME"] = str(CACHE / "tapwright")
         os.environ["TAPWRIGHT_HANDS"] = "runner"
         from tapwright import store, ui
@@ -70,20 +71,57 @@ class Tapwright:
             raise AdapterError(ErrorCode.DENIED, "请先解锁设备")
 
     def front(self):
-        return self.call(self.session.foreground_bundle_id())
+        bundle = self.call(self.session.foreground_bundle_id())
+        if bundle not in {"", "com.apple.springboard"}:
+            return bundle
+        # On newer iPadOS builds WDA can keep reporting SpringBoard while the
+        # app process is the actual foreground application. Tapwright already
+        # exposes the device process list, which is the reliable fallback.
+        try:
+            apps = self.call(self.session.device.foreground_apps(), 8)
+        except AdapterError:
+            return bundle
+        return apps[0] if len(apps) == 1 else bundle
 
     def launch(self, app):
         if self.front() != app:
-            self.call(self.session.launch(app), 25, sending=True)
-            time.sleep(1)
-        if self.front() != app:
-            raise AdapterError(ErrorCode.PAGE, "应用未进入前台")
+            # WDA's launch endpoint can wait on a stale accessibility tree on
+            # a physical iPad. Tapwright's process-control launch path brings
+            # the same app forward without waiting for that tree.
+            self.call(self.session.device.launch_app(app), 25, sending=True)
+        # A freshly installed iPad build can take several seconds to activate
+        # while WDA is already ready.  A single one second check turns a slow
+        # but valid launch into a false wrong-page block.
+        deadline = time.monotonic() + 12
+        fallback_sent = False
+        while True:
+            if self.front() == app:
+                return
+            if not fallback_sent and time.monotonic() + 8 < deadline:
+                # Some iPadOS builds accept the process-control request but
+                # leave SpringBoard visible. Xcode's device launch service is
+                # the lifecycle fallback, while all later interaction stays
+                # on Tapwright + WDA.
+                try:
+                    devicectl("device", "process", "launch", "--device", self.serial, app,
+                              timeout=30)
+                except AdapterError:
+                    pass
+                fallback_sent = True
+            if time.monotonic() >= deadline:
+                raise AdapterError(ErrorCode.PAGE, "应用未进入前台")
+            time.sleep(.5)
 
     def screen(self, app):
         if self.front() != app:
             raise AdapterError(ErrorCode.DENIED, "已离开被测应用")
-        snap = self.call(self.session.snapshot(timeout=10), 14)
-        if not snap.app or snap.app[1] != app or snap.tree.truncated:
+        snap = None
+        for _ in range(3):
+            snap = self.call(self.session.snapshot(timeout=10), 14)
+            if snap.app and snap.app[1] == app and not snap.tree.truncated:
+                break
+            time.sleep(.5)
+        if not snap or not snap.app or snap.app[1] != app or snap.tree.truncated:
             raise AdapterError(ErrorCode.STALE, "前台变化或树不完整")
         scale = snap.scale or self.call(self.session.read_scale())
         if not scale:

@@ -7,6 +7,8 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
+import time
 
 from device.contract import AdapterError, ErrorCode
 
@@ -14,36 +16,156 @@ ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / ".ios-smoke-tools" / "m1"
 APP = "com.student.learnwhat"
 WDA = os.environ.get("IOS_SMOKE_WDA_BUNDLE_ID", APP + ".wda")
+IOS_DEVICE_TYPES = frozenset({"iPhone", "iPad"})
 
 
-def devicectl(*args, timeout=20):
-    try:
-        data = subprocess.check_output(
-            ["xcrun", "devicectl", *args, "--json-output", "-", "--quiet"],
-            stderr=subprocess.PIPE, timeout=timeout)
-        return json.loads(data)["result"]
-    except subprocess.TimeoutExpired:
-        raise AdapterError(ErrorCode.TIMEOUT, "devicectl") from None
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
-        raise AdapterError(ErrorCode.OFFLINE, "devicectl: 检查 Xcode、USB、开发者模式和设备信任") from None
+def _walk_dicts(value):
+    """Yield nested dictionaries so CoreDevice schema changes remain readable."""
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
 
 
-def discover(kind):
+def _first_value(item, keys):
+    for mapping in _walk_dicts(item):
+        for key in keys:
+            if key in mapping and mapping[key] not in (None, ""):
+                return mapping[key]
+    return None
+
+
+def _device_type(item):
+    value = _first_value(item, ("deviceType", "productType", "marketingName"))
+    text = str(value or "")
+    for device_type in IOS_DEVICE_TYPES:
+        if text == device_type or text.startswith(device_type + " "):
+            return device_type
+    return ""
+
+
+def _transport_type(item):
+    value = _first_value(item, ("transportType", "transport", "connectionType"))
+    text = str(value or "").strip().lower().replace("-", "")
+    if text in {"wired", "usb", "usbc", "usbconnection"}:
+        return "wired"
+    return text
+
+
+def _device_identifier(item):
+    value = _first_value(item, ("udid", "deviceIdentifier", "identifier"))
+    return str(value or "")
+
+
+def _compat_device(item):
+    """Expose the fields used by the runner across CoreDevice JSON versions."""
+    hardware = dict(item.get("hardwareProperties") or {})
+    connection = dict(item.get("connectionProperties") or {})
+    hardware.setdefault("deviceType", _device_type(item))
+    hardware.setdefault("udid", _device_identifier(item))
+    connection.setdefault("transportType", _transport_type(item))
+    normalized = dict(item)
+    normalized["hardwareProperties"] = hardware
+    normalized["connectionProperties"] = connection
+    return normalized
+
+
+def _is_available_device(item):
+    """Return whether CoreDevice exposes a usable connection for the device."""
+    link = item.get("connectionProperties") or {}
+    transport = link.get("transportType")
+    if not transport:
+        # CoreDevice lists previously paired but currently unavailable devices
+        # without a transportType. They must not be selected for a run.
+        return False
+    return str(link.get("tunnelState", "")).lower() != "unavailable"
+
+
+def devicectl(*args, timeout=20, retries=0):
+    last = None
+    for attempt in range(retries + 1):
+        output_dir = None
+        try:
+            # Recent Xcode versions only support JSON output to a real file.
+            # Older versions accepted "-" and wrote JSON to stdout. Use a
+            # temporary file first, then retain stdout parsing as a fallback.
+            output_dir = tempfile.TemporaryDirectory(prefix="learnwhat-devicectl-")
+            output_path = Path(output_dir.name) / "result.json"
+            data = subprocess.check_output(
+                ["xcrun", "devicectl", *args, "--json-output", str(output_path), "--quiet"],
+                stderr=subprocess.PIPE, timeout=timeout)
+            if output_path.is_file() and output_path.stat().st_size:
+                payload = json.loads(output_path.read_text(encoding="utf-8"))
+            else:
+                payload = json.loads(data)
+            return payload["result"]
+        except subprocess.TimeoutExpired as exc:
+            detail = (exc.stderr or b"").decode(errors="ignore") if isinstance(exc.stderr, bytes) \
+                else str(exc.stderr or "")
+            message = ("CoreDeviceService 初始化超时：请从已登录用户的终端运行，"
+                       "并确认 Xcode 设备服务可访问"
+                       if "CoreDeviceService" in detail or "CoreDevice" in detail
+                       else "devicectl")
+            last = AdapterError(ErrorCode.TIMEOUT, message)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or b"").decode(errors="ignore") if isinstance(exc.stderr, bytes) \
+                else str(exc.stderr or "")
+            if "CoreDeviceService" in detail or "CoreDevice" in detail:
+                last = AdapterError(
+                    ErrorCode.OFFLINE,
+                    "CoreDeviceService 初始化失败：请从已登录用户的终端运行，"
+                    "并确认 Xcode 设备服务可访问")
+            else:
+                last = AdapterError(ErrorCode.OFFLINE,
+                                    "devicectl: 检查 Xcode、USB、开发者模式和设备信任")
+        except (OSError, ValueError, KeyError):
+            last = AdapterError(ErrorCode.OFFLINE,
+                                "devicectl: 检查 Xcode、USB、开发者模式和设备信任")
+        finally:
+            if output_dir is not None:
+                output_dir.cleanup()
+        if attempt < retries:
+            time.sleep(.8 * (attempt + 1))
+    raise last or AdapterError(ErrorCode.OFFLINE)
+
+
+def discover_devices():
+    """Return connected wired iOS phones and tablets from devicectl.
+
+    Pairing state is deliberately not used as the discovery filter. On some
+    Xcode/CoreDevice versions a trusted USB device omits that field or reports
+    it after the first info request. Installation and WDA startup still return
+    a precise error when the device is locked or not trusted.
+    """
     if sys.version_info[:2] != (3, 12) or sys.platform != "darwin":
         raise AdapterError(ErrorCode.MISSING, "macOS + Python 3.12")
     matches = []
-    for item in devicectl("list", "devices")["devices"]:
-        hw, link = item.get("hardwareProperties", {}), item.get("connectionProperties", {})
-        if (hw.get("deviceType") == kind and link.get("transportType") == "wired"
-                and link.get("pairingState") == "paired" and hw.get("udid")):
-            matches.append(hw["udid"])
+    for raw_item in devicectl("list", "devices", retries=2)["devices"]:
+        item = _compat_device(raw_item)
+        hw, link = item["hardwareProperties"], item["connectionProperties"]
+        if (hw.get("deviceType") in IOS_DEVICE_TYPES
+                and _is_available_device(item)
+                and hw.get("udid")):
+            matches.append(item)
+    return matches
+
+
+def discover(kind):
+    matches = [item for item in discover_devices()
+               if item.get("hardwareProperties", {}).get("deviceType") == kind]
     if len(matches) != 1:
-        raise AdapterError(ErrorCode.TARGET, f"需要一台已信任的 USB {kind}，发现 {len(matches)} 台")
-    return matches[0]
+        found = ", ".join(item.get("hardwareProperties", {}).get("deviceType", "未知")
+                           for item in matches) or "无"
+        raise AdapterError(ErrorCode.TARGET,
+                           f"需要一台可用的 {kind}，发现 {len(matches)} 台（{found}）")
+    return matches[0]["hardwareProperties"]["udid"]
 
 
 def installed(udid):
-    apps = devicectl("device", "info", "apps", "--device", udid, timeout=30)["apps"]
+    apps = devicectl("device", "info", "apps", "--device", udid, timeout=30, retries=1)["apps"]
     return {a["bundleIdentifier"]: str(a.get("bundleVersion", "")) for a in apps
             if a.get("bundleIdentifier")}
 

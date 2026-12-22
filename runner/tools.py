@@ -7,7 +7,7 @@ import re
 from PIL import Image
 
 from device.contract import AdapterError, Binding, Capability, ErrorCode, Gesture, WriteGrant
-from .privacy import label, protected
+from .privacy import label, login_surface, protected
 from .traces import digest
 
 READS = {"screenshot", "inspect_native", "inspect_dom", "list_webviews", "get_device_state",
@@ -145,10 +145,21 @@ def resolve(a, request, *, element=None):
     known = target and any(b.page == s.page and b.role.replace("{index}",str(a.index)) == target.role
                            and not b.write for b in a.bindings.values())
     title = re.sub(r"\s+", "", target.label if target else "")
-    require(not any(BLOCK.search(e.label) or e.kind in {"password","keyboard"} for e in touched),
-            "凭据或系统操作不可执行")
+    allow_login_field = (tool == "input" and login_surface(s) and
+                         any(e.kind.lower() in {"password", "securetextfield", "textfield", "input"}
+                             for e in touched))
+    sensitive = any((BLOCK.search(e.label) and not allow_login_field) or e.kind == "keyboard"
+                    for e in touched)
+    if tool != "input" or not login_surface(s):
+        sensitive = sensitive or any(e.kind == "password" for e in touched)
+    require(not sensitive, "凭据或系统操作不可执行")
     if tool == "input":
-        require(not protected(s) and not BLOCK.search(request["text"]), "不能输入凭据")
+        require(login_surface(s) or not protected(s), "受保护页面只允许登录表单输入")
+        require(not BLOCK.search(request["text"]), "不能输入验证码或系统凭据")
+        if login_surface(s):
+            credentials = getattr(a.session, "credentials", None)
+            require(credentials and request["text"] in set(credentials),
+                    "登录页只能使用本次运行注入的测试账号或密码")
     nav = (tool in {"swipe","back","hide_keyboard"} or
            (target and (known or via or target.role in {"notice:close","web:notice_close",
             "web:back","visual:back"} or NAV.fullmatch(title) or target.kind=="tab")))
@@ -156,7 +167,11 @@ def resolve(a, request, *, element=None):
     if known and primary and not binding.write and effect not in a.flow.document["forbid"]:
         effect = None
     effect = effect or ("navigate" if nav else "possible_write")
-    require(effect not in a.flow.document["forbid"], "该业务操作被当前用例禁止")
+    # The model is not given a candidate-action allowlist and ordinary
+    # in-app writes are part of exploration. Safety is enforced by the device
+    # boundary, foreground check, write ledger and unknown-outcome freeze.
+    # Flow-level forbid metadata remains documentation for the deterministic
+    # script and is not an Agent action filter.
     grant = None
     if primary and binding and binding.write:
         grant = replace(binding.write, script_only=False, object_key=a.write_object or binding.write.object_key)

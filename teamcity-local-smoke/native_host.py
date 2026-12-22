@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 HOST_DIR = Path(__file__).resolve().parent
@@ -53,13 +54,49 @@ def launch(path, expected_size):
         raise ValueError('未能打开「终端」启动本机测试。') from error
 
 
+def active_lock(path):
+    """Return whether the runner lock belongs to a live local process."""
+    if not path.is_dir():
+        return False
+    pid_file = path / 'pid'
+    try:
+        pid = int(pid_file.read_text(encoding='ascii').strip())
+    except (OSError, ValueError):
+        # Locks created by older launchers had no PID. A short grace period
+        # preserves a just-created lock, while an old empty lock is stale.
+        try:
+            if time.time() - path.stat().st_mtime < 300:
+                return True
+            pid_file.unlink(missing_ok=True)
+            path.rmdir()
+            return False
+        except OSError:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        try:
+            pid_file.unlink(missing_ok=True)
+            path.rmdir()
+        except OSError:
+            return True
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def respond(message):
     if not os.access(LAUNCHER, os.X_OK):
         raise ValueError('找不到可执行的本机冒烟启动脚本。')
-    if not os.access(LAUNCHER.parent / '.ios-smoke-tools/node_modules/.bin/appium', os.X_OK):
+    python_candidates = [
+        LAUNCHER.parent / '.ios-smoke-tools/runner-venv/bin/python',
+        LAUNCHER.parent / '.ios-smoke-tools/ft-tw-poc/bin/python',
+    ]
+    if not any(os.access(path, os.X_OK) for path in python_candidates):
         raise ValueError('请先运行「安装学什么测试环境.command」。')
     if message.get('action') == 'launch':
-        if (LAUNCHER.parent / '.ios-smoke-tools/one-click.lock').exists():
+        if active_lock(LAUNCHER.parent / '.ios-smoke-tools/one-click.lock'):
             raise ValueError('已有测试在运行，结束后可再次点击。')
         expected_size = message.get('size')
         path = app_path(message.get('ipa', ''), message.get('name'), expected_size)

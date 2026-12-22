@@ -12,6 +12,7 @@ from platforms.ios.bindings import POLICY
 from policy.ledger import Ledger
 from runner.schema import Invalid, load
 from runner.__main__ import execute
+from runner.engine import Attempt
 from device.registry import Registry
 from types import SimpleNamespace
 
@@ -70,6 +71,28 @@ class Journey(FakeDevice):
                                    "list": "home"}[self.page])
 
 
+class FlakyJourney(Journey):
+    """Lose the WDA line once before a read or before an action is sent."""
+    def __init__(self, *, fail_observe=False, fail_tap=False):
+        super().__init__()
+        self.fail_observe = fail_observe
+        self.fail_tap = fail_tap
+
+    def observe(self):
+        if self.fail_observe:
+            self.fail_observe = False
+            self.online = False
+            raise AdapterError(ErrorCode.OFFLINE, "transient WDA disconnect")
+        return super().observe()
+
+    def tap(self, target):
+        if self.fail_tap:
+            self.fail_tap = False
+            self.online = False
+            raise AdapterError(ErrorCode.OFFLINE, "transient WDA disconnect")
+        return super().tap(target)
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -98,6 +121,35 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(device.commands[-3:], ["visual:back", "web:back", "web:back"])
         self.assertEqual(device.page, "home")
         self.assertFalse(device.online)
+
+    def test_script_observation_reconnects_before_agent_recovery(self):
+        device = FlakyJourney(fail_observe=True)
+        flow = self.flows["open-orders"]
+        events = []
+        def record(kind, **details):
+            events.append({"kind": kind, **details})
+        attempt = Attempt(flow, device, device.context, "run", self.ledger,
+                          record, root=ROOT)
+        ticket, snap = attempt.observe()
+        self.assertEqual(snap.page, "home")
+        self.assertEqual(ticket.context.session_epoch, 2)
+        self.assertTrue(any(row["kind"] == "device_reconnected" and
+                            row["phase"] == "observe" for row in events))
+
+    def test_script_action_reconnects_only_before_a_sent_receipt(self):
+        device = FlakyJourney(fail_tap=True)
+        flow = self.flows["open-orders"]
+        events = []
+        def record(kind, **details):
+            events.append({"kind": kind, **details})
+        attempt = Attempt(flow, device, device.context, "run", self.ledger,
+                          record, root=ROOT)
+        attempt.observe()
+        attempt.send("open_profile", "mine")
+        self.assertEqual(device.commands, ["tab:我的"])
+        self.assertEqual(device.context.session_epoch, 2)
+        self.assertTrue(any(row["kind"] == "device_reconnected" and
+                            row["phase"] == "send" for row in events))
 
     def test_wrong_class_fails_after_action_and_preserves_scene(self):
         device = Journey(wrong=True)
@@ -139,6 +191,8 @@ class RunnerTest(unittest.TestCase):
         for name in ("suites.yaml", "migration.yaml"):
             shutil.copy(ROOT / name, self.base)
         shutil.copy(ROOT / "README.md", self.base)
+        (self.base / "cases").mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "cases" / "ios-login.mjs", self.base / "cases")
         for source in (ROOT / "requirements").glob("*/test-plan.md"):
             target = self.base / source.relative_to(ROOT)
             target.parent.mkdir(parents=True, exist_ok=True)
