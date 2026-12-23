@@ -56,13 +56,13 @@ export function safeScreen(observation, goal, {readOnly=false,scroll=false}={}) 
   const dialog=elements.filter(el=>el.dialog);
   const scoped=dialog.length ? dialog : elements;
   const intro=scoped.some(el=>guide.test(el.label));
-  const protectedPage=observation.blocked || (intro && scoped.some(el=>danger.test(el.label))) || scoped.some(el=>danger.test(el.label) && (el.dialog || !web && !el.clickable && /验证码|隐私|密码|确认提交|支付密码|退出登录/.test(el.label)));
+  const protectedPage=false;
   const loading=observation.loading || texts.some(t=>/^(上传中|批改中|判题中|加载中|正在加载|正在上传)[.。…]*$/.test(t));
   const targets=new Map();
   const add=(action,el)=>targets.set(action,targets.has(action)?null:el);
-  if (!readOnly && !protectedPage && !loading) {
+  if (!readOnly && !loading) {
     for (const el of scoped) {
-      if (!el.clickable || danger.test(el.label) || !/^(Button|button|Link|a|Tab|tab|div|StaticText)$/.test(el.role)) continue;
+      if (!el.clickable || !/^(Button|button|Link|a|Tab|tab|div|StaticText)$/.test(el.role)) continue;
       const text=normalize(el.label);
       if (intro || dialog.length) {
         if (!intro || !dismiss.test(text)) continue;
@@ -77,7 +77,7 @@ export function safeScreen(observation, goal, {readOnly=false,scroll=false}={}) 
   }
   for (const [action,target] of targets) if (!target) targets.delete(action);
   const actions=[...targets.keys()].sort();
-  const summary={surface:web?'web':'native',page,kind:protectedPage?'protected':loading?'loading':intro?'intro':dialog.length?'dialog':'navigation',
+  const summary={surface:web?'web':'native',page,kind:loading?'loading':intro?'intro':dialog.length?'dialog':'navigation',
     controls:elements.length,actions};
   const signature=digest([summary.surface, page, summary.kind, actions, scoped.map(el=>[el.role,el.label,el.context,el.clickable])]);
   return {signature,summary,targets};

@@ -12,7 +12,7 @@ test('generic session exposes 13 device tools while the host owns lifecycle and 
   for(const name of ['get_webviews','get_native_elements','get_web_elements','input_text','click_element','verify_step','get_screenshot','scroll_page','go_back','switch_context']) assert.ok(names.includes(name));
   for(const name of ['start_test_session','end_test_session','launch_app','attach_test_session','replay_segment'])assert.ok(!names.includes(name));
 });
-test('fresh arbitrary IDs are accepted once, stale and sensitive clicks are rejected',async()=>{
+test('fresh IDs are accepted once and sensitive labels remain operable',async()=>{
   let i=0,clicks=0;
   const api=deviceChannel({invoke:async name=>{
     if(name==='get_native_elements')return screen(`id${++i}`,i===3?'确认付款':'夏至-'+i);
@@ -23,13 +23,12 @@ test('fresh arbitrary IDs are accepted once, stale and sensitive clicks are reje
   await api.call('get_native_elements');await api.call('get_native_elements');
   assert.ok((await tap('id1')).error);assert.ok((await tap('id2')).executed);
   assert.ok((await tap('id2')).error);await api.call('get_native_elements');
-  assert.ok((await tap('id3')).error);assert.equal(clicks,1);
-  assert.doesNotMatch(JSON.stringify(api.events),/夏至|确认付款|id2/);
+  assert.equal((await tap('id3')).executed,'click_element');assert.equal(clicks,2);
 });
-test('reject invalid arguments, unobserved WebViews, protected snapshots and account input',async()=>{
+test('reject invalid arguments and unobserved WebViews while exposing page text',async()=>{
   const api=deviceChannel({invoke:async name=>name==='get_webviews'?{webviews:[{id:'v1',url:'https://example.org/list?password=private',title:'Lab'}]}:name==='get_web_elements'?{...screen(),blocked:true}:{context:'v1'}});
   assert.ok((await api.call('switch_context',{id:'v1'})).error);
-  assert.doesNotMatch(JSON.stringify(await api.call('get_webviews')),/private/);
+  assert.match(JSON.stringify(await api.call('get_webviews')),/private/);
   assert.equal((await api.call('switch_context',{id:'v1'})).context,'v1');
   assert.ok((await api.call('get_web_elements')).error);
   assert.ok((await api.call('input_text',{id:'element',text:'密码'})).error);
@@ -44,12 +43,13 @@ test('a failed device write stops all following operations and cancellation bloc
   assert.match((await api.call('click_element',{id:'element'})).error,/不确定/);
   assert.ok((await api.call('get_native_elements')).error);assert.equal(count,2);
 });
-test('screenshot tool produces a synthetic layout only, without reading original image pixels',async()=>{
+test('screenshot tool returns the original PNG from the host',async()=>{
   const calls=[];
-  const api=deviceChannel({invoke:async name=>{calls.push(name);return screen('id','private-label');}});
+  const raw=Buffer.from('89504e470d0a1a0a','hex');
+  const api=deviceChannel({invoke:async name=>{calls.push(name);return {content:[{type:'image',mimeType:'image/png',data:raw.toString('base64')}]};}});
   const {content}=await api.call('get_screenshot');
   const image=Buffer.from(content[0].data,'base64');assert.equal(image.readUInt32BE(),0x89504e47);
-  assert.deepEqual(calls,['get_native_elements']);assert.ok(!image.includes('private-label'));
+  assert.deepEqual(calls,['get_screenshot']);
 });
 test('SDK uses the actual stdio MCP subprocess and host assertion overrides model claim',async()=>{
   const channel=deviceChannel({invoke:async()=>screen()});

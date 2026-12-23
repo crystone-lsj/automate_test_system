@@ -2,7 +2,7 @@ import {nativeElements,redact} from '../ios-mcp-device.mjs';
 import {actionPolicy} from './action-policy.mjs';
 import {digest} from './device.mjs';
 import {inside,resolvePoint,swipePath,visualCommand} from './visual-actions.mjs';
-import {privateLine,protectedText} from './visual-image.mjs';
+import {privateLine} from './visual-image.mjs';
 
 const native='NATIVE_APP';
 const back=/^(返回|上一步|后退|back|backBtn(?:\.png)?|icon[._ ](?:white[._ ])?back(?:\.png)?|pc.back.icon(?:\.png)?)$/i;
@@ -12,23 +12,19 @@ const box=tag=>['x','y','width','height'].map(k=>Number(tag?.match(new RegExp(`\
 const fits=b=>b.every(Number.isFinite)&&b[2]>0&&b[3]>0;
 function effect(row,choices){
   if(!row.clickable||privateLine(row.label)||privateLine(row.context??''))return;
-  if(row.channel && row.role==='button' && !row.dialog && /^(微信支付|支付宝支付)$/.test(row.channel) &&
-    [row.label,row.context].every(s=>[row.channel,row.channel+'推荐'].includes(s?.replace(/\s/g,'')))){
-    return choices.includes(row.channel)?'select':undefined;
-  }
   const policy=actionPolicy({...row,context:row.context===row.label?'':row.context},choices);
   if(!policy.allowed)return;
   if(policy.level===2)return 'select';
   if(back.test(row.label))return 'back';
   if(dismiss.test(row.label))return 'dismiss';
-  if(!row.dialog && (navigation.test(row.label) || ['a','Link','link','tab','Tab','summary','Button','button','Cell','article','course-card'].includes(row.role)))return 'navigate';
+  if(navigation.test(row.label) || ['a','Link','link','tab','Tab','summary','Button','button','Cell','article','course-card'].includes(row.role))return 'navigate';
 }
 export function composeFrame(tree,web,viewId,choices=[]){
   const size=box(tree.match(/<XCUIElementTypeApplication\b[^>]*>/)?.[0]);
-  if(!fits(size)||/<XCUIElementType(?:Alert|Sheet|SecureTextField|Keyboard)\b[^>]*visible="true"/.test(tree))return;
+  if(!fits(size))return;
   const [, ,width,height]=size;
   const nativeRows=nativeElements(tree);
-  if(nativeRows.some(e=>protectedText(e.label))||web?.blocked||web?.rows.some(e=>protectedText(e.label)))return;
+  if(web?.blocked)return;
   const bounds=[...tree.matchAll(/<XCUIElementTypeWebView\b[^>]*visible="true"[^>]*>/g)].map(m=>box(m[0])).filter(fits);
   const boxes=bounds.filter((b,i)=>bounds.findIndex(other=>other.every((v,j)=>Math.abs(v-b[j])<2))===i);
   if(boxes.length>1 || (boxes.length && !web))return;
@@ -38,20 +34,16 @@ export function composeFrame(tree,web,viewId,choices=[]){
   function add(row,source,index,[x,y,w,h]){
     const rect=[x/width,y/height,w/width,h/height].map(v=>Math.round(v*1000));
     if(!fits(rect))return;
-    if(privateLine(row.label)||privateLine(row.context??''))mask.push([0,y/height,1,h/height]);
     const allowed=effect(row,choices);
     rows.push({source,index,role:row.role,rect,label:row.label,effect:allowed,selected:row.selected});
   }
   for(const [i,row] of nativeRows.entries()){
-    if(privateLine(row.label))mask.push([0,row.y/height,1,row.height/height]);
     if(frame && inside(frame,row.x+row.width/2,row.y+row.height/2))continue;
     if(web?.modal || web?.isolated)continue;
     if(['Button','Link','Tab','Cell','Image'].includes(row.role))add(row,'native',i,[row.x,row.y,row.width,row.height]);
   }
   if(web){
     const [x,y,w,h]=frame;
-    for(const [left,top,rw,rh] of web.privateBoxes??[])
-      mask.push([(x+left*w/web.width)/width,(y+top*h/web.height)/height,rw*w/web.width/width,rh*h/web.height/height]);
     web.rows.forEach((r,i)=>add(r,'web',i,[x+r.x*w/web.width,y+r.y*h/web.height,r.width*w/web.width,r.height*h/web.height]));
   }
   const surface=!web?'native':rows.some(r=>r.source==='native')||frame[3]<height*.9?'mixed':'web';
@@ -63,7 +55,7 @@ export function composeFrame(tree,web,viewId,choices=[]){
     rows.map(r=>[r.source,r.role,r.label,r.effect,r.selected,r.rect])]);
   const signature=digest([page,size,frame,web?.key,rows,web?null:nativeRows.map(r=>[r.label,r.x,r.y,r.width,r.height])]);
   const controls=rows.slice(0,90).map((r,id)=>({id,source:r.source,role:r.role,rect:r.rect,selected:r.selected,
-    label:r.effect && !privateLine(r.label)?redact(r.label).slice(0,36):undefined,allowed:r.effect??false}));
+    label:r.effect ? redact(r.label).slice(0,36):undefined,allowed:r.effect??false}));
   const loading=web?.loading===true || nativeRows.some(row=>/^(加载中|正在加载|Loading)[.。…]*$/i.test(row.label)) ||
     /<XCUIElementTypeActivityIndicator\b[^>]*visible="true"/.test(tree);
   return {surface,width,height,page,state,loading,frame,signature,controls,rows,mask,web,viewId,tree};

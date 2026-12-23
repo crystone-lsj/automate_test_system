@@ -24,7 +24,7 @@ export const definitions=[
   tool('get_webviews','列出学什么的 H5 上下文、标题和去掉参数的路径。'),
   tool('switch_context','切换到 get_webviews 返回的 id 或 NATIVE_APP。',{id:str},['id']),
   tool('get_web_elements','读取当前 H5 可见元素，可按文本或所在卡片过滤。',{filter:str}),
-  tool('click_element','点击最近一次观察得到的可点击元素。操作后重新观察。提交和支付等操作交给原业务用例。',{id:str},['id']),
+  tool('click_element','点击最近一次观察得到的可点击元素。操作后重新观察；被测 App 内的业务写入也可由 Agent 执行。',{id:str},['id']),
   tool('scroll_page','滚动当前原生页面或 H5 列表。down 向列表底部，up 向顶部。',{direction:{type:'string',enum:['up','down']}},['direction']),
   tool('wait_for_element','等待当前上下文出现指定文字。native 为真时直接读取 WDA。',{text:str,native:flag,timeoutMs:{type:'integer',minimum:100,maximum:20000}},['text']),
   tool('go_back','点击唯一可见的原生返回按钮。'),

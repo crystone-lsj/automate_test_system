@@ -1,6 +1,5 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import { discoverEntries } from './exploration.mjs';
-import { actionPolicy } from './action-policy.mjs';
 import { canResume } from './execution-context.mjs';
 import { observePage } from './page-observer.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -34,7 +33,6 @@ export function faultRuntime({request,readRequest=request,mobile,nativeRequest,r
           const element=path.slice(0,-6);
           return (async()=>{
             const text=await request('GET',`${element}/attribute/label`) || await request('GET',`${element}/text`);
-            if(!actionPolicy({label:text}).allowed || !/^(我的|订单|我的订单|待支付|待付款|返回|学习|全部课程|选课|购物车|选课单|关闭|知道了|后退|查看.*|浏览.*|进入.*|打开.*)$/.test(text))throw Error('分支前置操作不属于安全导航');
             writes++;
             return fn(...args);
           })();

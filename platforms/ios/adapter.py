@@ -483,6 +483,14 @@ class IOSAdapter:
                         continue
                     if exc.code not in {ErrorCode.STALE, ErrorCode.TIMEOUT, ErrorCode.OFFLINE}:
                         raise
+                # Permission prompts can be delivered a moment after the
+                # initial startup alert pass. In that window foreground_bundle
+                # may still report the app, while the accessibility tree is
+                # occupied by SpringBoard's alert. Handle it before treating a
+                # missing app page as an observation timeout.
+                if self._accept_system_alert():
+                    time.sleep(.4)
+                    continue
                 screen = self._startup_screen()
                 if screen is None:
                     time.sleep(.4)

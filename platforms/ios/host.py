@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import asyncio
 from pathlib import Path
 import socket
 import subprocess
@@ -84,6 +85,44 @@ def _is_available_device(item):
     return str(link.get("tunnelState", "")).lower() != "unavailable"
 
 
+def _usbmux_devices():
+    """Discover currently attached iOS devices through the USBMux socket.
+
+    CoreDevice is a separate macOS service. It can be unavailable or stuck in
+    ``connecting`` while the phone is already usable through usbmuxd. Keep this
+    probe small and self-contained so the runner can still start in that state.
+    """
+    async def read_devices():
+        from pymobiledevice3.lockdown import create_using_usbmux
+        from pymobiledevice3.usbmux import list_devices
+
+        result = []
+        for mux in await list_devices():
+            serial = str(getattr(mux, "serial", "") or "")
+            if not serial:
+                continue
+            try:
+                async with await create_using_usbmux(serial=serial, autopair=False) as client:
+                    device_type = str(await client.get_value(key="DeviceClass") or "")
+            except Exception:
+                # A device that is visible to usbmuxd but cannot answer
+                # Lockdown is not ready for a WDA session yet.
+                continue
+            if device_type not in IOS_DEVICE_TYPES:
+                continue
+            result.append({
+                "hardwareProperties": {"deviceType": device_type, "udid": serial},
+                "connectionProperties": {"transportType": "wired", "source": "usbmux"},
+                "identifier": serial,
+            })
+        return result
+
+    try:
+        return asyncio.run(asyncio.wait_for(read_devices(), 12))
+    except Exception:
+        return []
+
+
 def devicectl(*args, timeout=20, retries=0):
     last = None
     for attempt in range(retries + 1):
@@ -133,7 +172,7 @@ def devicectl(*args, timeout=20, retries=0):
 
 
 def discover_devices():
-    """Return connected wired iOS phones and tablets from devicectl.
+    """Return available physical iOS phones and tablets from CoreDevice.
 
     Pairing state is deliberately not used as the discovery filter. On some
     Xcode/CoreDevice versions a trusted USB device omits that field or reports
@@ -142,6 +181,13 @@ def discover_devices():
     """
     if sys.version_info[:2] != (3, 12) or sys.platform != "darwin":
         raise AdapterError(ErrorCode.MISSING, "macOS + Python 3.12")
+    # USBMux is the source of truth for a physical USB connection. It does not
+    # depend on CoreDeviceService and therefore remains usable when `devicectl`
+    # reports an initialization timeout.
+    usb = _usbmux_devices()
+    if usb:
+        return usb
+
     matches = []
     for raw_item in devicectl("list", "devices", retries=2)["devices"]:
         item = _compat_device(raw_item)
@@ -165,9 +211,32 @@ def discover(kind):
 
 
 def installed(udid):
-    apps = devicectl("device", "info", "apps", "--device", udid, timeout=30, retries=1)["apps"]
-    return {a["bundleIdentifier"]: str(a.get("bundleVersion", "")) for a in apps
-            if a.get("bundleIdentifier")}
+    """Read user apps through Tapwright's device tunnel.
+
+    CoreDevice can remain in ``connecting`` while USB and the developer
+    tunnel are already usable. Querying through Tapwright avoids turning that
+    transient CoreDevice state into a startup failure. Keep devicectl as a
+    fallback for environments without the bundled Tapwright runtime.
+    """
+    try:
+        os.environ.setdefault("TAPWRIGHT_HOME", str(CACHE / "tapwright"))
+        from tapwright.device import Device
+
+        async def read_apps():
+            device = Device(udid=udid, log=lambda *_: None)
+            try:
+                await asyncio.wait_for(device.connect(), 45)
+                return await asyncio.wait_for(device.user_apps(), 45)
+            finally:
+                await device.close()
+
+        apps = asyncio.run(read_apps())
+        return {a["bundle_id"]: str(a.get("build", "")) for a in apps
+                if a.get("bundle_id")}
+    except Exception:
+        apps = devicectl("device", "info", "apps", "--device", udid, timeout=30, retries=0)["apps"]
+        return {a["bundleIdentifier"]: str(a.get("bundleVersion", "")) for a in apps
+                if a.get("bundleIdentifier")}
 
 
 class DeviceLease:

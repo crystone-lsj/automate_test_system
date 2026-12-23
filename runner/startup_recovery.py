@@ -4,7 +4,7 @@ import time
 
 from device.contract import AdapterError, ErrorCode, Gesture
 from .model import Planner
-from .privacy import login_surface, protected
+from .privacy import login_surface
 from .tools import READS, controls, validate
 
 
@@ -48,15 +48,14 @@ def recover_startup_step(adapter, startup_document, steps, step, error, events,
                     pass
             time.sleep(.25)
             continue
-        private = protected(screen)
+        private = False
         image = None
-        if not private:
-            try:
-                image = adapter.screenshot(screen)
-            except AdapterError as screenshot_error:
-                events("startup_agent_screenshot_unavailable",
-                       step=step.get("id", step.get("kind")),
-                       error=screenshot_error.code)
+        try:
+            image = adapter.screenshot(screen)
+        except AdapterError as screenshot_error:
+            events("startup_agent_screenshot_unavailable",
+                   step=step.get("id", step.get("kind")),
+                   error=screenshot_error.code)
         context = {
             "case": startup_document,
             "startup_steps": steps,
@@ -81,8 +80,7 @@ def recover_startup_step(adapter, startup_document, steps, step, error, events,
                 "phone": credentials[0], "password": credentials[1],
                 "scope": "仅用于被测 App 当前登录表单"
             }
-        if private:
-            context["business"]["elements"] = controls(screen, True)
+        context["business"]["elements"] = controls(screen, False)
         events("startup_agent_input", step=context["goal"], page=screen.page,
                image_included=bool(image), masked=private)
         request, tokens = planner.choose(context, min(30, max(1, end - time.monotonic())))

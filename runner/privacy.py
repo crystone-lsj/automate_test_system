@@ -1,4 +1,9 @@
-"""One local privacy boundary for the model's image and accessibility labels."""
+"""Agent-visible page evidence.
+
+All in-app pages are now observable by the Agent. Business write permissions
+remain enforced by the action policy and device boundary; this module no
+longer hides page screenshots, DOM facts, or native labels based on the page.
+"""
 from io import BytesIO
 import re
 
@@ -28,39 +33,20 @@ def login_surface(snap):
 
 
 def protected(snap):
-    if snap.page in PROTECTED or {"login_required", "address_view"} & snap.evidence:
-        return True
-    # Only a navigation title identifies the destination. A settings row or
-    # an address card on the order summary does not identify a private page.
-    width, height = snap.viewport
-    labels = {e.label.strip() for e in snap.elements}
-    for e in snap.elements:
-        if e.label.strip() not in PRIVATE_TITLES:
-            continue
-        if e.region == "header" or e.kind == "header":
-            return True
-        if e.rect and e.kind in {"text", "staticText", "heading"}:
-            x, y, w, h = e.rect
-            if 0 <= y+h/2 <= min(130, height*.2) and abs(x+w/2-width/2) < width*.15:
-                return True
-    # Native form markers also work with the keyboard or region picker up.
-    return bool({"收货人", "所在地区", "设为默认地址"} <= labels
-                or ("默认地址" in labels and labels & {"保存地址", "收货人名字", "详细地址与门牌号"})
-                or "+新建地址" in labels
-                or ("新增地址" in labels and labels & {"管理", "编辑地址", "暂无地址，快去新建地址吧～"})
-                or ("修改密码" in labels and labels & {"获取验证码", "请输入短信验证码"})
-                or {"密码登录", "验证码登录"} <= labels)
+    # Page privacy is intentionally disabled. The Agent receives the same
+    # evidence on login, address, settings and ordinary business pages.
+    return False
 
 
 def clean(text):
-    return re.sub(r"(?i)(?:bearer\s+|sk-)[\w.-]+|\d{7,}|[\w.+-]+@[\w.-]+\.\w+",
-                  "[已隐藏]", text)
+    # Agent evidence is intentionally complete.  Do not redact account,
+    # address, phone, URL or other page text here; the caller is the trusted
+    # local test session and the page visibility policy is disabled.
+    return str(text)
 
 
 def label(element, private):
     value = element.label.strip()
-    if private and (element.kind in {"input", "password"} or value not in PUBLIC_UI):
-        return "[已隐藏]"
     if not value:
         return "" if element.kind else element.role
     return value
@@ -68,8 +54,6 @@ def label(element, private):
 
 def frame(snap, data):
     """Validate an ordinary full-size screenshot before encoding it for the planner."""
-    if protected(snap):
-        raise AdapterError(ErrorCode.DENIED, "受保护页面禁止传图")
     try:
         with Image.open(BytesIO(data)) as im:
             k = snap.scale

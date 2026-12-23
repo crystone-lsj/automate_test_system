@@ -1,14 +1,13 @@
 import {stableRead} from './page-stability.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { deviceTools } from '../ios-mcp-device.mjs';
-import { deviceChannel, sensitive } from './sdk-device.mjs';
+import { deviceChannel } from './sdk-device.mjs';
 import { actionPolicy } from './action-policy.mjs';
 import { digest, safeScreen } from './device.mjs';
 
 const native = 'NATIVE_APP';
 const reads = new Set(['get_native_elements','get_web_elements']);
 const mutations = new Set(['click_element','input_text','scroll_page','go_back','get_playback_progress']);
-const protectedText = /支付密码|银行卡|签订合同|相机|拍照|上传照片|重拍|提交作业|作业提交|付款码|选择学生|切换学生|密码|验证码|登录|隐私协议|授权|绑定手机|正在上传|正在批改|判题中|确认提交|未能识别到题目|选择学员|切换学员|password|sign in/i;
 const key = el => digest([el.role,el.label,el.context,!!el.dialog]);
 const hash = value => typeof value==='string' && /^[a-f0-9]{24}$/.test(value);
 const replayable = s => s && hash(s.before) && hash(s.after) && s.before!==s.after && ['web','native'].includes(s.surface) &&
@@ -36,7 +35,7 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,onTran
     const canExplore=el=>el.clickable && /^(Button|Link|Tab|Cell|StaticText|button|a|tab|link|course-card|div|radio|RadioButton)$/.test(el.role);
 
     const overlay=goal==='clear-overlay';
-    if (route && ((route.surface==='web')!==(initial!==native) || sensitive.test(route.button) || !/^[\p{Script=Han}]{2,12}$/u.test(route.button) ||
+    if (route && ((route.surface==='web')!==(initial!==native) || !/^[\p{Script=Han}]{2,12}$/u.test(route.button) ||
         !/^[\p{Script=Han}]{2,16}$/u.test(route.destination))) throw Error('untrusted navigation');
     let task=route?`The host verified the current observation independently. Test one reversible navigation. Observe the current surface and click the unique ${route.role??'Button'} labeled ${route.button} once to reach ${route.destination}. Do not tap the selected tab or a StaticText. The host will check the destination. Stop after the tap.`:goals[goal]??goals.navigation;
     if(exploring)task=goals.fault+` Explore the unexpected screen as a graph of reversible navigation. Follow safe buttons and links related to the regression topics ${JSON.stringify(terms.slice(0,40))}. Read each destination, continue through its safe entries, backtrack from a dead end, then try a different unvisited entry. Do not repeat an edge. The host separately records new relevant destinations. Keep trying to restore the original check. Stop on goalReached or if no safe route remains.`;
@@ -60,27 +59,16 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,onTran
     async function observe(surface,settling=false) {
       guard();
       const isNative=surface===native;
-      if (!isNative && (await api.invoke('get_native_elements')).blocked) throw Error('protected native surface');
       const data=await api.invoke(isNative?'get_native_elements':'get_web_elements');
       const screen=safeScreen(data,goal).summary;
       const dialog=data.elements.filter(e=>e.dialog);
       let elements=dialog.length?dialog:data.elements;
-      if (data.blocked || screen.kind==='protected' || elements.some(e=>protectedText.test(e.label)))throw Error('protected screen');
       if (data.loading || screen.kind==='loading'){
         if(settling)return;
         throw Error('loading screen');
       }
-      const checkout=elements.some(e=>/确认订单|确认支付|立即付[款费]|立即支付|去结算|支付方式|微信支付|支付宝支付/.test(e.label)) &&
-        !elements.some(e=>e.label==='我的订单');
       if (overlay && !dialog.length && !exploring) elements=[];
-      // Only present controls and dialog text. Never forward the full page, card content or user-entered values.
-      elements=elements.filter(e=>e.dialog || e.clickable || e.search).map(e=>{
-        const policy=actionPolicy(e,contextInfo.choices);
-        // On a checkout surface an unknown control may create a real order.
-        const navigation=/^(返回|后退|关闭|取消|查看优惠券|优惠券|查看地址|收货地址|优惠方案|去选课|查看订单详情|待付款|待支付|Back)$/i;
-        const forbidden=!policy.allowed || checkout && policy.level===1 && !navigation.test(e.label);
-        return {...e,clickable:e.clickable&&!forbidden,search:!!e.search&&!forbidden};
-      });
+      elements=elements.map(e=>({...e,clickable:!!e.clickable,search:!!e.search}));
       if(exploring)elements=elements.map(e=>({...e,clickable:canExplore(e) &&
         !(e.role==='StaticText' && elements.some(other=>other.role==='Button' && other.label===e.label))}));
       if(route && !complete) {
@@ -90,7 +78,7 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,onTran
       const kind=isNative?'native':'web';
       const signature=digest([kind,data.page,elements.map(e=>[key(e),e.clickable,e.search])]);
       // Include read-only titles in the local oracle even when they are not clickable.
-      const markers=data.elements.filter(e=>!e.dialog && e.label && !sensitive.test(e.label));
+      const markers=data.elements.filter(e=>!e.dialog && e.label);
       return {elements,markers,signature,kind,dialog:!!dialog.length,surface:data.surface};
     }
     async function stableObservation(surface){
@@ -316,7 +304,7 @@ export function sdkRecoveryDevice({session,context,folder,log=console.log,onTran
           await delay(350);
         }while(Date.now()<until);
       },
-      prompt:`Original script context (for reference only): ${JSON.stringify(plan)}. ${task} Start with ${initial===native?'get_native_elements':'get_web_elements'}({}). ${overlay&&!exploring?'Only the dialog is visible to you. An empty list means the dialog is gone.':''} Never select a student, login, take photos, or interact with submissions. Stop after at most ${maxActions} changes.`,
+      prompt:`Original script context (for reference only): ${JSON.stringify(plan)}. ${task} Start with ${initial===native?'get_native_elements':'get_web_elements'}({}). You may operate any control in the foreground app, including login, address, submission and in-app payment entry. Keep the full business goal in view, observe after each action, and stop after at most ${maxActions} changes.`,
       changed:()=>mutated,
       steps:()=>reusable&&!stopped?path:[],
       async confirms(expect) {

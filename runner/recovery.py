@@ -15,7 +15,7 @@ from device.queue import Owner
 from .traces import digest, signature
 from . import runtime
 from .tools import READS, anchor, controls, locate, pixels, resolve, same_pixels, validate
-from .privacy import clean, frame, login_surface, protected
+from .privacy import clean, frame, login_surface
 
 
 def safe_document(flow):
@@ -34,11 +34,11 @@ def business_context(a, private):
         destination=a.destination, checks=a.checks, suite=a.flow.suite, card_index=a.index,
         before=runtime.projection(a.before,private), verification=a.verdict,
         checkpoint_sent=a.checkpoint.action_sent, original_class_matches=matches,
-        original_object=dict(title=clean(a.original[0]) if not private else "[已隐藏]",
+        original_object=dict(title=clean(a.original[0]),
                              class_code="本轮原班号，由宿主精确比对") if a.original else None,
         steps=a.path.copy(), page=snap.page, viewport=snap.viewport, scale=snap.scale,
         orientation=snap.orientation, platform=snap.context.platform, build=snap.context.build,
-        facts=runtime.facts(snap) if not private else [])
+        facts=runtime.facts(snap))
 
 
 def fingerprint(snap):
@@ -133,16 +133,15 @@ class Session:
 
     def observe_goal(self, a, query, deadline):
         """Capture once for both readers. No device calls from the model worker."""
-        private = protected(a.snap) or a.private_transition
+        private = False
         image = size = reading = None
         source = []
-        if not private:
-            try:
-                image,size = frame(a.snap,a.queue.screenshot(a.ticket))
-            except AdapterError as err:
-                if err.code not in {ErrorCode.MISSING,ErrorCode.TIMEOUT,ErrorCode.TARGET}:
-                    raise
-                a.log("screenshot_unavailable",error=err.code)
+        try:
+            image,size = frame(a.snap,a.queue.screenshot(a.ticket))
+        except AdapterError as err:
+            if err.code not in {ErrorCode.MISSING,ErrorCode.TIMEOUT,ErrorCode.TARGET}:
+                raise
+            a.log("screenshot_unavailable",error=err.code)
         if image and self.calls < 60:
             try:
                 if self.planner is None:
@@ -162,8 +161,7 @@ class Session:
                     if not same_pixels(pixels(image,()),pixels(current,())):
                         a.refresh_agent()
                         image = size = None
-                        if not (protected(a.snap) or a.private_transition):
-                            image,size = frame(a.snap,a.queue.screenshot(a.ticket))
+                        image,size = frame(a.snap,a.queue.screenshot(a.ticket))
                         raise AdapterError(ErrorCode.MISSING,"视觉取证期间画面变化，已重新观察")
                     source.append("vision")
             except AdapterError as err:
@@ -187,7 +185,7 @@ class Session:
             source.append("dom")
         a.sources = tuple(source)
         a.pin_evidence(reading)
-        a.log("verification",sources=source,visual=visual["status"] if image else "PROTECTED" if private else "UNAVAILABLE",
+        a.log("verification",sources=source,visual=visual["status"] if image else "UNAVAILABLE",
               page=a.snap.page,snapshot=a.snap.snapshot_id,dom_error=a.dom_error,
               status=a.assess(a.snap)["status"])
         return image,size
@@ -198,7 +196,7 @@ class Session:
         if self.planner is None:
             from .model import Planner
             self.planner = Planner()
-        private = protected(a.snap) or a.private_transition
+        private = False
         context = dict(case=safe_document(a.flow), rules=a.flow.rules, goal=a.node, intent=a.intent,
                        confirmed=list(a.confirmed), next_node=a.checkpoint.next_id,
                        original_error=exc.code.value, sent=a.sent, current=signature(a.snap),
@@ -211,7 +209,7 @@ class Session:
                 "phone": self.credentials[0], "password": self.credentials[1],
                 "scope": "仅用于被测 App 当前登录表单"
             }
-        image,size = capture if not private else (None,None)
+        image,size = capture
         if image:
             context.update(image=b64encode(image).decode("ascii"), image_size=size)
         fallback = not image or query in {"inspect_native","inspect_dom"}
@@ -256,8 +254,8 @@ class Session:
                  a.intent in {"request_diagnosis","enter_customer_service","abandon_diagnosis","course_card"})):
             a.inspect_controls(explicit=True)
         if (view.image and a.snap.page == "unknown" and snap.page != "unknown"
-                and not protected(a.snap) and not a.private_transition
-                and a.ticket.context == snap.context and a.snap.viewport == snap.viewport):
+                and a.ticket.context == snap.context and a.snap.viewport == snap.viewport
+                ):
             # A visually identified WebView may still have no AX page name.
             # Only carry the surface name after comparing fresh pixels, never its business values.
             current,_ = frame(a.snap,a.queue.screenshot(a.ticket))
@@ -266,7 +264,7 @@ class Session:
                 a.snap = a.queue.annotate(a.ticket,a.snap,replace(a.snap,page=snap.page))
         if (a.ticket.context != snap.context or snap.page != a.snap.page or
                 snap.viewport != a.snap.viewport or snap.orientation != a.snap.orientation or
-                (protected(a.snap) or a.private_transition) != view.private or a.ready(a.snap)):
+                a.ready(a.snap)):
             raise AdapterError(ErrorCode.STALE, "现场变化，重新观察")
         if element:
             element = locate(a.snap,anchor(element))

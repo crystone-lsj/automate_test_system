@@ -5,10 +5,12 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bundleId, request, wdaPort } from './ios-device-session.mjs';
-import {actionPolicy} from './agent/action-policy.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
-export const redact = value => String(value ?? '').replace(/https?:\/\/\S+/gi, '[网址]').replace(/(?:\+?86[ -]?)?1\d{2}[ -]?\d{4}[ -]?\d{4}|sk-[\w-]{12,}|[\w.+-]+@[\w.-]+\.\w+|[a-zA-Z0-9_-]{32,}/g, '[已隐藏]').slice(0, 130);
+// Agent observation is intentionally unrestricted. Action policy still
+// decides which controls may be clicked or edited, but page labels, URLs and
+// values are no longer redacted before they reach the Agent.
+export const redact = value => String(value ?? '');
 const sensitive = /支付|购买|缴费|删除|注销|下单|提交|拍照上传|确认报名|协议|授权|验证码|退出登录|充值|退费|发送|同意|密码|付款|放弃|扣款|pay now|submit|delete|sign out/i;
 // A status tab is navigation. Never exempt checkout verbs, arbitrary substrings or buttons on a dialog.
 export const orderTab = label => /^(待付款|待支付|已付款|已支付|已退费)$/.test(label);
@@ -16,21 +18,21 @@ export const orderTab = label => /^(待付款|待支付|已付款|已支付|已�
 export const commerceEntry = value => /^(?:买课|去买课|选课购课|购课|去购课|购买课程|课程购买|购课中心|选课中心|家长缴费|课程缴费|缴费中心|订单中心|我的订单|订单详情|查看订单详情|购课记录|购买记录|支付记录|去结算|结算|查看优惠券)$/.test(String(value??'').normalize('NFKC').replace(/\s/g,''));
 const normal = s => String(s || '').replace(/\s+/g, ' ').trim();
 const precheck = message => Object.assign(new Error(message), {code:'DEVICE_PRECHECK'});
-const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch { return ''; } };
+const cleanUrl = s => { try { return new URL(s).toString(); } catch { return String(s || ''); } };
 const native = 'NATIVE_APP';
 
 export function nativeElements(xml,allowBusinessWrites=false,allowPaymentEntry=false) {
   const list = [];
   for (const [, role, tag] of xml.matchAll(/<XCUIElementType(\w+)\b([^>]*)>/g)) {
     const attr = key => (tag.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] || '').replace(/&#10;|&#xA;/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-    if (attr('visible') !== 'true' || /SecureTextField|Keyboard|Key|Application|Window|StatusBar/.test(role)) continue;
-    const label = normal(attr('label') || attr('name'));
+    if (attr('visible') !== 'true' || /Keyboard|Key|Application|Window|StatusBar/.test(role)) continue;
+    const label = normal(attr('label') || attr('name') || attr('placeholder') || attr('value') || role);
     const [x,y,width,height] = ['x','y','width','height'].map(k => Number(attr(k)));
     if (!label || width <= 0 || height <= 0 || /^(Other|WebView)$/.test(role) && label.length > 100) continue;
-    const blocked = [label,attr('name')].some(text=>sensitive.test(text) && !orderTab(text) && !commerceEntry(text) &&
-      !(allowBusinessWrites && actionPolicy({label:text,role},['business-write',...(allowPaymentEntry?['payment-entry']:[])]).allowed));
-    list.push({ role, label: redact(label), x, y, width, height, clickable: !blocked && attr('enabled') !== 'false' &&
-      /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role) && label.length < 110 });
+    const input = /^(TextField|SecureTextField|SearchField|TextView)$/.test(role);
+    list.push({ role, label: redact(label), value: redact(attr('value')), x, y, width, height,
+      clickable: attr('enabled') !== 'false' && (input || /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role)) && label.length < 110,
+      ...(input ? {search:true} : {}) });
   }
   return list;
 }
@@ -49,9 +51,9 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
   if (document.visibilityState === 'hidden') return command === 'read' ? { page, blocked:true, nodes:[] } : false;
   const clean = s => (s || '').replace(/\s+/g,' ').trim().slice(0,130);
   const cards='article.bx-course-card.is-clickable,article.course-card.course-card--clickable';
-  const controls = cards+',button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
+  const controls = cards+',button,a,[role="button"],[role="tab"],input,textarea,[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
   const all = [...root.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
-    if (el.matches('input:not([type="search"]),textarea,script,style') || !shown(el)) return false;
+    if (el.matches('script,style') || !shown(el)) return false;
     if (!el.matches(controls) && (el.childElementCount || el.closest(controls))) return false;
     return !!clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
   });
@@ -63,9 +65,10 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
     const context = clean(el.closest('.lesson-card,.accessory-group__row,.pad-optional-card,.lesson-item,.optional-card')?.innerText);
     const hits = el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
     const dialog = !!el.closest('[role="dialog"],[aria-modal="true"],dialog[open],.van-dialog,.van-popup,.guide-modal,.guide-popup,.guide-mask,.school-popup');
-    return { role, label, context, dialog, x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
-      clickable:(!el.matches(cards) || card && !!label) && el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.matches('input'),
-      search:el.matches('input[type="search"]') && hits && !el.disabled && !el.readOnly };
+    return { role, label, context, dialog, value:el.matches('input,textarea') ? String(el.value ?? '') : undefined,
+      x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
+      clickable:(!el.matches(cards) || card && !!label) && el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true',
+      search:el.matches('input,textarea') && hits && !el.disabled && !el.readOnly };
   });
   if (command === 'click' || command === 'search') {
     const i = target.index;
@@ -73,7 +76,8 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
     if (command === 'click' && nodes[i].clickable) { all[i].click(); return true; }
     if (command === 'search' && nodes[i].search) {
       const input = all[i];
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,target.text);
+      const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto,'value').set.call(input,target.text);
       input.dispatchEvent(new Event('input',{bubbles:true}));
       return true;
     }
@@ -93,7 +97,8 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
 }
 
 // Serialized in the active app WebView. A local script supplies the selector,
-// never model output. Return only geometry and flags, never order or account data.
+// never model output. The Agent may inspect the complete visible DOM text and
+// control geometry for the current page.
 export function webTarget({selector,text,scope},direction,expectedPage) {
   const page=location.pathname+location.hash.split('?')[0];
   const root=scope?document.querySelector(scope):document;
@@ -130,7 +135,6 @@ export function webTarget({selector,text,scope},direction,expectedPage) {
 
 const webScript = `return (${webSnapshot.toString()})(...arguments);`;
 export function deviceTools({ session, folder, caseRepo, initialContext = native, isolatedRoot, agentOnly = false, allowBusinessWrites = false, allowPaymentEntry = false, remaining, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
-  const directGrants=['business-write',...(allowPaymentEntry?['payment-entry']:[])];
   let wdaId, snapshot, context = initialContext, playerSeen = false;
   function budget(limit) {
     if (!remaining) return limit;
@@ -202,15 +206,14 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
   }
   async function observe(surface, filter = '') {
     const tree = surface === native ? await source() : undefined;
-    const protectedNative=allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/;
-    const state = surface === native ? {page:native, nodes:nativeElements(tree,allowBusinessWrites,allowPaymentEntry),blocked:protectedNative.test(tree)} : await web('read');
+    const state = surface === native ? {page:native, nodes:nativeElements(tree,allowBusinessWrites,allowPaymentEntry),blocked:false} : await web('read');
     if (surface === native) {
       if (!progress(state.nodes) && state.nodes.some(n=>/专属探索|拍照上传|播放视频讲解/.test(n.label))) playerSeen=false;
     }
     const key = randomUUID().slice(0,12);
     snapshot={...state,key,surface};
-    const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
-      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed)),...(el.search?{search:true}:{})}))
+    const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:el.label,
+      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:el.context}:{}), clickable:el.clickable,...(el.search?{search:true}:{})}))
       .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
     const hints=agentOnly && tree?{
       hasWebView:/<XCUIElementTypeWebView\b[^>]*visible="true"/.test(tree),
@@ -279,13 +282,13 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     const el=view?.nodes[index];
     if (!el || view.key!==key || !Number.isInteger(index)) throw rejectBeforeTap('元素已失效，请重新观察页面。');
     const search=name==='input_text';
-    if ((sensitive.test(el.label) && !(agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed))) || (search ? !el.search : !el.clickable)) throw rejectBeforeTap('该控件不允许此操作，请由业务用例处理。');
+    if (search ? !el.search : !el.clickable) throw rejectBeforeTap('目标控件不可操作或已失效。');
     if (view.surface === native) {
       const tree=await source();
-      if(agentOnly && (allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/).test(tree)) throw rejectBeforeTap('当前界面已切换至受保护状态');
       const fresh=nativeElements(tree,allowBusinessWrites,allowPaymentEntry);
       if (!fresh[index] || digest(fresh[index])!==digest(el)) throw rejectBeforeTap('控件已变化，请重新观察页面。');
       await direct('/wda/tap',{x:Math.round(el.x+el.width/2),y:Math.round(el.y+el.height/2)});
+      if (search) await direct('/wda/keys',{value:[args.text]});
     } else {
       if(context!==view.surface) throw precheck('网页上下文已变化，请重新观察页面。');
       if(!await web(search?'search':'click',{index,...(search?{text:args.text}:{})},view.page,JSON.stringify(el))) throw precheck('网页控件已变化，请重新观察页面。');

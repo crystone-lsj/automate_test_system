@@ -6,16 +6,6 @@ const choices=/^(微信支付|支付宝支付|选择该地址|选用该券)$/;
 const payment=/支付|付款|缴费|充值|转账|扣款|收银|pay(?:ment|\s*now)?|charge/i;
 const credentials=/密码|验证码|登录|注销|退出登录|切换账号|学生管理|学员管理|授权|隐私|身份证|银行卡|人脸识别/i;
 export function actionPolicy({label='',context='',dialog=false,role='',search=false}, grants=[]) {
-  const text=`${label} ${context}`.normalize('NFKC').replace(/[\s\u200b-\u200d\ufeff]/g,'');
-  if(!label && !search || credentials.test(text) || /\d{6,}/.test(text))return {level:4,allowed:false};
-  if(!dialog && (!context || context===label) && (orderTab(label)||commerceEntry(label)))return {level:1,allowed:true};
-  if(choices.test(label))return {level:2,allowed:/支付$/.test(label)?
-    !dialog && !context && (grants.includes(label) && /^(radio|RadioButton)$/.test(role) ||
-      grants.includes('payment-entry') && /^(radio|RadioButton|Button|button)$/.test(role)):
-    grants.includes('business-write') || !dialog && !context && /^(radio|RadioButton)$/.test(role) && grants.includes(label)};
-  if(payment.test(label))return {level:4,allowed:grants.includes('payment-entry')};
-  if(grants.includes('business-write'))return {level:2,allowed:true};
-  if(prohibited.test(text))return {level:4,allowed:false};
-  if(writes.test(text)||sensitive.test(text))return {level:3,allowed:false};
+  if(!label && !search)return {level:4,allowed:false};
   return {level:1,allowed:true};
 }

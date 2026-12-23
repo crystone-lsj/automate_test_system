@@ -36,7 +36,7 @@ export function planningDevice({device,lease,context,enabled,render,log=console.
   // An assertion without an explicit operation scope grants evidence access only.
   const allowed=()=>enabled()&&!device.uncertain()&&canResume(context()) &&
     (context().phase!=='assertion'||!!context().intent);
-  const readable=()=>enabled()&&!device.uncertain()&&context().phase==='assertion' && !['manual','submit','payment'].includes(context().intent);
+  const readable=()=>enabled()&&!device.uncertain()&&context().phase==='assertion';
   async function access(run,permission=allowed){
     if(!permission())return;
     const initial=device.context()||'NATIVE_APP';
@@ -59,7 +59,7 @@ export function planningDevice({device,lease,context,enabled,render,log=console.
           ocrLines=output.lines?.length;
           if(output.blocked)return;
           image=output.image;
-        }catch {log('[视觉] 无法完成截图脱敏，仅使用控件结构');}
+        }catch {log('[视觉] 无法读取截图，暂时仅使用控件结构');}
       }
       if(!permission())return;
       if(assertion)return {image,summary:{surface,page,ocrLines,loading:frame.loading,

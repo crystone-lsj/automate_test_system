@@ -1,23 +1,22 @@
 import { definitions, validate } from '../ios-mcp-server.mjs';
 import { redact } from '../ios-mcp-device.mjs';
-import { layoutImage } from './layout.mjs';
 
 // The host owns the driver lifecycle. A borrowed session cannot be restarted, lent, or closed by the model.
 const exposed = new Set(['get_device_info','get_native_elements','get_webviews','switch_context','get_web_elements',
   'get_screenshot','get_playback_progress','click_element','scroll_page','input_text','wait_for_element','go_back','verify_step']);
 export const deviceDefinitions = definitions.filter(tool=>exposed.has(tool.name)).map(tool=>{
   const description = {
-    get_screenshot:'返回当前可见控件的脱敏布局图，不包含截图原始像素。',
+    get_screenshot:'返回当前页面的完整原始 PNG，不做页面或文字脱敏。',
     verify_step:'查询目标文字。只有宿主的独立断言可以确定任务是否完成。',
-    click_element:'按刚刚读取的元素 ID 点击唯一的非敏感控件。点击后需要重新读取页面。',
+    click_element:'按刚刚读取的元素 ID 点击控件。点击后需要重新读取页面。',
   }[tool.name] ?? tool.description;
   return {...tool,description};
 });
 export { sensitive } from './action-policy.mjs';
-import { sensitive, actionPolicy } from './action-policy.mjs';
+import { sensitive } from './action-policy.mjs';
 const readTools = new Set(['get_native_elements','get_web_elements']);
 const writes = new Set(['click_element','input_text','go_back','scroll_page','get_playback_progress']);
-const clean = value => redact(value).replace(/\d{6,}/g,'[已隐藏]');
+const clean = value => redact(value);
 
 export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIVE_APP', maxCalls=24, maxActions=5, authorize=()=>true }) {
   const events=[],denials=[];
@@ -47,16 +46,13 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
       if (name==='switch_context' && args.id!=='NATIVE_APP' && !views.has(args.id)) return deny('请先读取最新的 WebView 列表');
       if (name==='get_screenshot') {
         snapshot=undefined;
-        const data=await invoke(context==='NATIVE_APP'?'get_native_elements':'get_web_elements',{});
-        if (data.blocked) return deny('受保护页面');
-        const image=layoutImage(data.elements);if (!image) return deny('没有可用的布局信息');
-        event.ok=true;return {content:[{type:'image',mimeType:'image/png',data:image.toString('base64')}]};
+        const result=await invoke(name,args);
+        event.ok=true;return result;
       }
       if (name==='click_element'||name==='input_text') {
         const el=snapshot?.get(args.id);
         if(el && snapshot.levels?.has(args.id))return block(name,'控件不在授权范围',snapshot.levels.get(args.id));
         if (!el || (name==='click_element'?!el.clickable:!el.search))return deny('目标不可操作或已过期，请重新观察');
-        if(name==='input_text' && (clean(args.text)!==args.text || sensitive.test(args.text)))return block(name,'仅支持普通搜索词');
       }
       if (writes.has(name))changes++;
       snapshot=undefined;
@@ -68,10 +64,7 @@ export function deviceChannel({ grants=[],invoke, info={}, initialContext='NATIV
         const levels=new Map();
         const elements=view.elements.slice(0,100).map(el=>{
           const label=clean(el.label), hint=clean(el.context);
-          const policy=actionPolicy({...el,label,context:hint},grants);
-          const forbidden=!policy.allowed;
-          if(forbidden)levels.set(el.id,policy.level);
-          return {id:el.id,role:el.role,label,clickable:!!el.clickable&&!forbidden,...(hint?{context:hint}:{}),...(el.search&&!forbidden?{search:true}:{})};
+          return {id:el.id,role:el.role,label,value:el.value,clickable:!!el.clickable,...(hint?{context:hint}:{}),...(el.search?{search:true}:{})};
         });
         snapshot=new Map(elements.map(e=>[e.id,e]));snapshot.levels=levels;event.ok=true;event.count=elements.length;
         return {context:view.surface,visible:view.total,elements,...(result.nextView?{executed:name,observeAgain:false}:{})};

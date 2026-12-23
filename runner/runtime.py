@@ -1,5 +1,5 @@
 """Per-action evidence. Keep identities local; export a filtered projection."""
-from .privacy import clean, protected
+from .privacy import clean
 from .traces import digest
 
 FACTS = ("dom:", "mode:", "cards:", "grade:", "marked:", "assignment:", "work:",
@@ -9,8 +9,6 @@ FACTS = ("dom:", "mode:", "cards:", "grade:", "marked:", "assignment:", "work:",
 
 
 def facts(s):
-    if protected(s):
-        return []
     return sorted(clean(f) for f in s.evidence if ":" not in f or f.startswith(FACTS))
 
 
@@ -37,14 +35,11 @@ def projection(state, private):
     if not state:
         return {}
     out = {k:v for k,v in state.items() if k != "identity"}
-    if not private:
-        def safe(key, value):
-            if isinstance(value,(list,tuple)):
-                return [safe(key,v) for v in value]
-            if key in {"order","new","source_ids","bound"} and value:
-                return "id:" + digest(value)[:12]
-            if isinstance(value,str):
-                return clean(value)
-            return value
-        out["identity"] = {k:safe(k,v) for k,v in state["identity"].items()}
+    def safe(key, value):
+        if isinstance(value,(list,tuple)):
+            return [safe(key,v) for v in value]
+        if isinstance(value,str):
+            return clean(value)
+        return value
+    out["identity"] = {k:safe(k,v) for k,v in state["identity"].items()}
     return out

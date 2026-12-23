@@ -1,7 +1,7 @@
 import {deviceTools, nativeElements} from '../ios-mcp-device.mjs';
 import {deviceChannel} from './sdk-device.mjs';
 import {digest} from './device.mjs';
-import {imageFilter,privateLine,protectedText} from './visual-image.mjs';
+import {imageFilter,privateLine} from './visual-image.mjs';
 import {withFrame} from './visual-frame.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -22,10 +22,9 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
   const api=factory({session,initialContext,folder,agentOnly:true,allowBusinessWrites,allowPaymentEntry:allowBusinessWrites,remaining,onTimeout:()=>{uncertain=true;}});
   const render=vision && imageFilter({tools,work});
   const read=()=>api.invoke(context===native?'get_native_elements':'get_web_elements',{});
-  const valid=data=>!data.blocked && !data.loading && !data.elements.some(e=>
-    protectedText(e.label) && !/^(拍照上传|未能识别到题目)$/.test(e.label));
+  const valid=data=>!data.blocked && !data.loading;
   function remember(data){
-    if(!valid(data))throw Error('受保护或尚未加载');
+    if(!valid(data))throw Error('页面不可读取或尚未加载');
     const key=pageKey(data);
     root??=key;last=key;returned=root===key;
     if(!returned)leftOrigin=true;
@@ -38,8 +37,7 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
     return fresh;
   }
   function sanitize(view){
-    const elements=view.elements.map(e=>privateLine(e.label)||privateLine(e.context)?
-      {...e,label:'[已隐藏]',context:'',clickable:false,search:false}:e);
+    const elements=view.elements;
     if(navigation && view.surface===native){
       // Keep duplicate labels distinguishable without exposing coordinates.
       const peers=elements.filter(e=>e.label===navigation.text && e.clickable && Number.isFinite(e.y));
@@ -107,14 +105,14 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
     if(name==='compare_evidence'){
       // Compare immutable observations in the worker. Never evaluate model code.
       const label=args.text;
-      if(typeof label!=='string'||!label.trim()||label.length>100||privateLine(label))return {error:'请使用非敏感页面文案'};
+      if(typeof label!=='string'||!label.trim()||label.length>100)return {error:'请使用有效页面文案'};
       const key=digest(normalize(label));
       channel.events.push({tool:name,ok:true});
       return {counts:frames.map(f=>f.counts[key]??0),observations:frames.length,scope:'visible-only'};
     }
     if(name==='get_screenshot' && render){
       const image=await withFrame(api,context,[],async frame=>{
-        if(frame.loading || nativeElements(frame.tree).some(e=>protectedText(e.label)))return;
+        if(frame.loading)return;
         return render(await api.visual('image'),{aspect:frame.width/frame.height,mask:frame.mask,assertion:true});
       }).catch(error=>{if(error.code==='RESTORE_FAILED')uncertain=true;});
       if(uncertain)return {error:'上下文未恢复'};
@@ -144,8 +142,7 @@ export function directDevice({session,initialContext=native,folder,tools,work,vi
       let view;
       try{view=await read();}catch(error){if(uncertain || attempt===4)throw error;}
       if(view && valid(view)){remember(view);return root;}
-      if(view?.blocked || view?.elements?.some(e=>protectedText(e.label) && !/^(拍照上传|未能识别到题目)$/.test(e.label)))
-        throw Error('接管现场包含受保护控件');
+      if(view?.blocked)throw Error('接管现场不可读取');
       await delay(400);
     }
     throw Error('未能确认接管现场');

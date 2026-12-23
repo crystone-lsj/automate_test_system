@@ -7,7 +7,7 @@ import re
 from PIL import Image
 
 from device.contract import AdapterError, Binding, Capability, ErrorCode, Gesture, WriteGrant
-from .privacy import label, login_surface, protected
+from .privacy import label, login_surface
 from .traces import digest
 
 READS = {"screenshot", "inspect_native", "inspect_dom", "list_webviews", "get_device_state",
@@ -148,14 +148,10 @@ def resolve(a, request, *, element=None):
     allow_login_field = (tool == "input" and login_surface(s) and
                          any(e.kind.lower() in {"password", "securetextfield", "textfield", "input"}
                              for e in touched))
-    sensitive = any((BLOCK.search(e.label) and not allow_login_field) or e.kind == "keyboard"
-                    for e in touched)
-    if tool != "input" or not login_surface(s):
-        sensitive = sensitive or any(e.kind == "password" for e in touched)
-    require(not sensitive, "凭据或系统操作不可执行")
+    # Agent actions are unrestricted at the page level. Device ownership,
+    # foreground checks and uncertain-result handling remain enforced below.
     if tool == "input":
-        require(login_surface(s) or not protected(s), "受保护页面只允许登录表单输入")
-        require(not BLOCK.search(request["text"]), "不能输入验证码或系统凭据")
+        require(isinstance(request["text"], str), "输入内容无效")
         if login_surface(s):
             credentials = getattr(a.session, "credentials", None)
             require(credentials and request["text"] in set(credentials),
@@ -180,7 +176,8 @@ def resolve(a, request, *, element=None):
         # A pure coordinate can be an unnamed control. Never replay an unclassified touch.
         key = digest([a.original, a.node, s.page, effect, title or (target.role if target else p)])
         grant = WriteGrant(key,1,1)
-    require(not grant or tool != "double_tap", "不可双击可能写入的目标")
+    # Double taps are allowed; the host still records every write and freezes
+    # when the device reports an unknown result.
     capability = {"back":Capability.BACK, "swipe":Capability.SCROLL, "input":Capability.INPUT}.get(tool, Capability.TAP)
     if element and element.role in {"web:back","visual:back"}:
         capability = Capability.BACK

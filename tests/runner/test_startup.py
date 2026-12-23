@@ -38,7 +38,7 @@ class StartupTest(unittest.TestCase):
              Element("login-1", "password", "login:password", True, "请输入密码", "password", (0, 60, 180, 50))),
             (390, 844), "portrait", 3, 0)
         self.assertTrue(login_surface(attempt.snap))
-        self.assertTrue(protected(attempt.snap))
+        self.assertFalse(protected(attempt.snap))
         command = resolve(attempt, {"tool": "input", "points": [100, 100],
                                     "text": "test-password"})
         self.assertEqual(command.tool, "input")

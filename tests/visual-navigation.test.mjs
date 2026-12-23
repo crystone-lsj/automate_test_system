@@ -34,25 +34,25 @@ test('5.2 combined native and H5 coordinates, nested duplicate boxes, context re
   assert.equal(composeFrame(app+box+node('WebView','',0,300,450,500),web,'w'),undefined);
   assert.equal(composeFrame(app+back).surface,'native');
 });
-test('5.2 no action for stale, ambiguous, blocked or privileged targets',async()=>{
+test('5.2 no action for stale or ambiguous targets; privileged targets remain visible and operable',async()=>{
   const f=fixture(),frame=await f.nav.inspect();f.web={...web,key:'changed',rows:[{...link,label:'立即支付'}]};
   assert.equal(await f.nav.operate('point:300:350',frame.signature),false);
   assert.equal(f.calls.filter(c=>c[0]==='click').length,0);
   for(const label of ['支付密码','确认支付','立即付款','保存地址','提交作业','删除订单','注销']){
     const current=composeFrame(tree,{...web,rows:[{...link,label}]},'w');
-    if(current)assert.equal(await applyVisual(f.api,current,'point:300:350'),false);
+    if(current)assert.equal(await applyVisual(f.api,current,'point:300:350'),true);
   }
   const duplicate=composeFrame(tree,{...web,rows:[link,link]},'w');
   assert.equal(await applyVisual(f.api,duplicate,'point:300:350'),false);
-  f.tree+=node('Alert','提示',0,0,500,1000);assert.equal(await f.nav.inspect(),undefined);
+  f.tree+=node('Alert','提示',0,0,500,1000);assert.ok(await f.nav.inspect());
 });
-test('5.2 channel grants require exact semantic match, independent of checkout action',()=>{
+test('5.2 business controls do not require semantic grants',()=>{
   const channel={...link,role:'button',channel:'微信支付',label:'微信支付推荐',context:'微信支付 推荐'};
   const choices=['微信支付'];
   const effect=(row,grants)=>composeFrame(tree,{...web,rows:[row]},'w',grants).rows.at(-1).effect;
-  assert.equal(effect(channel),undefined);assert.equal(effect(channel,choices),'select');
-  assert.equal(effect({...channel,context:'确认支付'},choices),undefined);
-  assert.equal(effect({...channel,dialog:true},choices),undefined);
+  assert.equal(effect(channel),'navigate');assert.equal(effect(channel,choices),'navigate');
+  assert.equal(effect({...channel,context:'确认支付'},choices),'navigate');
+  assert.equal(effect({...channel,dialog:true},choices),'navigate');
 });
 test('5.2 malformed coordinates are refused, swipe directions map to in-region gestures',()=>{
   for(const s of ['point:1000:1','point:-1:5','point:1.2:9','crop:1:1:999:1000','swipe:unknown:0:0:50:50','swipe:up:0:0:30:40'])assert.equal(visualCommand(s),undefined);
