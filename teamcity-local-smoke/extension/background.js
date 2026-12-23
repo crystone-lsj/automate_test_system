@@ -53,6 +53,16 @@ chrome.downloads.onChanged.addListener(({id, state}) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message.action === 'status') {
+    (async () => {
+      try {
+        respond(await localMessage({action: 'status'}));
+      } catch (error) {
+        respond({ok: false, message: error.message});
+      }
+    })();
+    return true;
+  }
   if (message.action !== 'start') return;
   const senderOrigin = sender.origin ?? URL.parse(sender.url ?? '')?.origin;
   if (!Number.isInteger(sender.tab?.id) || sender.frameId !== 0 || senderOrigin !== teamcity

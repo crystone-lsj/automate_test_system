@@ -17,6 +17,15 @@ class Control:
     selected: bool
     enabled: bool
     covers: tuple = ()
+    # Keep the native field state instead of reducing it to a tap-able flag.
+    # Login pages can contain an iOS AutoFill overlay that covers an already
+    # populated account field.  The field is still valid input state even
+    # when its center is temporarily not actionable.
+    value: str = ""
+    placeholder: str = ""
+    focused: bool = False
+    secure: bool = False
+    raw_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -31,12 +40,20 @@ class Screen:
 
 
 def actionable(element):
-    if not element.enabled or element.secure:
+    # Secure text fields are still normal native input controls.  The secure
+    # flag only describes how iOS renders the value; it must not turn the
+    # control off for WDA input or for login page discovery.
+    if not element.enabled:
         return False
-    if element.role != "tab":
-        return not element.covered_by
-    # Floating iPad tabs overlap adjacent tabs and card edges. Test the
-    # actual centre used by Session.tap, not intersection of bounding boxes.
+    if not element.covered_by:
+        return True
+    # A sibling control can overlap the edge of a larger control without
+    # preventing the larger control from receiving input. This is the layout
+    # used by the native login password field: the 40x40 show-password button
+    # sits on the field's right edge. Tapwright reports that sibling in
+    # ``covered_by``; treating any intersection as a disabled field prevents
+    # the password field from ever being focused and the keyboard from
+    # appearing. Test the point used for the focus/tap instead.
     x, y = element.center
     return not any(left <= x <= left+w and top <= y <= top+h
                    for left, top, w, h in (bar.rect for bar in element.covered_by))
@@ -60,6 +77,19 @@ class Tapwright:
         try:
             return self.loop.run(asyncio.wait_for(coro, timeout))
         except Exception as exc:
+            # Tapwright distinguishes an action that was deliberately not sent
+            # (for example a point that is not an input or a stale target) from
+            # a transport failure.  Do not collapse Refused into
+            # ``outcome_unknown``: the login flow can safely re-observe and
+            # retry an action that never reached WDA.
+            if type(exc).__name__ == "Refused":
+                code = getattr(exc, "code", "refused")
+                mapped = {
+                    "stale": ErrorCode.STALE,
+                    "not_found": ErrorCode.TARGET,
+                    "ambiguous": ErrorCode.TARGET,
+                }.get(code, ErrorCode.DENIED)
+                raise AdapterError(mapped, f"tapwright_refused:{code}: {exc}") from None
             if not sending and type(exc).__name__ == "PasscodeNeeded":
                 raise AdapterError(ErrorCode.DENIED, "请在设备上用锁屏密码解锁后重试") from None
             code = ErrorCode.TIMEOUT if isinstance(exc, TimeoutError) else ErrorCode.OFFLINE
@@ -128,7 +158,11 @@ class Tapwright:
             raise AdapterError(ErrorCode.MISSING, "屏幕缩放不可用")
         items = tuple(Control(e.ref, e.role, "" if e.secure else e.label, tuple(e.rect), e.selected,
                               actionable(e),
-                              tuple((b.kind, b.rect) for b in e.covered_by)) for e in snap.tree.items)
+                              tuple((b.kind, b.rect) for b in e.covered_by),
+                              value="" if e.secure else (e.value or ""),
+                              placeholder=e.placeholder or "",
+                              focused=bool(e.focused), secure=bool(e.secure),
+                              raw_enabled=bool(e.enabled)) for e in snap.tree.items)
         return Screen(app, tuple(map(round, self.session.screen)), scale, items,
                       bool(snap.tree.alert), snap.tree.keyboard,
                       (snap.tree.top_inset or 0, snap.tree.bottom_inset or 0))
@@ -194,12 +228,13 @@ class Tapwright:
         dy = span * (0.28 if direction == "down" else -0.28)
         self.call(self.session.scroll(x, y+dy, x, y-dy), 18, sending=True)
 
-    def send(self, action, item, value):
+    def send(self, action, item, value, *, replace=False, no_tap=False):
         if self.front() != APP:
             raise AdapterError(ErrorCode.DENIED)
         target = self.target(ref=item.ref)
         if action == "input":
-            command = self.session.type_text(value, target=target, submit=False)
+            command = self.session.type_text(value, replace=replace, target=target,
+                                             submit=False, no_tap=no_tap)
         elif action == "scroll":
             x, y, w, h = item.rect
             start, end = (0.75, 0.25) if value == "down" else (0.25, 0.75)

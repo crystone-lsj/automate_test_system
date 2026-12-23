@@ -112,7 +112,7 @@ PY
 
 print "测试设备：$device"
 print "测试包构建：$build"
-print '正在校验并安装签名 WDA 和测试 IPA。'
+print '正在校验签名 WDA，并检查测试 IPA 是否已安装。'
 if [[ ${IOS_SMOKE_SKIP_WDA_INSTALL:-0} == 1 ]]; then
   "$python_bin" -m platforms.ios.provision --device "$device" --ipa "$ipa"
 else

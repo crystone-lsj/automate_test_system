@@ -86,6 +86,11 @@ def active_lock(path):
     return True
 
 
+def lock_status():
+    """Report the local runner lock and remove a lock owned by a dead PID."""
+    return active_lock(LAUNCHER.parent / '.ios-smoke-tools/one-click.lock')
+
+
 def respond(message):
     if not os.access(LAUNCHER, os.X_OK):
         raise ValueError('找不到可执行的本机冒烟启动脚本。')
@@ -95,6 +100,8 @@ def respond(message):
     ]
     if not any(os.access(path, os.X_OK) for path in python_candidates):
         raise ValueError('请先运行「安装学什么测试环境.command」。')
+    if message.get('action') == 'status':
+        return {'ok': True, 'running': lock_status()}
     if message.get('action') == 'launch':
         if active_lock(LAUNCHER.parent / '.ios-smoke-tools/one-click.lock'):
             raise ValueError('已有测试在运行，结束后可再次点击。')

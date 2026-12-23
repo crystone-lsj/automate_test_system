@@ -1,8 +1,9 @@
 """Agent-visible page evidence.
 
-All in-app pages are now observable by the Agent. Business write permissions
-remain enforced by the action policy and device boundary; this module no
-longer hides page screenshots, DOM facts, or native labels based on the page.
+All in-app pages are observable by the Agent. This module does not redact
+screenshots, DOM facts, native labels, or business fields. Agent action choice
+is also not filtered here; only the device transport still validates the
+current session and foreground application.
 """
 from io import BytesIO
 import re

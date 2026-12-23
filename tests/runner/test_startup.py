@@ -6,6 +6,8 @@ from unittest.mock import Mock, patch
 
 from device.contract import AdapterError, DeviceContext, ErrorCode, Capability, Element, Snapshot
 from platforms.ios.adapter import IOSAdapter
+from platforms.ios.adapter import identify
+from platforms.ios.native import actionable
 from platforms.ios.bindings import POLICY
 from runner.engine import Attempt
 from runner.privacy import login_surface, protected
@@ -14,15 +16,62 @@ from runner.tools import resolve
 from tests.contract.fake import FakeDevice
 
 
-def control(label, role="button", *, enabled=True, selected=False, rect=(0, 0, 100, 44)):
-    return SimpleNamespace(label=label, role=role, enabled=enabled, selected=selected, rect=rect)
+def control(label, role="button", *, enabled=True, selected=False, rect=(0, 0, 100, 44),
+            value="", placeholder="", focused=False, secure=False, raw_enabled=None):
+    return SimpleNamespace(label=label, role=role, enabled=enabled, selected=selected, rect=rect,
+                           value=value, placeholder=placeholder, focused=focused, secure=secure,
+                           raw_enabled=enabled if raw_enabled is None else raw_enabled)
 
 
 def page(*items, size=(1024, 1366)):
-    return SimpleNamespace(items=items, size=size)
+    return SimpleNamespace(items=items, size=size, alert=False, keyboard=False)
 
 
 class StartupTest(unittest.TestCase):
+    def test_secure_native_input_remains_actionable(self):
+        element = SimpleNamespace(enabled=True, secure=True, role="secureTextField", center=(0, 0), covered_by=())
+        self.assertTrue(actionable(element))
+
+    def test_input_with_edge_overlay_remains_actionable_at_its_focus_point(self):
+        # The password field is 30..384 wide; the show-password button covers
+        # only its right edge. The field centre is still a valid WDA focus
+        # point and must not be filtered out of the login form.
+        overlay = SimpleNamespace(rect=(344, 297, 40, 40))
+        element = SimpleNamespace(enabled=True, secure=True, role="input",
+                                  center=(207, 317), covered_by=(overlay,))
+        self.assertTrue(actionable(element))
+
+    def test_input_whose_focus_point_is_covered_is_not_actionable(self):
+        overlay = SimpleNamespace(rect=(180, 290, 60, 60))
+        element = SimpleNamespace(enabled=True, secure=False, role="input",
+                                  center=(207, 317), covered_by=(overlay,))
+        self.assertFalse(actionable(element))
+
+    def test_login_page_is_identified_as_native(self):
+        screen = page(control("密码登录", "header"),
+                      control("", "textField"), control("", "secureTextField"),
+                      control("登录", "button"))
+        self.assertEqual(identify(screen), "login")
+
+    def test_password_step_inputs_both_native_fields_and_taps_login(self):
+        adapter = IOSAdapter("iPad")
+        adapter.native = Mock()
+        adapter.context = object()
+        screen = page(control("", "textField"), control("", "secureTextField"),
+                      control("登录", "button"))
+        adapter.native.screen.return_value = screen
+        adapter.native.session.dismiss_keyboard.return_value = object()
+        adapter._password_login_step(screen, {
+            "id": "password_login", "kind": "password_login_if_present",
+            "input_roles": ["textField", "secureTextField"],
+            "submit_labels": ["登录"], "submit_roles": ["button"]
+        }, "test-phone", "test-password")
+        self.assertEqual(adapter.native.send.call_count, 3)
+        self.assertEqual(adapter.native.send.call_args_list[0].args[0], "input")
+        self.assertEqual(adapter.native.send.call_args_list[1].args[0], "input")
+        self.assertEqual(adapter.native.send.call_args_list[1].args[2], "test-password")
+        self.assertEqual(adapter.native.send.call_args_list[2].args[0], "tap")
+
     def test_agent_can_use_configured_credentials_on_protected_login_surface(self):
         root = Path(__file__).resolve().parents[2] / "学什么测试用例仓库"
         flow = load(root, "ios", {"ios": POLICY})["ios-login"]
@@ -93,6 +142,157 @@ class StartupTest(unittest.TestCase):
                 "input_roles": ["textField", "secureTextField"],
                 "submit_labels": ["登录"]}, None, None)
         self.assertEqual(caught.exception.code, ErrorCode.MISSING)
+
+    def test_password_step_retries_a_refused_native_input_after_reobserve(self):
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        first = page(control("账号", "input", rect=(10, 100, 300, 48)),
+                     control("密码", "input", rect=(10, 180, 300, 48)),
+                     control("登录", "button", rect=(10, 260, 300, 48)))
+        adapter.native = Mock()
+        adapter.native.screen.side_effect = [first] * 12
+        adapter.native.send.side_effect = [
+            AdapterError(ErrorCode.DENIED, "tapwright_refused:not_actionable"),
+            None, None, None,
+        ]
+        adapter.native.session.dismiss_keyboard.return_value = object()
+        self.assertTrue(adapter._password_login_step(first, {
+            "id": "password_login", "kind": "password_login_if_present",
+            "input_roles": ["input"], "submit_labels": ["登录"],
+            "submit_roles": ["button"]}, "test-phone", "test-password"))
+        self.assertEqual(adapter.native.send.call_count, 4)
+
+    def test_password_step_waits_for_password_form_after_tab_transition(self):
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        transitional = page(control("账号", "input", rect=(10, 100, 300, 48)))
+        ready = page(control("账号", "input", rect=(10, 100, 300, 48)),
+                     control("密码", "input", rect=(10, 180, 300, 48)),
+                     control("登录", "button", rect=(10, 260, 300, 48)))
+        adapter.native = Mock()
+        adapter.native.screen.side_effect = [ready] * 12
+        adapter.native.session.dismiss_keyboard.return_value = object()
+        self.assertTrue(adapter._password_login_step(transitional, {
+            "id": "password_login", "kind": "password_login_if_present",
+            "input_roles": ["input"], "submit_labels": ["登录"],
+            "submit_roles": ["button"]}, "test-phone", "test-password"))
+        self.assertEqual(adapter.native.send.call_count, 3)
+
+    def test_password_step_reobserves_after_account_auto_focus_switch(self):
+        before = page(control("", "input", rect=(10, 100, 300, 48)),
+                      control("", "input", enabled=False, rect=(10, 180, 300, 48)),
+                      control("登录", "button", rect=(10, 260, 300, 48)))
+        after = page(control("", "input", rect=(10, 100, 300, 48)),
+                     control("", "input", rect=(10, 180, 300, 48)),
+                     control("登录", "button", rect=(10, 260, 300, 48)))
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        adapter.native = Mock()
+        # Initial read, fresh account target, then the app's post-account
+        # focus transition and fresh password target.
+        adapter.native.screen.side_effect = [before, before] + [after] * 12
+        adapter.native.session.dismiss_keyboard.return_value = object()
+        self.assertTrue(adapter._password_login_step(before, {
+            "id": "password_login", "kind": "password_login_if_present",
+            "input_roles": ["input"], "submit_labels": ["登录"],
+            "submit_roles": ["button"]}, "test-phone", "test-password"))
+        self.assertEqual(adapter.native.send.call_args_list[0].args[0], "input")
+        self.assertEqual(adapter.native.send.call_args_list[1].args[2], "test-password")
+
+    def test_password_step_skips_prefilled_account_under_autofill_overlay(self):
+        # This is the real failure shape: iOS has restored the account and its
+        # AutoFill bubble covers the account's focus point, while the password
+        # field is still empty. The runner must not append the phone again or
+        # wait for an account transition that already happened.
+        screen = page(
+            control("", "textField", enabled=False, raw_enabled=True,
+                    value="13800138000", rect=(10, 100, 300, 48)),
+            control("请输入密码", "secureTextField", secure=True,
+                    rect=(10, 180, 300, 48)),
+            control("登录", "button", rect=(10, 260, 300, 48)),
+        )
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        adapter.native = Mock()
+        adapter.native.screen.return_value = screen
+        adapter.native.session.dismiss_keyboard.return_value = object()
+
+        self.assertTrue(adapter._password_login_step(screen, {
+            "id": "password_login", "kind": "password_login_if_present",
+            "input_roles": ["textField", "secureTextField"],
+            "submit_labels": ["登录"], "submit_roles": ["button"]
+        }, "13800138000", "test-password"))
+
+        calls = adapter.native.send.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args[0], "input")
+        self.assertEqual(calls[0].args[2], "test-password")
+        self.assertTrue(calls[0].kwargs["replace"])
+        self.assertEqual(calls[1].args[0], "tap")
+
+    def test_password_step_replaces_prefilled_wrong_account(self):
+        screen = page(
+            control("", "textField", value="13900139000", rect=(10, 100, 300, 48)),
+            control("请输入密码", "secureTextField", secure=True,
+                    rect=(10, 180, 300, 48)),
+            control("登录", "button", rect=(10, 260, 300, 48)),
+        )
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        adapter.native = Mock()
+        adapter.native.screen.return_value = screen
+        adapter.native.session.dismiss_keyboard.return_value = object()
+
+        self.assertTrue(adapter._password_login_step(screen, {
+            "id": "password_login", "kind": "password_login_if_present",
+            "input_roles": ["textField", "secureTextField"],
+            "submit_labels": ["登录"], "submit_roles": ["button"]
+        }, "13800138000", "test-password"))
+
+        calls = adapter.native.send.call_args_list
+        self.assertEqual(calls[0].args[2], "13800138000")
+        self.assertTrue(calls[0].kwargs["replace"])
+        self.assertEqual(calls[1].args[2], "test-password")
+
+    def test_check_login_accepts_already_open_password_form(self):
+        screen = page(
+            control("", "textField", value="13800138000", rect=(10, 100, 300, 48)),
+            control("请输入密码", "secureTextField", secure=True,
+                    rect=(10, 180, 300, 48)),
+            control("登录", "button", rect=(10, 260, 300, 48)),
+        )
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        adapter.native = Mock()
+        adapter.native.front.return_value = "com.student.learnwhat"
+        adapter.native.screen.return_value = screen
+
+        self.assertFalse(adapter.check_login())
+        adapter.native.send.assert_not_called()
+
+    def test_startup_login_steps_skip_entry_when_form_is_already_open(self):
+        screen = page(
+            control("", "textField", value="13800138000", rect=(10, 100, 300, 48)),
+            control("请输入密码", "secureTextField", secure=True,
+                    rect=(10, 180, 300, 48)),
+            control("登录", "button", rect=(10, 260, 300, 48)),
+        )
+        adapter = IOSAdapter("iPhone")
+        adapter.context = object()
+        adapter.native = Mock()
+        adapter.native.front.return_value = "com.student.learnwhat"
+        adapter.native.screen.return_value = screen
+        alert_snapshot = SimpleNamespace(tree=SimpleNamespace(alert=None, items=[]))
+        adapter.native.session.snapshot.return_value = alert_snapshot
+        adapter.native.call.return_value = alert_snapshot
+
+        adapter.execute_case_setup([
+            {"id": "open_login_entry", "kind": "tap_if_present",
+             "labels": ["点击登录"], "roles": ["button"], "required": True},
+            {"id": "switch_to_password_login", "kind": "tap_if_present",
+             "labels": ["密码登录"], "roles": ["button"], "required": True},
+        ])
+        adapter.native.send.assert_not_called()
 
     def test_first_card_step_selects_widest_visible_card(self):
         adapter = IOSAdapter("iPad")

@@ -10,7 +10,7 @@ from assertions.business import identity
 from assertions.evidence import combine
 from assertions.verifier import visual_check
 from assertions.visual import parse
-from device.contract import AdapterError, ErrorCode
+from device.contract import AdapterError, ErrorCode, Gesture
 from device.queue import Owner
 from .traces import digest, signature
 from . import runtime
@@ -77,7 +77,7 @@ def bounded(client, context, limit, method="choose"):
 
 
 class Session:
-    def __init__(self, trace=None, planner=None, *, seconds=180, request_seconds=35, max_actions=16,
+    def __init__(self, trace=None, planner=None, *, seconds=None, request_seconds=35, max_actions=None,
                  explore=()):
         self.planner = planner
         self.explore = frozenset(explore)
@@ -113,7 +113,8 @@ class Session:
         a.log("takeover", error=exc.code, incident=self.incidents, owner=Owner.AGENT)
         recent, outcome = [], "未恢复"
         try:
-            outcome = self.loop(a, exc, recent, start + self.seconds)
+            deadline = None if self.seconds is None else start + self.seconds
+            outcome = self.loop(a, exc, recent, deadline)
             if outcome:
                 self.recovered += 1
                 a.log("resume", resume_at=outcome, owner=Owner.SCRIPT, actions=len(recent))
@@ -142,19 +143,20 @@ class Session:
             if err.code not in {ErrorCode.MISSING,ErrorCode.TIMEOUT,ErrorCode.TARGET}:
                 raise
             a.log("screenshot_unavailable",error=err.code)
-        if image and self.calls < 60:
+        if image:
             try:
                 if self.planner is None:
                     from .model import Planner
                     self.planner = Planner()
                 if hasattr(self.planner,"extract"):
-                    remaining = deadline-time.monotonic()
-                    if remaining <= 0:
+                    remaining = None if deadline is None else deadline-time.monotonic()
+                    if remaining is not None and remaining <= 0:
                         raise AdapterError(ErrorCode.TIMEOUT)
                     self.calls += 1
                     self.vision_calls += 1
                     payload = dict(masked=False,image=b64encode(image).decode("ascii"),image_size=size)
-                    result,tokens = bounded(self.planner,payload,min(self.request_seconds,remaining),"extract")
+                    limit = self.request_seconds if remaining is None else min(self.request_seconds, remaining)
+                    result,tokens = bounded(self.planner,payload,limit,"extract")
                     self.tokens += tokens
                     reading = parse(result)
                     current,_ = frame(a.snap,a.queue.screenshot(a.ticket))
@@ -177,7 +179,7 @@ class Session:
             source.append("native")
         if query == "inspect_dom" or (visual["status"] != "PASS" and query not in {"screenshot","inspect_native","list_webviews"}
                 and a.needs_dom(result) and not a.dom_error):
-            if time.monotonic() < deadline:
+            if deadline is None or time.monotonic() < deadline:
                 a.inspect_controls(explicit=query=="inspect_dom")
                 if a.snap.snapshot_id != raw.snapshot_id:
                     raise AdapterError(ErrorCode.STALE)
@@ -191,8 +193,6 @@ class Session:
         return image,size
 
     def decide(self, a, exc, recent, deadline, query, feedback, capture):
-        if self.calls >= 60:
-            raise AdapterError(ErrorCode.TIMEOUT, "本轮模型预算已用完")
         if self.planner is None:
             from .model import Planner
             self.planner = Planner()
@@ -203,7 +203,8 @@ class Session:
                        error_detail=clean(str(exc)), business=business_context(a, private),
                        original_bound=bool(a.original), recent=[dict(r) for r in recent],
                        masked=private, session=self.history.copy(), incident=self.incidents,
-                       observation=query, feedback=feedback)
+                       observation=query, feedback=feedback,
+                       agent_action_policy="unrestricted_in_app")
         if login_surface(a.snap) and self.credentials:
             context["login_credentials"] = {
                 "phone": self.credentials[0], "password": self.credentials[1],
@@ -223,14 +224,15 @@ class Session:
             context["recent"][-1] = dict(recent[-1])
         context["screen_key"] = key
         context["visits"] = 1+sum(r["before"] == key for r in recent)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
             raise AdapterError(ErrorCode.TIMEOUT)
         self.calls += 1
         a.log("model_input", page=a.snap.page, mode="controls" if fallback else "vision",
               image_size=context.get("image_size"), image_included=bool(image), masked=private,
               observation=query, checkpoints=len(a.flow.nodes), path_length=len(a.path))
-        request, tokens = bounded(self.planner, context, min(self.request_seconds, remaining))
+        limit = self.request_seconds if remaining is None else min(self.request_seconds, remaining)
+        request, tokens = bounded(self.planner, context, limit)
         self.tokens += tokens
         tool = validate(request)
         a.log("decision",action=tool, page=a.snap.page, screen=key)
@@ -273,19 +275,43 @@ class Session:
             p = request["points"]
             if not same_pixels(pixels(view.image,p),pixels(current,p)):
                 raise AdapterError(ErrorCode.STALE,"目标区域发生变化")
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise AdapterError(ErrorCode.TIMEOUT)
         return resolve(a,request,element=element)
+
+    def direct_gesture(self, a, request, deadline):
+        """Convert the Agent's tool call directly into a WDA gesture.
+
+        This path intentionally does not resolve business bindings, classify
+        writes, or ask the runner whether the action is allowed. The Agent has
+        the device lease during takeover; only the wire format and current
+        session ticket are required to send the gesture.
+        """
+        tool = validate(request)
+        if tool in READS or tool == "stop":
+            raise AdapterError(ErrorCode.DENIED, "读取工具不能作为设备动作")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AdapterError(ErrorCode.TIMEOUT)
+        points = list(request.get("points", []))
+        width, height = a.snap.viewport
+        absolute = tuple((points[i] / 1000) * (width if i % 2 == 0 else height)
+                         for i in range(len(points)))
+        duration = request.get("duration_ms", 0) or {"swipe": 400, "long_press": 700}.get(tool, 0)
+        return Gesture(a.snap.snapshot_id, tool, absolute, request.get("text", ""), duration)
 
     def loop(self, a, exc, recent, deadline):
         reconnected = False
         idle = retries = 0
         query, feedback = None, None
         reads = []
-        while time.monotonic() < deadline:
+        # Always keep a capture value available.  In particular, an unknown
+        # device receipt still goes through the same observation-first Agent
+        # loop; it must never reach decide() with an unbound capture.
+        capture = (None, None)
+        while deadline is None or time.monotonic() < deadline:
             try:
                 a.refresh_agent()
-                if exc.code != ErrorCode.UNKNOWN and not a.terminal:
+                if not a.terminal:
                     capture = self.observe_goal(a,query,deadline)
                 if query == "inspect_dom":
                     feedback = a.dom_error
@@ -301,20 +327,26 @@ class Session:
                     a.ticket,a.snap = a.queue.reconnect(Owner.AGENT)
                     a.log("reconnected",epoch=a.ticket.context.session_epoch)
                     continue
-                # Agent owns diagnosis of page, assertion and capability
-                # failures. Keep observing until the bounded incident budget
-                # is exhausted. Device loss is handled separately above.
+                # Agent owns diagnosis of page, assertion, capability and
+                # observation failures. Keep the lease and retry observation
+                # until the Agent reaches the goal or stops. Device loss gets
+                # one explicit reconnect, then follows the same retry path.
                 if err.code in {ErrorCode.STALE, ErrorCode.MISSING, ErrorCode.TIMEOUT,
                                 ErrorCode.TARGET, ErrorCode.PAGE, ErrorCode.DENIED,
-                                ErrorCode.ASSERTION} and idle < 5:
+                                ErrorCode.ASSERTION}:
+                    if err.code == ErrorCode.DENIED:
+                        # This is normally a foreground/session boundary, not
+                        # a rejected business action. The Agent cannot safely
+                        # operate another application.
+                        raise
                     idle += 1
                     time.sleep(.35)
                     continue
                 raise
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 break
-            if exc.code == ErrorCode.UNKNOWN or a.terminal:
-                raise AdapterError(exc.code,"未决操作或无续跑断点，保留原检查")
+            if a.terminal:
+                raise AdapterError(exc.code,"无续跑断点，保留原检查")
             if recent:
                 recent[-1].update(after=a.snap.page)
             if a.advance_exploration():
@@ -322,11 +354,9 @@ class Session:
             a.verdict = a.assess(a.snap)
             if a.verdict["state"] == "conflict":
                 a.log("evidence_conflict", reason=a.verdict["reason"])
-                if idle >= 2:
-                    raise AdapterError(ErrorCode.MISSING,"多次复核证据仍冲突")
-                idle += 1
-                time.sleep(.35)
-                continue
+                # A conflict is information for the Agent, not a permission
+                # gate. Let it choose another observation or a direct gesture.
+                feedback = "证据冲突：请重新观察或换一条路径验证目标"
             if a.dom_error:
                 a.verdict["dom_error"] = a.dom_error
             if query in READS:
@@ -353,13 +383,20 @@ class Session:
                 idle += 1
                 time.sleep(.35)
                 continue
-            if len(recent) >= self.max_actions or self.operations >= 48:
+            if self.max_actions is not None and len(recent) >= self.max_actions:
                 break
             try:
                 request,view = self.decide(a,exc,recent,deadline,query,feedback,capture)
             except AdapterError as err:
                 if err.code == ErrorCode.STALE:
                     time.sleep(.2)
+                    continue
+                if err.code == ErrorCode.DENIED:
+                    # A malformed Agent command is feedback for the next
+                    # model turn, not a permission decision or a terminal
+                    # incident.
+                    feedback = str(err)
+                    a.log("invalid_agent_action", reason=feedback)
                     continue
                 if retries < 2 and ("模型响应异常" in str(err) or "模型请求 HTTP 5" in str(err)):
                     retries += 1
@@ -377,31 +414,47 @@ class Session:
             if tool in READS:
                 query = tool
                 if tool == "wait":
-                    time.sleep(min(max(0,deadline-time.monotonic()),(request.get("duration_ms") or 500)/1000))
+                    wait_seconds = (request.get("duration_ms") or 500) / 1000
+                    if deadline is not None:
+                        wait_seconds = min(max(0, deadline-time.monotonic()), wait_seconds)
+                    time.sleep(wait_seconds)
                 continue
             try:
-                command = self.command(a,request,view,deadline)
+                if tool == "tap_element":
+                    ref = request.get("ref", "")
+                    if not ref.isdecimal() or int(ref) >= len(a.snap.elements):
+                        raise AdapterError(ErrorCode.TARGET, "当前页面没有该元素引用")
+                    a.ticket, a.snap = a.queue.agent_tap_element(
+                        a.ticket, a.snap.elements[int(ref)], node_id=a.node)
+                    gesture = None
+                else:
+                    gesture = self.direct_gesture(a, request, deadline)
             except AdapterError as err:
                 if err.code not in {ErrorCode.STALE,ErrorCode.TARGET,ErrorCode.DENIED}:
                     raise
                 feedback = str(err)
-                a.log("discarded",reason=feedback)
+                a.log("invalid_agent_action", reason=feedback)
                 continue
             self.operations += 1
             idle = 0
-            recent.append(dict(intent=command.intent,tool=tool,page=a.snap.page,effect=command.effect,
+            recent.append(dict(intent=tool,tool=tool,page=a.snap.page,effect="agent_direct",
                                before=view.key,points=request.get("points",[]),node=a.node))
             try:
-                a.navigate(command)
+                if gesture is not None:
+                    a.ticket, a.snap = a.queue.agent_gesture(a.ticket, gesture, node_id=a.node)
+                # The Agent may have completed the script's destination
+                # without using a registered binding. Let the normal business
+                # verifier decide whether the handoff can resume.
+                verdict_after = a.assess(a.snap, completed=True)
+                if verdict_after["state"] == "satisfied":
+                    a.sent = True
+                    a.verdict = verdict_after
             except AdapterError as err:
-                if err.code == ErrorCode.DENIED and "禁止重发" in str(err):
-                    feedback = "不会重复发送已记录的可能写入。请核实结果或改用其他路径"
-                    recent[-1]["error"] = err.code.value
-                    continue
                 if err.code not in {ErrorCode.PAGE,ErrorCode.OFFLINE,ErrorCode.STALE,
-                                    ErrorCode.TIMEOUT,ErrorCode.TARGET,ErrorCode.MISSING}:
+                                    ErrorCode.TIMEOUT,ErrorCode.TARGET,ErrorCode.MISSING,
+                                    ErrorCode.UNKNOWN,ErrorCode.DENIED}:
                     raise
                 feedback = str(err)
                 recent[-1]["error"] = err.code.value
                 a.log("navigation_error",error=err.code)
-        raise AdapterError(ErrorCode.TIMEOUT,"接管时间或动作预算耗尽")
+        raise AdapterError(ErrorCode.TIMEOUT,"Agent 未完成目标或主动停止")

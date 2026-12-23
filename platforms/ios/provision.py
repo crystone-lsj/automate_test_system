@@ -243,18 +243,22 @@ def main():
         packages = []
         if args.install_wda and runner is not None:
             packages.append(("WDA ", runner, True))
-        if build:
+        reuse_app = bool(build and existing_apps.get(APP) == build)
+        if reuse_app:
+            print(f"学什么已安装且构建号一致，跳过重新安装 {build}", flush=True)
+        elif build:
             packages.append(("学什么 ", args.ipa.resolve(), False))
-        apps = install_with_tapwright(serial, packages)
+        apps = install_with_tapwright(serial, packages) if packages else dict(existing_apps)
         if args.install_wda:
             installed_apps = apps if runner is not None else {WDA + ".xctrunner": existing_apps[WDA + ".xctrunner"]}
             if WDA + ".xctrunner" not in installed_apps:
                 raise AdapterError(ErrorCode.MISSING, "未找到安装的 WDA")
             print("WDA 安装完成" if runner is not None else "WDA 已复用设备上的安装版本", flush=True)
         if build:
-            if apps.get(APP) != build:
+            installed_apps = apps if not reuse_app else {**existing_apps, **apps}
+            if installed_apps.get(APP) != build:
                 raise AdapterError(ErrorCode.MISSING, "安装后构建号不一致")
-            print("学什么安装完成", build, flush=True)
+            print("学什么已复用设备上的安装版本" if reuse_app else "学什么安装完成", build, flush=True)
 
 
 if __name__ == "__main__":

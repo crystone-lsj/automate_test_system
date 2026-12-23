@@ -103,6 +103,23 @@
     void loadArtifacts(buildId, panel, lookup.signal);
   }
 
+  async function clearFinishedRunMessage() {
+    if (!panel?.isConnected) return;
+    try {
+      const result = await chrome.runtime.sendMessage({action: 'status'});
+      if (!result?.ok || result.running) return;
+      for (const status of panel.querySelectorAll('.gs-smoke-status')) {
+        if (/已有.*测试.*运行|结束后可再次点击/.test(status.textContent ?? '')) {
+          status.textContent = '';
+          const button = status.previousElementSibling;
+          if (button instanceof HTMLButtonElement) button.disabled = false;
+        }
+      }
+    } catch (_) {
+      // A temporary native-messaging failure must not hide the last status.
+    }
+  }
+
   chrome.runtime.onMessage.addListener(message => {
     if (buildPage() !== message.buildId) return;
     const button = Array.from(panel?.querySelectorAll('button') ?? []).find(button => button.dataset.ipa === message.name);
@@ -118,6 +135,9 @@
     scheduled = true;
     requestAnimationFrame(() => { scheduled = false; refresh(); });
   }).observe(document.body, {childList: true, subtree: true});
-  setInterval(refresh, 1000);
+  setInterval(() => {
+    refresh();
+    void clearFinishedRunMessage();
+  }, 1000);
   refresh();
 })();

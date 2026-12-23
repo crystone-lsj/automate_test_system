@@ -22,6 +22,7 @@ def identify(screen):
     if screen.alert:
         return "alert"
     labels = {c.label for c in screen.items if c.enabled}
+    all_labels = {c.label for c in screen.items}
     if "课程详情" in labels and "返回" in labels:
         return "lessons"
     if "播放速度" in labels:
@@ -39,6 +40,15 @@ def identify(screen):
         return "map"
     if "班级详情" in labels:
         return "detail"
+    # The login screen is entirely native (GSLoginView / GSLoginInput).  WDA
+    # reports its account and password fields as textField and
+    # secureTextField, while the title/button labels identify the surface.
+    # Recognize it before falling through to the optional Web Inspector path.
+    input_roles = {re.sub(r"[ _-]", "", c.role.lower()) for c in screen.items}
+    has_login_input = bool(input_roles & {"textfield", "securetextfield", "input"})
+    if has_login_input and (all_labels & {"验证码登录", "密码登录", "登录", "点击登录"}
+                            or any("登录" in label for label in all_labels)):
+        return "login"
     # A title is read-only evidence. Overlap in the accessibility tree must
     # not make it actionable, but the independent DOM can confirm its page.
     titles = [c for c in screen.items if c.role in {"text", "header"} and c.label == "确认订单"
@@ -335,17 +345,26 @@ class IOSAdapter:
         roles = step.get("roles", [])
         return set(roles if isinstance(roles, list) else [roles])
 
+    @staticmethod
+    def _normalize_role(value):
+        """Normalize WDA role spelling (textField/secure text field/etc.)."""
+        return re.sub(r"[ _-]", "", str(value or "").lower())
+
+    @classmethod
+    def _role_matches(cls, actual, expected):
+        return cls._normalize_role(actual) == cls._normalize_role(expected)
+
     def _matching_startup_controls(self, screen, step):
         labels, roles = self._labels(step), self._roles(step)
         return [c for c in screen.items if c.enabled and
                 (not labels or c.label.strip() in labels) and
-                (not roles or c.role.lower() in {r.lower() for r in roles})]
+                (not roles or any(self._role_matches(c.role, r) for r in roles))]
 
     def _tap_startup_control(self, screen, step):
         candidates = self._matching_startup_controls(screen, step)
         if not candidates:
             return False
-        buttons = [c for c in candidates if c.role.lower() == "button"]
+        buttons = [c for c in candidates if self._role_matches(c.role, "button")]
         candidates = buttons or candidates
         if len(candidates) != 1:
             raise AdapterError(ErrorCode.TARGET, f"启动步骤 {step.get('id', step.get('kind'))} 控件无法唯一确定")
@@ -367,7 +386,7 @@ class IOSAdapter:
         candidates = []
         for item in screen.items:
             x, y, w, h = item.rect
-            if item.role.lower() != step.get("arrow_role", "button").lower() or not item.enabled:
+            if not self._role_matches(item.role, step.get("arrow_role", "button")) or not item.enabled:
                 continue
             same_row = abs((y + h / 2) - (title.rect[1] + title.rect[3] / 2)) <= step.get("row_tolerance", 12)
             right_edge = abs(width - (x + w) - margin) <= step.get("edge_tolerance", 12)
@@ -385,39 +404,203 @@ class IOSAdapter:
         return True
 
     def _password_login_step(self, screen, step, phone, password):
-        roles = {r.lower() for r in step.get("input_roles", ["textfield", "securetextfield", "input"])}
-        inputs = [c for c in screen.items if c.enabled and c.role.lower() in roles]
+        roles = tuple(step.get("input_roles", ["textfield", "securetextfield", "input"]))
+        native = self._active()
+
+        def input_controls(current):
+            # Use the native enabled state for discovery.  `enabled` on our
+            # Control is the stricter tapability flag and can be false while
+            # an iOS AutoFill bubble covers an already populated account
+            # field.  That field still belongs to the login form and must be
+            # considered when choosing the password field.
+            controls = [c for c in current.items
+                        if getattr(c, "raw_enabled", c.enabled) and
+                        any(self._role_matches(c.role, expected) for expected in roles)]
+            # Tapwright exposes both TextField and SecureTextField as the
+            # generic ``input`` role.  Their vertical order on the native
+            # login form is stable: account first, password second.
+            return sorted(controls, key=lambda c: (c.rect[1], c.rect[0]))
+
+        inputs = input_controls(screen)
+        # The password tab dismisses the SMS form and builds two native fields
+        # asynchronously.  Do not hand a normal transition to the Agent as a
+        # missing target.  Keep observing this same page for a short bounded
+        # window, then let the normal recovery path take over if the fields
+        # truly never appear.
+        deadline = time.monotonic() + 5
+        while len(inputs) < 2 and time.monotonic() < deadline:
+            time.sleep(.35)
+            try:
+                screen = native.screen(APP)
+            except AdapterError as exc:
+                if exc.code in {ErrorCode.STALE, ErrorCode.TIMEOUT}:
+                    continue
+                raise
+            inputs = input_controls(screen)
         if len(inputs) < 2:
-            return False
+            found = [(c.role, tuple(round(v, 1) for v in c.rect), c.enabled)
+                     for c in screen.items if c.role]
+            raise AdapterError(ErrorCode.TARGET,
+                               f"登录页输入框不足：发现 {found[:12]}")
         if not phone or not password:
             raise AdapterError(ErrorCode.MISSING, "启动步骤需要配置测试账号和密码")
-        plain = next((c for c in inputs if "secure" not in c.role.lower() and "password" not in c.role.lower()), inputs[0])
-        secret = next((c for c in inputs if c is not plain and
-                       ("secure" in c.role.lower() or "password" in c.role.lower())), inputs[1])
-        native = self._active()
-        native.send("input", plain, phone)
-        native.send("input", secret, password)
+
+        def is_password_field(item):
+            role = self._normalize_role(item.role)
+            text = f"{item.label} {getattr(item, 'placeholder', '')}".lower()
+            return (getattr(item, "secure", False) or "securetext" in role or
+                    "password" in role or "密码" in text)
+
+        def split_fields(current):
+            controls = input_controls(current)
+            if len(controls) < 2:
+                return controls, None, None
+            secrets = [c for c in controls if is_password_field(c)]
+            if secrets:
+                secret = min(secrets, key=lambda c: (c.rect[1], c.rect[0]))
+                accounts = [c for c in controls if c is not secret]
+                account = min(accounts, key=lambda c: (c.rect[1], c.rect[0])) if accounts else None
+                return controls, account, secret
+            return controls, controls[0], controls[1]
+
+        def digits(value):
+            return re.sub(r"\D", "", str(value or ""))
+
+        def already_has_phone(item):
+            current = digits(getattr(item, "value", ""))
+            expected = digits(phone)
+            if not current or not expected:
+                return False
+            # Some WDA/iOS versions mask the middle of an autofilled number.
+            return current == expected or (len(current) >= 4 and expected.endswith(current[-4:]))
+
+        def send_field(value, choose, replace=False):
+            # GSLoginView automatically moves focus from the account field to
+            # the password field as soon as the formatted phone number is
+            # complete. That redraws the AX tree. Never reuse the snapshot
+            # captured before the previous input: bind the target from a fresh
+            # observation immediately before every send.
+            last_error = None
+            for attempt in range(3):
+                current = native.screen(APP)
+                current_inputs, account, secret = split_fields(current)
+                target = choose(account, secret, current_inputs)
+                if len(current_inputs) < 2 or target is None:
+                    raise AdapterError(ErrorCode.TARGET, "登录页输入框数量不足")
+                try:
+                    native.send("input", target, value, replace=replace)
+                    return
+                except AdapterError as exc:
+                    last_error = exc
+                    # A focus transition or a WDA redraw can invalidate the
+                    # just-read target before Tapwright sends keys. Re-read
+                    # and retry only errors that prove no stable target was
+                    # available; an unknown receipt is never replayed.
+                    if exc.code not in {ErrorCode.DENIED, ErrorCode.TARGET,
+                                        ErrorCode.STALE} or attempt == 2:
+                        raise
+                    time.sleep(.25)
+            if last_error:
+                raise last_error
+
+        controls_now, account_now, secret_now = split_fields(screen)
+        if len(controls_now) < 2 or account_now is None or secret_now is None:
+            raise AdapterError(ErrorCode.TARGET, "登录页输入框不足或无法区分账号与密码框")
+
+        # iOS may restore the account through AutoFill.  Do not append the
+        # configured account to an already correct value: that prevents the
+        # app's normal account-complete transition and leaves focus on the
+        # account field, which is exactly the state shown in the failure
+        # screenshot.
+        if not already_has_phone(account_now):
+            if not getattr(account_now, "enabled", True):
+                # The account is covered by a transient AutoFill bubble. A
+                # fresh read is safer than sending keys to an obscured point.
+                try:
+                    native.call(native.session.dismiss_keyboard(), 8, sending=True)
+                except AdapterError:
+                    pass
+            send_field(phone, lambda account, secret, items: account, replace=True)
+
+            # The app schedules switchKeyboardResponder() asynchronously after
+            # the account reaches its full formatted length. Give that
+            # transition a fresh read before binding the password field.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                fresh = native.screen(APP)
+                _, _, fresh_secret = split_fields(fresh)
+                if fresh_secret is not None:
+                    break
+                time.sleep(.1)
+
+        # Always bind the password field from a fresh snapshot. Tapwright's
+        # type_text will focus it and verify the focus before sending keys.
+        send_field(password, lambda account, secret, items: secret, replace=True)
         try:
             native.call(native.session.dismiss_keyboard(), 8, sending=True)
         except AdapterError:
             pass
-        screen = self._active().screen(APP)
+        screen = native.screen(APP)
         consent_words = tuple(step.get("consent_words", []))
         if consent_words:
             controls = [c for c in screen.items if c.enabled and not c.selected and
                         any(word in c.label for word in consent_words)]
-            checkboxes = [c for c in controls if c.role.lower() in {"checkbox", "switch", "toggle"}]
+            checkboxes = [c for c in controls if any(self._role_matches(c.role, role)
+                                                     for role in {"checkbox", "switch", "toggle"})]
             controls = checkboxes or controls
             if len(controls) == 1:
                 native.send("tap", controls[0], None)
                 time.sleep(.3)
+        submit_labels = set(step.get("submit_labels", []))
+        submit_roles = step.get("submit_roles")
         submit = [c for c in screen.items if c.enabled and
-                  c.label.strip() in set(step.get("submit_labels", [])) and
-                  (not step.get("submit_roles") or c.role.lower() in {r.lower() for r in step["submit_roles"]})]
+                  c.label.strip() in submit_labels and
+                  (not submit_roles or any(self._role_matches(c.role, expected)
+                                           for expected in submit_roles))]
+        if not submit:
+            # The keyboard dismissal and the login button can be separated by
+            # one native layout pass. Re-observe instead of immediately
+            # converting that pass into a target failure.
+            deadline = time.monotonic() + 3
+            while not submit and time.monotonic() < deadline:
+                time.sleep(.3)
+                screen = native.screen(APP)
+                submit = [c for c in screen.items if c.enabled and
+                          c.label.strip() in submit_labels and
+                          (not submit_roles or any(self._role_matches(c.role, expected)
+                                                   for expected in submit_roles))]
         if len(submit) != 1:
             raise AdapterError(ErrorCode.TARGET, f"启动步骤 {step.get('id', step.get('kind'))} 登录按钮无法唯一确定")
         native.send("tap", submit[0], None)
         return True
+
+    @classmethod
+    def _password_form_present(cls, screen):
+        def is_input(item):
+            return (getattr(item, "raw_enabled", item.enabled) and
+                    any(cls._role_matches(item.role, expected)
+                        for expected in ("input", "textField", "secureTextField")))
+
+        fields = [c for c in screen.items if is_input(c)]
+        if len(fields) < 2:
+            return False
+        return any(getattr(c, "secure", False) or
+                   "securetext" in cls._normalize_role(c.role) or
+                   "password" in cls._normalize_role(c.role) or
+                   "密码" in f"{c.label} {getattr(c, 'placeholder', '')}"
+                   for c in fields)
+
+    def _startup_step_already_satisfied(self, screen, step):
+        """Allow a login flow to resume when the app is already on its form."""
+        kind = step.get("kind")
+        if kind != "tap_if_present":
+            if kind == "tap_unique_if_present" and self._password_form_present(screen):
+                return True
+            return False
+        if self._password_form_present(screen) and step.get("id") in {
+                "open_login_entry", "switch_to_password_login"}:
+            return True
+        return False
 
     def _tap_first_card_if_present(self, screen, step):
         headers = {str(v).strip() for v in step.get("headers", [])}
@@ -447,6 +630,12 @@ class IOSAdapter:
     def check_login(self):
         """Check login state through the real 我的 page, then return home."""
         screen = self.assert_app_ready()
+        # The app can reopen directly on the native password form after a
+        # previous interrupted run or an iOS AutoFill restore. In that state
+        # there is no 我的 tab to tap; the login case should resume at its own
+        # form instead of being blocked by the login-state probe.
+        if identify(screen) == "login" or self._password_form_present(screen):
+            return False
         if not any(item.label.strip() == "我的" for item in screen.items):
             raise AdapterError(ErrorCode.TARGET, "未找到我的入口，无法检查登录状态")
         self._tap_startup_control(screen, {"id": "check_login_profile", "labels": ["我的"],
@@ -496,7 +685,9 @@ class IOSAdapter:
                     time.sleep(.4)
                     continue
                 try:
-                    if kind in {"tap_if_present", "tap_unique_if_present"}:
+                    if self._startup_step_already_satisfied(screen, step):
+                        handled = True
+                    elif kind in {"tap_if_present", "tap_unique_if_present"}:
                         handled = self._tap_startup_control(screen, step)
                     elif kind == "dismiss_row_arrow_if_present":
                         handled = self._dismiss_startup_row_arrow(screen, step)

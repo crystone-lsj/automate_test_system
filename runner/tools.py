@@ -145,17 +145,11 @@ def resolve(a, request, *, element=None):
     known = target and any(b.page == s.page and b.role.replace("{index}",str(a.index)) == target.role
                            and not b.write for b in a.bindings.values())
     title = re.sub(r"\s+", "", target.label if target else "")
-    allow_login_field = (tool == "input" and login_surface(s) and
-                         any(e.kind.lower() in {"password", "securetextfield", "textfield", "input"}
-                             for e in touched))
-    # Agent actions are unrestricted at the page level. Device ownership,
-    # foreground checks and uncertain-result handling remain enforced below.
+    # This resolver is retained for deterministic script/replay commands.
+    # Agent takeover does not call it: Agent gestures go directly through the
+    # queue's WDA path and are not filtered by bindings or write policy.
     if tool == "input":
         require(isinstance(request["text"], str), "输入内容无效")
-        if login_surface(s):
-            credentials = getattr(a.session, "credentials", None)
-            require(credentials and request["text"] in set(credentials),
-                    "登录页只能使用本次运行注入的测试账号或密码")
     nav = (tool in {"swipe","back","hide_keyboard"} or
            (target and (known or via or target.role in {"notice:close","web:notice_close",
             "web:back","visual:back"} or NAV.fullmatch(title) or target.kind=="tab")))
@@ -163,9 +157,6 @@ def resolve(a, request, *, element=None):
     if known and primary and not binding.write and effect not in a.flow.document["forbid"]:
         effect = None
     effect = effect or ("navigate" if nav else "possible_write")
-    # The model is not given a candidate-action allowlist and ordinary
-    # in-app writes are part of exploration. Safety is enforced by the device
-    # boundary, foreground check, write ledger and unknown-outcome freeze.
     # Flow-level forbid metadata remains documentation for the deterministic
     # script and is not an Agent action filter.
     grant = None

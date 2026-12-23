@@ -156,8 +156,10 @@ class NavigationQueue:
             if self._checkpoint is not None:
                 raise AdapterError(ErrorCode.DENIED)
             self.events.append(Event(self._ticket, checkpoint.node_id, "incident", error=error))
-            if error == ErrorCode.UNKNOWN:
-                self._blocked = True
+            # The Agent owns diagnosis after every script error, including an
+            # unknown device receipt. It may observe the page and choose a
+            # recovery path; the script remains paused until verification.
+            self._blocked = False
             self._checkpoint = checkpoint
             self._change_owner(Owner.AGENT)
             self._latest = None
@@ -314,4 +316,54 @@ class NavigationQueue:
                 if exc.code == ErrorCode.UNKNOWN:
                     self._blocked = True
                 self.events.append(Event(ticket, node_id, "error", intent, receipt, exc.code))
+                raise
+
+    def agent_gesture(self, ticket: Ticket, gesture: Gesture, *, node_id="agent") -> tuple[Ticket, Snapshot]:
+        """Send an Agent gesture straight to the device adapter.
+
+        Agent takeover deliberately bypasses business bindings, candidate
+        action checks, and the script write ledger. The queue still owns the
+        WDA transport, session ticket, and post-action observation so the
+        script cannot race the Agent or continue with a stale snapshot.
+        """
+        with self._lock:
+            self._require_owner(Owner.AGENT)
+            if (self._latest is None or ticket != self._ticket or
+                    gesture.snapshot_id != ticket.snapshot_id or
+                    gesture.tool not in {"tap", "input", "swipe", "back", "long_press",
+                                         "double_tap", "hide_keyboard"}):
+                raise AdapterError(ErrorCode.STALE)
+            self._latest = None
+            try:
+                receipt = self._adapter.gesture(gesture)
+                if (not receipt.outcome_known or receipt.before_id != ticket.snapshot_id):
+                    raise AdapterError(ErrorCode.UNKNOWN)
+                if not receipt.sent:
+                    raise AdapterError(ErrorCode.OFFLINE)
+                self.events.append(Event(ticket, node_id, "agent_sent", gesture.tool, receipt))
+                return self._observe()
+            except AdapterError as exc:
+                self.events.append(Event(ticket, node_id, "agent_error", gesture.tool,
+                                         receipt if "receipt" in locals() else None, exc.code))
+                raise
+
+    def agent_tap_element(self, ticket: Ticket, element: Element, *, node_id="agent") -> tuple[Ticket, Snapshot]:
+        """Tap the freshly observed native element without business binding checks."""
+        with self._lock:
+            self._require_owner(Owner.AGENT)
+            if (self._latest is None or ticket != self._ticket or
+                    element.snapshot_id != ticket.snapshot_id):
+                raise AdapterError(ErrorCode.STALE)
+            self._latest = None
+            try:
+                receipt = self._adapter.tap(element)
+                if (not receipt.outcome_known or receipt.before_id != ticket.snapshot_id):
+                    raise AdapterError(ErrorCode.UNKNOWN)
+                if not receipt.sent:
+                    raise AdapterError(ErrorCode.OFFLINE)
+                self.events.append(Event(ticket, node_id, "agent_sent", "tap_element", receipt))
+                return self._observe()
+            except AdapterError as exc:
+                self.events.append(Event(ticket, node_id, "agent_error", "tap_element",
+                                         receipt if "receipt" in locals() else None, exc.code))
                 raise
