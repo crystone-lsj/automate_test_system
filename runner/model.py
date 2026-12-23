@@ -67,6 +67,10 @@ class RunState:
     evidence_dir: str | None = None
     owner: str = "runner"
     events_file: str | None = None
+    handoff_id: str | None = None
+    lease_id: str | None = None
+    agent_session_id: str | None = None
+    host_assertion: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

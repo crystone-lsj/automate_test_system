@@ -10,6 +10,7 @@ from typing import Any
 from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
 
 from .events import EventLog
+from .handoff import build_handoff
 from .model import CaseStep, RunCancelled, RunState, TestCase, utc_now
 
 
@@ -31,6 +32,11 @@ class TestRun:
         self.project_root = project_root
         self.client = client or OfficialTapwrightClient(TapwrightConfig.from_environment(project_root, case.app))
         self.cancel_event = cancel_event or threading.Event()
+        self.last_action: dict[str, Any] | None = None
+        self.last_response: dict[str, Any] | None = None
+        self.handoff: dict[str, Any] | None = None
+        self.keep_device = False
+        self.lease: dict[str, Any] | None = None
         self._write_state()
 
     def cancel(self, reason: str = "user_requested") -> None:
@@ -45,10 +51,10 @@ class TestRun:
             raise RunCancelled(self.state.error or "cancellation requested")
 
     def _write_state(self) -> None:
-        (self.run_dir / "run.json").write_text(
-            json.dumps(self.state.as_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        path = self.run_dir / "run.json"
+        temp = path.with_name(f"run.json.{threading.get_ident()}.tmp")
+        temp.write_text(json.dumps(self.state.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp.replace(path)
 
     def _save_response(self, step_id: str, suffix: str, response: dict[str, Any]) -> None:
         path = self.run_dir / f"{step_id}.{suffix}.json"
@@ -77,11 +83,15 @@ class TestRun:
                 self._check_cancelled()
                 self.state.current_step = step.id
                 self.events.append("step_started", step_id=step.id, tool=step.tool)
+                self.last_action = {"tool": step.tool, "arguments": step.args}
                 response = self._call_step_until_ready(step)
+                self.last_response = response
                 self.events.append("step_passed", step_id=step.id, tool=step.tool)
                 self._write_state()
             self._check_cancelled()
+            self.last_action = {"tool": "look", "arguments": {}}
             final = self.client.call("look", {})
+            self.last_response = final
             self._save_response("final", "look", final)
             final_text = self._text(final)
             missing = [value for value in self.case.final_expect_text if value not in final_text]
@@ -91,10 +101,22 @@ class TestRun:
             self.state.result = "PASS"
             self.events.append("run_completed", result="PASS")
         except AssertionError as exc:
-            self.state.status = "failed"
-            self.state.result = "FAIL"
+            self.state.status = "handoff_required"
+            self.state.result = None
             self.state.error = str(exc)
-            self.events.append("run_failed", result="FAIL", error=str(exc), step_id=self.state.current_step)
+            self.handoff = build_handoff(
+                self.run_dir,
+                self.case,
+                next((step for step in self.case.steps if step.id == self.state.current_step), None),
+                str(exc),
+                self.last_action,
+                self.last_response,
+                self._recent_events(),
+                lease=self.lease,
+            )
+            self.state.handoff_id = self.handoff["handoff_id"]
+            self.keep_device = True
+            self.events.append("handoff_required", reason=str(exc), step_id=self.state.current_step, handoff_id=self.state.handoff_id)
         except RunCancelled as exc:
             self.state.status = "cancelled"
             self.state.result = "CANCELLED"
@@ -106,11 +128,24 @@ class TestRun:
             self.state.error = str(exc)
             self.events.append("run_blocked", result="BLOCKED", error=str(exc), step_id=self.state.current_step)
         finally:
-            self.state.finished_at = utc_now()
+            if not self.handoff:
+                self.state.finished_at = utc_now()
             self._write_state()
-            if manage_daemon:
+            if manage_daemon and not self.keep_device:
                 self.client.stop()
         return self.state
+
+    def _recent_events(self) -> list[dict[str, Any]]:
+        path = self.run_dir / "events.jsonl"
+        if not path.exists():
+            return []
+        values: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                values.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return values[-12:]
 
     def _call_step_until_ready(self, step: CaseStep) -> dict[str, Any]:
         """Call a step and optionally wait for a loading page to expose its text.

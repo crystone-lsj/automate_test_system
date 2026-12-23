@@ -4,3 +4,10 @@ args = ["/Users/mac/Documents/ChatGPT/自动化测试方案研究/test_orchestra
 cwd = "/Users/mac/Documents/ChatGPT/自动化测试方案研究"
 startup_timeout_sec = 20
 tool_timeout_sec = 3600
+
+[mcp_servers.tapwright]
+command = "/Users/mac/Documents/ChatGPT/自动化测试方案研究/.ios-smoke-tools/ft-tw-poc/bin/tapwright"
+args = ["mcp", "--apps", "com.student.learnwhat", "--no-hints"]
+cwd = "/Users/mac/Documents/ChatGPT/自动化测试方案研究"
+startup_timeout_sec = 30
+tool_timeout_sec = 3600

@@ -74,13 +74,23 @@ TOOLS = [
     },
     {
         "name": "takeover_run",
-        "description": "请求 Codex 接管一条已产生 handoff 的运行。第二阶段先建立接管协议。",
+        "description": "让 Codex 获得设备独占租约并创建新的 Agent 接管会话。Agent 只能使用官方 Tapwright MCP。",
         "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}, "owner": {"type": "string", "minLength": 1}}, "required": ["run_id"], "additionalProperties": False},
+    },
+    {
+        "name": "submit_agent_result",
+        "description": "提交 Agent 的结构化结果。宿主会重新 look 并独立断言，最终结果只接受 PASS、FAIL、BLOCKED、UNKNOWN。",
+        "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}, "lease_id": {"type": "string"}, "result": {"oneOf": [{"type": "object"}, {"type": "string"}]}}, "required": ["run_id", "result"], "additionalProperties": False},
+    },
+    {
+        "name": "release_run",
+        "description": "释放 Agent 的设备租约。没有提交结果时，运行会被记为 UNKNOWN。",
+        "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}, "owner": {"type": "string"}}, "required": ["run_id"], "additionalProperties": False},
     },
     {
         "name": "verify_run",
         "description": "读取运行结果并进行宿主侧最终核验。",
-        "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}, "expected_result": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "CANCELLED"]}}, "required": ["run_id"], "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}, "expected_result": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "UNKNOWN", "CANCELLED"]}}, "required": ["run_id"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
@@ -119,6 +129,10 @@ def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any])
         return service.get_handoff(arguments["run_id"])
     if name == "takeover_run":
         return service.takeover_run(arguments["run_id"], str(arguments.get("owner", "codex")))
+    if name == "submit_agent_result":
+        return service.submit_agent_result(arguments["run_id"], arguments["result"], arguments.get("lease_id"))
+    if name == "release_run":
+        return service.release_run(arguments["run_id"], arguments.get("owner"))
     if name == "verify_run":
         return service.verify_run(arguments["run_id"], arguments.get("expected_result"))
     if name == "get_report":
@@ -135,7 +149,7 @@ def main() -> int:
                 continue
             method = request.get("method")
             if method == "initialize":
-                response = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "test_orchestrator", "version": "0.3.0"}}
+                response = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "test_orchestrator", "version": "0.4.0"}}
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": response}, ensure_ascii=False), flush=True)
             elif method == "ping":
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {}}, ensure_ascii=False), flush=True)

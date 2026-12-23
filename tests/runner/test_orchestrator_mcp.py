@@ -38,6 +38,29 @@ class SlowFakeTapwright(FakeTapwright):
         return super().call(tool, arguments)
 
 
+class HandoffFakeTapwright(FakeTapwright):
+    def __init__(self):
+        self.calls = []
+        self.allow_host_assertion = False
+
+    def start(self, keep_alive: bool = False):
+        self.calls.append(("serve", {"keep_alive": keep_alive}))
+
+    def call(self, tool: str, arguments=None):
+        arguments = arguments or {}
+        self.calls.append((tool, arguments))
+        if self.allow_host_assertion and tool == "look":
+            return {"text": "选课单 科学思维 合计"}
+        if tool == "open_app":
+            return {"text": "学什么"}
+        if tool == "look":
+            return {"text": "学什么 秋季课 科学思维"}
+        return {"text": "学什么 秋季课 科学思维"}
+
+    def stop(self):
+        self.calls.append(("stop", {}))
+
+
 class OrchestratorServiceTests(unittest.TestCase):
     def test_mcp_lifecycle_tools_read_and_verify_a_run(self):
         root = Path(__file__).resolve().parents[2]
@@ -84,6 +107,41 @@ class OrchestratorServiceTests(unittest.TestCase):
             self.assertTrue(requested["requested"])
             finished = service.wait_run(started["run_id"], timeout_seconds=10)
             self.assertEqual(finished["result"], "CANCELLED")
+
+    def test_phase3_handoff_takeover_and_host_assertion(self):
+        root = Path(__file__).resolve().parents[2]
+        fake = HandoffFakeTapwright()
+        with tempfile.TemporaryDirectory() as directory:
+            service = OrchestratorService(root, reports_root=Path(directory), client_factory=lambda _app: fake)
+            started = service.start_run("course-cart-add")
+            handoff_state = service.wait_run(started["run_id"], timeout_seconds=10)
+            self.assertEqual(handoff_state["status"], "handoff_required")
+            handoff = service.get_handoff(started["run_id"])
+            self.assertTrue(handoff["available"])
+            self.assertNotIn("gs515189", json.dumps(handoff, ensure_ascii=False))
+            takeover = service.takeover_run(started["run_id"], owner="codex")
+            self.assertTrue(takeover["accepted"])
+            self.assertEqual(takeover["status"], "agent_owned")
+            fake.allow_host_assertion = True
+            submitted = service.submit_agent_result(
+                started["run_id"],
+                {"outcome": "PASS", "protocol": "official-tapwright-mcp", "confidence": "confirmed", "summary": "已通过官方 Tapwright 观察确认", "evidence": [{"kind": "look"}]},
+                lease_id=takeover["agent_session"]["lease_id"],
+            )
+            self.assertEqual(submitted["result"], "PASS")
+            self.assertTrue(submitted["host_assertion"]["passed"])
+            self.assertEqual(service.get_run_status(started["run_id"])["result"], "PASS")
+
+    def test_phase3_agent_pass_without_host_evidence_is_not_pass(self):
+        root = Path(__file__).resolve().parents[2]
+        fake = HandoffFakeTapwright()
+        with tempfile.TemporaryDirectory() as directory:
+            service = OrchestratorService(root, reports_root=Path(directory), client_factory=lambda _app: fake)
+            started = service.start_run("course-cart-add")
+            service.wait_run(started["run_id"], timeout_seconds=10)
+            takeover = service.takeover_run(started["run_id"])
+            submitted = service.submit_agent_result(started["run_id"], {"outcome": "PASS", "summary": "Agent 自称完成"}, takeover["agent_session"]["lease_id"])
+            self.assertEqual(submitted["result"], "BLOCKED")
 
 
 if __name__ == "__main__":

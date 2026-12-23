@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+
+AGENT_OUTCOMES = {"PASS", "FAIL", "BLOCKED", "UNKNOWN"}
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    outcome: str
+    protocol: str = ""
+    confidence: str = "unknown"
+    summary: str = ""
+    observed_goal: str = ""
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    blocked_reason: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome,
+            "protocol": self.protocol,
+            "confidence": self.confidence,
+            "summary": self.summary,
+            "observed_goal": self.observed_goal,
+            "actions": self.actions,
+            "evidence": self.evidence,
+            "blocked_reason": self.blocked_reason,
+        }
+
+
+class AgentResultError(ValueError):
+    pass
+
+
+def parse_agent_result(value: Any) -> AgentResult:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise AgentResultError("Agent 结果不是合法 JSON") from exc
+    if not isinstance(value, dict):
+        raise AgentResultError("Agent 结果必须是 JSON 对象")
+    outcome = str(value.get("outcome", "UNKNOWN")).upper()
+    if outcome not in AGENT_OUTCOMES:
+        raise AgentResultError(f"非法 Agent outcome: {outcome}")
+    actions = value.get("actions", [])
+    evidence = value.get("evidence", [])
+    if not isinstance(actions, list) or not isinstance(evidence, list):
+        raise AgentResultError("actions 和 evidence 必须是数组")
+    return AgentResult(
+        outcome=outcome,
+        protocol=str(value.get("protocol", "")),
+        confidence=str(value.get("confidence", "unknown")),
+        summary=str(value.get("summary", "")),
+        observed_goal=str(value.get("observed_goal", "")),
+        actions=[item for item in actions if isinstance(item, dict)],
+        evidence=[item for item in evidence if isinstance(item, dict)],
+        blocked_reason=str(value["blocked_reason"]) if value.get("blocked_reason") is not None else None,
+        raw=value,
+    )
+
+
+class AgentSessionManager:
+    """Creates a handoff session contract for a Codex Agent.
+
+    The actual Codex desktop conversation owns the official Tapwright MCP
+    calls. This manager owns session identity, prompt, result file and state.
+    """
+
+    def create(self, handoff: dict[str, Any], owner: str, lease: dict[str, Any]) -> dict[str, Any]:
+        session_id = f"agent_{uuid.uuid4().hex[:12]}"
+        prompt = (
+            "你接管了一条移动端测试用例。只能使用已注册的官方 tapwright MCP 操作当前 App，禁止调用 ios_test、Appium 或其他旧设备工具。\n"
+            f"目标：{handoff.get('next_goal', '')}\n"
+            f"当前步骤：{handoff.get('current_step')}\n"
+            f"接管原因：{handoff.get('reason')}\n"
+            "规则：先 look，使用最新观察结果选择目标，每次动作后再次 look。不要依赖瞬时 Toast，必须确认业务最终状态。"
+            "结束时返回 JSON：{outcome, protocol, confidence, summary, observed_goal, actions, evidence, blocked_reason}，其中 protocol 必须是 official-tapwright-mcp。"
+        )
+        return {
+            "session_id": session_id,
+            "owner": owner,
+            "lease_id": lease.get("lease_id"),
+            "app": handoff.get("app"),
+            "protocol": "official-tapwright-mcp",
+            "mcp_server": "tapwright",
+            "session_binding": "shared-daemon",
+            "prompt": prompt,
+            "allowed_tools": ["look", "tap", "type_text", "wait", "wait_for", "scroll", "back", "open_app"],
+            "forbidden_servers": ["ios_test", "test_orchestrator"],
+            "result_schema": {
+                "outcome": sorted(AGENT_OUTCOMES),
+                "protocol": "official-tapwright-mcp",
+                "confidence": "string",
+                "summary": "string",
+                "observed_goal": "string",
+                "actions": "array",
+                "evidence": "array",
+                "blocked_reason": "string|null",
+            },
+        }

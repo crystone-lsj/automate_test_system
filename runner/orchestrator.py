@@ -10,13 +10,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 from device.tapwright_mcp import OfficialTapwrightClient
+from device.tapwright_mcp import TapwrightError
 
 from .cases import CaseCatalog
 from .engine import TestRun
+from .agent_session import AgentResultError, AgentSessionManager, parse_agent_result
+from .ownership import DeviceOwnership, OwnershipError
 from .model import RunState, utc_now
 
 
-TERMINAL_RESULTS = {"PASS", "FAIL", "BLOCKED", "CANCELLED"}
+TERMINAL_RESULTS = {"PASS", "FAIL", "BLOCKED", "UNKNOWN", "CANCELLED"}
+WAITABLE_STATUSES = {"completed", "failed", "blocked", "unknown", "cancelled", "handoff_required"}
 RUN_ID_PATTERN = re.compile(r"^run_[A-Za-z0-9T_.-]+$")
 SUPPORTED_TOOLS = {"open_app", "open_url", "look", "tap", "type_text", "wait", "wait_for", "run", "scroll", "back", "toggle", "drive"}
 
@@ -50,6 +54,8 @@ class OrchestratorService:
         self._runs: dict[str, TestRun] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.RLock()
+        self.ownership = DeviceOwnership(self.reports_root / "device.lease.json")
+        self.agent_sessions = AgentSessionManager()
 
     def list_cases(self, include_steps: bool = False) -> dict[str, Any]:
         cases = []
@@ -101,6 +107,15 @@ class OrchestratorService:
                     raise OrchestratorError(f"已有运行正在执行: {run_id}")
             client = self.client_factory(case.app) if self.client_factory else None
             test_run = TestRun(case, self.reports_root, self.project_root, client)
+            try:
+                lease = self.ownership.acquire(test_run.state.run_id, "runner")
+            except OwnershipError as exc:
+                # Do not leave an empty run directory when the device is busy.
+                raise OrchestratorError(str(exc)) from exc
+            test_run.state.lease_id = lease.lease_id
+            test_run.state.owner = "runner"
+            test_run.lease = lease.as_dict()
+            test_run._write_state()
             self._runs[test_run.state.run_id] = test_run
             thread = threading.Thread(
                 target=self._execute,
@@ -113,7 +128,9 @@ class OrchestratorService:
             return self._state_with_runtime(test_run.state.as_dict())
 
     def _execute(self, test_run: TestRun, manage_daemon: bool) -> None:
-        test_run.run(manage_daemon=manage_daemon)
+        state = test_run.run(manage_daemon=manage_daemon)
+        if state.status != "handoff_required":
+            self.ownership.release(state.run_id, state.lease_id)
 
     def get_run_status(self, run_id: str) -> dict[str, Any]:
         return self._state_with_runtime(self._load_state(run_id))
@@ -186,7 +203,7 @@ class OrchestratorService:
         deadline = time.monotonic() + timeout_seconds
         while True:
             state = self.get_run_status(run_id)
-            if state.get("result") in TERMINAL_RESULTS or state.get("status") in {"completed", "failed", "blocked", "cancelled"}:
+            if state.get("result") in TERMINAL_RESULTS or state.get("status") in WAITABLE_STATUSES:
                 return state
             if time.monotonic() >= deadline:
                 return {"timed_out": True, "timeout_seconds": timeout_seconds, "run": state}
@@ -196,7 +213,8 @@ class OrchestratorService:
         run_dir = self._run_dir(run_id)
         handoff = run_dir / "handoff.json"
         if handoff.exists():
-            return {"available": True, "run_id": run_id, "handoff": self._read_json(handoff)}
+            value = self._read_json(handoff)
+            return {"available": True, "run_id": run_id, "handoff": value, "agent_session": self._read_json(run_dir / "agent-session.json") if (run_dir / "agent-session.json").exists() else None}
         state = self._load_state(run_id)
         return {
             "available": False,
@@ -219,14 +237,99 @@ class OrchestratorService:
                 "owner": owner,
                 "reason": "当前第二阶段只提供接管协议，运行器尚未产生可接管的 handoff。",
             }
+        state = self._load_state(run_id)
+        if state.get("status") not in {"handoff_required", "agent_owned"}:
+            return {"accepted": False, "run_id": run_id, "owner": owner, "reason": f"当前状态不可接管: {state.get('status')}"}
+        test_run = self._runs.get(run_id)
+        if test_run is None:
+            return {"accepted": False, "run_id": run_id, "owner": owner, "reason": "当前 MCP 进程没有保留官方 Tapwright Session"}
+        if state.get("status") == "agent_owned":
+            return {"accepted": True, "run_id": run_id, "owner": state.get("owner"), "status": "agent_owned", "handoff": self._read_json(handoff), "agent_session": self._read_json(run_dir / "agent-session.json")}
+        try:
+            self.ownership.release(run_id, state.get("lease_id"))
+            lease = self.ownership.acquire(run_id, owner)
+        except OwnershipError as exc:
+            raise OrchestratorError(str(exc)) from exc
+        session = self.agent_sessions.create(self._read_json(handoff), owner, lease.as_dict())
+        (run_dir / "agent-session.json").write_text(json.dumps(session, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state["owner"] = owner
+        state["lease_id"] = lease.lease_id
+        state["agent_session_id"] = session["session_id"]
+        state["status"] = "agent_owned"
+        self._write_state_file(run_id, state)
+        test_run.events.append("agent_takeover_started", owner=owner, lease_id=lease.lease_id, session_id=session["session_id"])
         request = {
             "run_id": run_id,
             "owner": owner,
             "requested_at": utc_now(),
-            "status": "requested",
+            "status": "accepted",
+            "lease_id": lease.lease_id,
+            "session_id": session["session_id"],
         }
         (run_dir / "takeover.request.json").write_text(json.dumps(request, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return {"accepted": True, "run_id": run_id, "owner": owner, "status": "requested", "handoff": self._read_json(handoff)}
+        return {"accepted": True, "run_id": run_id, "owner": owner, "status": "agent_owned", "handoff": self._read_json(handoff), "agent_session": session}
+
+    def submit_agent_result(self, run_id: str, result: Any, lease_id: str | None = None) -> dict[str, Any]:
+        state = self._load_state(run_id)
+        if state.get("status") != "agent_owned":
+            raise OrchestratorError(f"当前状态不能提交 Agent 结果: {state.get('status')}")
+        if lease_id and state.get("lease_id") != lease_id:
+            raise OrchestratorError("lease_id 与当前 Agent 会话不匹配")
+        try:
+            agent = parse_agent_result(result)
+        except AgentResultError as exc:
+            agent = parse_agent_result({"outcome": "UNKNOWN", "summary": str(exc)})
+        run_dir = self._run_dir(run_id)
+        (run_dir / "agent-result.json").write_text(json.dumps(agent.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        test_run = self._runs.get(run_id)
+        host: dict[str, Any] = {"passed": None, "reason": "官方 Tapwright Session 不在当前 MCP 进程中"}
+        host_text = ""
+        if test_run is not None:
+            try:
+                observed = test_run.client.call("look", {})
+                test_run._save_response("agent-host", "look", observed)
+                host_text = test_run._text(observed)
+                missing = [item for item in test_run.case.final_expect_text if item not in host_text]
+                host = {"passed": not missing, "expected_text": list(test_run.case.final_expect_text), "observed_text": host_text, "missing": missing, "reason": "宿主重新 look 后核对最终业务状态"}
+            except Exception as exc:
+                host = {"passed": None, "reason": f"宿主无法重新观察设备: {exc}"}
+        if agent.outcome == "PASS" and agent.protocol != "official-tapwright-mcp":
+            final = "BLOCKED"
+            host = {**host, "passed": False, "reason": "Agent 结果未声明 official-tapwright-mcp，拒绝把旧设备链路当作成功"}
+        elif agent.outcome == "PASS":
+            final = "PASS" if host.get("passed") is True else "FAIL" if host.get("passed") is False else "BLOCKED"
+        elif agent.outcome in {"FAIL", "BLOCKED", "UNKNOWN"}:
+            final = agent.outcome
+        else:
+            final = "UNKNOWN"
+        state["status"] = {"PASS": "completed", "FAIL": "failed", "BLOCKED": "blocked", "UNKNOWN": "unknown"}[final]
+        state["result"] = final
+        state["finished_at"] = utc_now()
+        state["host_assertion"] = host
+        state["error"] = None if final == "PASS" else (agent.summary or agent.blocked_reason or host.get("reason"))
+        self._write_state_file(run_id, state)
+        if test_run is not None:
+            test_run.events.append("agent_result_submitted", agent_outcome=agent.outcome, result=final, host_assertion=host)
+            test_run.events.append("run_completed", result=final, owner=state.get("owner"))
+            test_run.client.stop()
+        self.ownership.release(run_id, state.get("lease_id"))
+        return {"run_id": run_id, "agent_result": agent.as_dict(), "host_assertion": host, "result": final, "status": state["status"]}
+
+    def release_run(self, run_id: str, owner: str | None = None) -> dict[str, Any]:
+        state = self._load_state(run_id)
+        if owner and state.get("owner") != owner:
+            raise OrchestratorError("owner 与当前运行不匹配")
+        released = self.ownership.release(run_id, state.get("lease_id"))
+        test_run = self._runs.get(run_id)
+        if test_run is not None:
+            test_run.client.stop()
+        if state.get("status") == "agent_owned":
+            state["status"] = "unknown"
+            state["result"] = "UNKNOWN"
+            state["finished_at"] = utc_now()
+            state["error"] = "Agent 主动释放设备，未提交可验证结果"
+            self._write_state_file(run_id, state)
+        return {"run_id": run_id, "released": released, "result": state.get("result")}
 
     def verify_run(self, run_id: str, expected_result: str | None = None) -> dict[str, Any]:
         state = self._load_state(run_id)
@@ -296,6 +399,12 @@ class OrchestratorService:
         if not path.exists():
             return None
         return self._read_json(path)
+
+    def _write_state_file(self, run_id: str, state: dict[str, Any]) -> None:
+        path = self._run_dir(run_id) / "run.json"
+        temp = path.with_name(f"run.json.{threading.get_ident()}.tmp")
+        temp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp.replace(path)
 
     def _load_state(self, run_id: str) -> dict[str, Any]:
         self._validate_run_id(run_id)
