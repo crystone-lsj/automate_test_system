@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class CaseStep:
+    id: str
+    tool: str
+    args: dict[str, Any] = field(default_factory=dict)
+    expect_text: tuple[str, ...] = ()
+    timeout: float | None = None
+
+    @classmethod
+    def from_mapping(cls, value: dict[str, Any]) -> "CaseStep":
+        expected = value.get("expect_text", ())
+        if isinstance(expected, str):
+            expected = (expected,)
+        return cls(
+            id=str(value["id"]),
+            tool=str(value["tool"]),
+            args=dict(value.get("args", {})),
+            expect_text=tuple(str(item) for item in expected),
+            timeout=float(value["timeout"]) if value.get("timeout") is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class TestCase:
+    id: str
+    title: str
+    app: str
+    steps: tuple[CaseStep, ...]
+    final_expect_text: tuple[str, ...] = ()
+
+    @classmethod
+    def from_mapping(cls, value: dict[str, Any]) -> "TestCase":
+        expected = value.get("final_expect_text", ())
+        if isinstance(expected, str):
+            expected = (expected,)
+        return cls(
+            id=str(value["id"]),
+            title=str(value.get("title", value["id"])),
+            app=str(value["app"]),
+            steps=tuple(CaseStep.from_mapping(step) for step in value.get("steps", [])),
+            final_expect_text=tuple(str(item) for item in expected),
+        )
+
+
+@dataclass
+class RunState:
+    run_id: str
+    case_id: str
+    title: str
+    status: str = "pending"
+    current_step: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    result: str | None = None
+    error: str | None = None
+    evidence_dir: str | None = None
+    owner: str = "runner"
+    events_file: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class RunCancelled(RuntimeError):
+    """Raised when a cooperative run cancellation was requested."""

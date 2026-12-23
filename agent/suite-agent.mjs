@@ -12,9 +12,9 @@ const safeTitle=text=>String(text??'').replace(/https?:\/\/\S+|\d{6,}|[\r\n]/g,'
 export function executionMode({mode='auto',provider='sdk',offline=false,key,limit}) {
   if(mode==='script')return 'script';
   const available=!offline && !!key && ['sdk','auto'].includes(provider) && limit!==0;
-  if(mode==='agent' && !available)throw blocked('Agent 主导模式需要 SDK 网关密钥及联网权限');
-  if(!['agent','auto','recovery','replay'].includes(mode))throw blocked('未知 IOS_CODEX_MODE');
-  return available && ['agent','auto'].includes(mode)?'agent':'recovery';
+  if(['agent','agent-owned'].includes(mode) && !available)throw blocked('Agent 主导模式需要 SDK 网关密钥及联网权限');
+  if(!['agent','agent-owned','auto','recovery','replay'].includes(mode))throw blocked('未知 IOS_CODEX_MODE');
+  return available && ['agent','agent-owned','auto'].includes(mode)?'agent':'recovery';
 }
 
 // All data and executable functions stay in the host. The SDK chooses identifiers

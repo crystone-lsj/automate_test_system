@@ -19,24 +19,30 @@ const precheck = message => Object.assign(new Error(message), {code:'DEVICE_PREC
 const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch { return ''; } };
 const native = 'NATIVE_APP';
 
-export function nativeElements(xml,allowBusinessWrites=false,allowPaymentEntry=false) {
+export function nativeElements(xml,allowBusinessWrites=false,allowPaymentEntry=false,agentOwned=false) {
   const list = [];
   for (const [, role, tag] of xml.matchAll(/<XCUIElementType(\w+)\b([^>]*)>/g)) {
     const attr = key => (tag.match(new RegExp(`\\b${key}="([^"]*)"`))?.[1] || '').replace(/&#10;|&#xA;/g, ' ').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-    if (attr('visible') !== 'true' || /SecureTextField|Keyboard|Key|Application|Window|StatusBar/.test(role)) continue;
-    const label = normal(attr('label') || attr('name'));
+    if (attr('visible') !== 'true' || /Keyboard|Key|Application|Window|StatusBar/.test(role)) continue;
+    if (/SecureTextField/.test(role) && !agentOwned) continue;
+    const identifier = normal(attr('name') || attr('identifier'));
+    const placeholder = normal(attr('placeholderValue'));
+    const label = normal(attr('label') || identifier || placeholder || (agentOwned && /SecureTextField|TextField|TextView/.test(role) ? role : ''));
     const [x,y,width,height] = ['x','y','width','height'].map(k => Number(attr(k)));
     if (!label || width <= 0 || height <= 0 || /^(Other|WebView)$/.test(role) && label.length > 100) continue;
-    const blocked = [label,attr('name')].some(text=>sensitive.test(text) && !orderTab(text) && !commerceEntry(text) &&
+    const blocked = !agentOwned && [label,identifier].some(text=>sensitive.test(text) && !orderTab(text) && !commerceEntry(text) &&
       !(allowBusinessWrites && actionPolicy({label:text,role},['business-write',...(allowPaymentEntry?['payment-entry']:[])]).allowed));
-    list.push({ role, label: redact(label), x, y, width, height, clickable: !blocked && attr('enabled') !== 'false' &&
-      /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role) && label.length < 110 });
+    const interactive = /^(Button|Cell|Link|StaticText|Image|Tab|Other)$/.test(role) ||
+      agentOwned && /^(SecureTextField|TextField|TextView)$/.test(role);
+    list.push({ role, label: redact(label), identifier: redact(identifier), x, y, width, height, clickable: !blocked && attr('enabled') !== 'false' &&
+      interactive && label.length < 110,
+      search: agentOwned && /^(SecureTextField|TextField|TextView)$/.test(role) && attr('enabled') !== 'false' });
   }
   return list;
 }
 
 // Self-contained script executed by Appium. Selection and click use the same DOM evaluation.
-function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) {
+function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot, agentOwned = false) {
   const root = isolatedRoot ? document.getElementById(isolatedRoot) : document;
   if (!root) return command === 'read' ? {page:'unavailable',nodes:[],blocked:true} : false;
   const shown = el => {
@@ -49,9 +55,9 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
   if (document.visibilityState === 'hidden') return command === 'read' ? { page, blocked:true, nodes:[] } : false;
   const clean = s => (s || '').replace(/\s+/g,' ').trim().slice(0,130);
   const cards='article.bx-course-card.is-clickable,article.course-card.course-card--clickable';
-  const controls = cards+',button,a,[role="button"],[role="tab"],input[type="search"],[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
+  const controls = cards+',button,a,[role="button"],[role="tab"],input,textarea,[tabindex="0"],.learning-header__entry,.lesson-card__head,.course-title,.accessory-group__button,.course-header-button,.pad-video-card,.optional-video__cover,.pad-capture-card,.capture-button,.pad-submit-bar__button,.submit-button,.van-popup__close-icon';
   const all = [...root.querySelectorAll(`${controls},h1,h2,h3,.lesson-card__class-name,.lesson-card__lesson,.accessory-group__title,.accessory-group__label,.pad-optional-card__index,.pad-nav__title,.pad-page__lesson,.pad-required__tab,[aria-label],p,span,div`)].filter(el => {
-    if (el.matches('input:not([type="search"]),textarea,script,style') || !shown(el)) return false;
+    if (el.matches('input[type="hidden"],script,style') || !shown(el)) return false;
     if (!el.matches(controls) && (el.childElementCount || el.closest(controls))) return false;
     return !!clean(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.title);
   });
@@ -65,16 +71,18 @@ function webSnapshot(command, target, expectedPage, expectedNode, isolatedRoot) 
     const dialog = !!el.closest('[role="dialog"],[aria-modal="true"],dialog[open],.van-dialog,.van-popup,.guide-modal,.guide-popup,.guide-mask,.school-popup');
     return { role, label, context, dialog, x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
       clickable:(!el.matches(cards) || card && !!label) && el.matches(controls) && hits && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !el.matches('input'),
-      search:el.matches('input[type="search"]') && hits && !el.disabled && !el.readOnly };
+      search:(agentOwned ? el.matches('input,textarea') : el.matches('input[type="search"]')) && hits && !el.disabled && !el.readOnly };
   });
-  if (command === 'click' || command === 'search') {
+  if (command === 'click' || command === 'search' || command === 'type') {
     const i = target.index;
     if (page !== expectedPage || !nodes[i] || JSON.stringify(nodes[i]) !== expectedNode) return false;
     if (command === 'click' && nodes[i].clickable) { all[i].click(); return true; }
-    if (command === 'search' && nodes[i].search) {
+    if ((command === 'search' || command === 'type') && nodes[i].search) {
       const input = all[i];
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,target.text);
+      const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto,'value').set.call(input,target.text);
       input.dispatchEvent(new Event('input',{bubbles:true}));
+      input.dispatchEvent(new Event('change',{bubbles:true}));
       return true;
     }
     return false;
@@ -129,7 +137,7 @@ export function webTarget({selector,text,scope},direction,expectedPage) {
 }
 
 const webScript = `return (${webSnapshot.toString()})(...arguments);`;
-export function deviceTools({ session, folder, caseRepo, initialContext = native, isolatedRoot, agentOnly = false, allowBusinessWrites = false, allowPaymentEntry = false, remaining, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
+export function deviceTools({ session, folder, caseRepo, initialContext = native, isolatedRoot, agentOnly = false, agentOwned = false, allowBusinessWrites = false, allowPaymentEntry = false, remaining, onTimeout = () => {}, call = request, wdaFetch = fetch }) {
   const directGrants=['business-write',...(allowPaymentEntry?['payment-entry']:[])];
   let wdaId, snapshot, context = initialContext, playerSeen = false;
   function budget(limit) {
@@ -165,7 +173,7 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
   };
   const source = () => direct('/source');
   const web = (command, ...args) => appium('POST','/execute/sync',{script:webScript,
-    args:isolatedRoot ? [command,args[0]??null,args[1]??null,args[2]??null,isolatedRoot] : [command,...args]},5500);
+    args:[command,args[0]??null,args[1]??null,args[2]??null,isolatedRoot??null,agentOwned]},5500);
   const views = async () => (await appium('POST','/execute/sync',{script:'mobile: getContexts',args:[{waitForWebviewMs:0}]}))
     .filter(v=>v.id?.startsWith('WEBVIEW') && (!v.bundleId || v.bundleId === bundleId))
     .map(v=>({id:v.id,title:redact(v.title),url:cleanUrl(v.url)}));
@@ -202,15 +210,15 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
   }
   async function observe(surface, filter = '') {
     const tree = surface === native ? await source() : undefined;
-    const protectedNative=allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/;
-    const state = surface === native ? {page:native, nodes:nativeElements(tree,allowBusinessWrites,allowPaymentEntry),blocked:protectedNative.test(tree)} : await web('read');
+    const protectedNative=agentOwned?null:(allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/);
+    const state = surface === native ? {page:native, nodes:nativeElements(tree,allowBusinessWrites,allowPaymentEntry,agentOwned),blocked:!!protectedNative && protectedNative.test(tree)} : await web('read');
     if (surface === native) {
       if (!progress(state.nodes) && state.nodes.some(n=>/专属探索|拍照上传|播放视频讲解/.test(n.label))) playerSeen=false;
     }
     const key = randomUUID().slice(0,12);
     snapshot={...state,key,surface};
     const elements=state.nodes.map((el,index)=>({id:`${key}.${index}`, role:el.role,label:redact(el.label),
-      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}), clickable:el.clickable && (!sensitive.test(el.label) || agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed)),...(el.search?{search:true}:{})}))
+      ...(agentOnly?{x:el.x,y:el.y,width:el.width,height:el.height}:{}),...(el.dialog?{dialog:true}:{}),...(el.context?{context:redact(el.context)}:{}),...(el.identifier?{identifier:el.identifier}:{}), clickable:el.clickable && (agentOwned || !sensitive.test(el.label) || agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed)),...(el.search?{search:true}:{})}))
       .filter(el=>!filter || el.label.includes(filter) || el.context?.includes(filter));
     const hints=agentOnly && tree?{
       hasWebView:/<XCUIElementTypeWebView\b[^>]*visible="true"/.test(tree),
@@ -279,16 +287,27 @@ export function deviceTools({ session, folder, caseRepo, initialContext = native
     const el=view?.nodes[index];
     if (!el || view.key!==key || !Number.isInteger(index)) throw rejectBeforeTap('元素已失效，请重新观察页面。');
     const search=name==='input_text';
-    if ((sensitive.test(el.label) && !(agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed))) || (search ? !el.search : !el.clickable)) throw rejectBeforeTap('该控件不允许此操作，请由业务用例处理。');
+    if ((!agentOwned && sensitive.test(el.label) && !(agentOnly && !el.dialog && (orderTab(el.label)||commerceEntry(el.label) || allowBusinessWrites && actionPolicy(el,directGrants).allowed))) || (search ? !el.search : !el.clickable)) throw rejectBeforeTap('目标不可操作，请重新观察当前页面。');
     if (view.surface === native) {
       const tree=await source();
-      if(agentOnly && (allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/).test(tree)) throw rejectBeforeTap('当前界面已切换至受保护状态');
-      const fresh=nativeElements(tree,allowBusinessWrites,allowPaymentEntry);
+      if(agentOnly && !agentOwned && (allowBusinessWrites?/<XCUIElementType(?:SecureTextField|Keyboard)\b[^>]*visible="true"/:/<XCUIElementType(?:SecureTextField|Alert|Sheet|Keyboard)\b[^>]*visible="true"/).test(tree)) throw rejectBeforeTap('当前界面已切换至受保护状态');
+      const fresh=nativeElements(tree,allowBusinessWrites,allowPaymentEntry,agentOwned);
       if (!fresh[index] || digest(fresh[index])!==digest(el)) throw rejectBeforeTap('控件已变化，请重新观察页面。');
       await direct('/wda/tap',{x:Math.round(el.x+el.width/2),y:Math.round(el.y+el.height/2)});
+      if (name === 'input_text') {
+        // Match Tapwright's focus settling window before sending WDA keys.
+        await delay(150);
+        const value=String(args.text??'');
+        if (args.replace !== false && !fresh[index].role.includes('SecureTextField')) {
+          const old=String(fresh[index].value??'');
+          if (old) await direct('/wda/keys',{value:Array(old.length).fill('\b')});
+        }
+        if (value) await direct('/wda/keys',{value:[...value]});
+        if (args.submit) await direct('/wda/keys',{value:['\n']});
+      }
     } else {
       if(context!==view.surface) throw precheck('网页上下文已变化，请重新观察页面。');
-      if(!await web(search?'search':'click',{index,...(search?{text:args.text}:{})},view.page,JSON.stringify(el))) throw precheck('网页控件已变化，请重新观察页面。');
+      if(!await web(search?(agentOwned?'type':'search'):'click',{index,...(search?{text:args.text}:{})},view.page,JSON.stringify(el))) throw precheck('网页控件已变化，请重新观察页面。');
     }
     if (el.label==='播放视频讲解') playerSeen=true;
     if (name==='go_back') playerSeen=false;

@@ -8,3 +8,7 @@
 /teamcity-mono-repo-test.png
 /飞书PRD只读授权.png
 /学什么-iOS真机冒烟-团队版.zip
+
+# Python generated files
+__pycache__/
+*.pyc

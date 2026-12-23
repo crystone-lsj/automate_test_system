@@ -28,7 +28,8 @@ function forward(name, args, endpoint) {
 const standalone = !socketPath && !token;
 const api = standalone ? await import('./ios-mcp-server.mjs') : null;
 const client = api?.controller();
-const tools = standalone ? api.definitions : ['device','device-source'].includes(mode) ? [...(await import('./agent/sdk-device.mjs')).deviceDefinitions] : ['proposal','business','unified'].includes(mode) ? pilotTools.map(tool => ({...tool,
+const tapwrightMode = mode === 'tapwright' || mode === 'unified-tapwright';
+const tools = standalone ? api.definitions : tapwrightMode ? [...(await import('./agent/tapwright-device.mjs')).tapwrightDefinitions] : ['device','device-source'].includes(mode) ? [...(await import('./agent/sdk-device.mjs')).deviceDefinitions] : ['proposal','business','unified'].includes(mode) ? pilotTools.map(tool => ({...tool,
   description:tool.name === 'act' ? 'Propose one allowed action for the current revision. No device mutation. The runner will verify it independently.' : 'Return the current sanitized checkpoint and offered actions.',
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},
 })) : pilotTools;
@@ -38,13 +39,20 @@ if(mode==='device-source'){
 }
 const deviceNames=new Set();
 let endpoint;
-if(mode==='unified'){
+if(mode==='unified' || mode==='unified-tapwright'){
+  if (mode === 'unified-tapwright') {
+    for (const tool of tools) deviceNames.add(tool.name);
+  }
+  if (mode === 'unified-tapwright') {
+    // The Tapwright-style surface is already the complete device contract.
+  } else {
   const {deviceDefinitions}=await import('./agent/sdk-device.mjs');
   const direct=[...deviceDefinitions.map(t=>t.name==='get_screenshot'?{...t,description:'读取本机脱敏的真实截图，无法脱敏时仅提供布局。'}:t),
     {name:'compare_evidence',description:'离线对比本次接管已观察画面中文字出现的次数，不发送设备指令。',
       inputSchema:{type:'object',properties:{text:{type:'string',maxLength:100}},required:['text'],additionalProperties:false}}];
   for(const tool of direct)deviceNames.add(tool.name);
   tools.push(...direct);
+  }
 }
 async function dispatch(name,args){
   if(!deviceNames.has(name))return forward(name,args);
@@ -54,7 +62,7 @@ async function dispatch(name,args){
   if(!endpoint?.socket)return {error:'设备不在本回合控制范围'};
   return forward(name,args,endpoint);
 }
-if(mode==='business'||mode==='unified'){
+if(mode==='business'||mode==='unified'||mode==='unified-tapwright'){
   const {businessTool,designTool}=await import('./analysis/tools.mjs');
   tools.push(businessTool,designTool);
 }

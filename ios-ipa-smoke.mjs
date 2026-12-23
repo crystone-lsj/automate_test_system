@@ -23,6 +23,7 @@ import { terminalProgress } from './ios-terminal-progress.mjs';
 import { readLearned, derivedCases, validateContinuation } from './agent/case-learning.mjs';
 import { faultRuntime } from './agent/fault-runtime.mjs';
 import { runnerRecovery } from './agent/runner-recovery.mjs';
+import { runAutonomousCase } from './agent/autonomous-case.mjs';
 import { digest, exclusiveDevice } from './agent/device.mjs';
 import { resolveTarget } from './locator/hybrid.mjs';
 import { localVision } from './locator/vision.mjs';
@@ -1029,6 +1030,54 @@ async function executeTestCase(testCase, mode = process.env.IOS_CODEX_MODE || 'a
   setStage(testCase.title);
   progress.step('开始业务验证');
   try {
+    if ((mode === 'agent-owned' || process.env.IOS_AGENT_CASE === '1') && sharedAgent) {
+      if (reuseStartup) await resetForCase();
+      const autonomousScript = await caseScript(testCase, caseRepo);
+      const verifyAgentOwnedCase = async () => {
+        if (typeof testCase.resumeWhen === 'function') {
+          return Boolean(await testCase.resumeWhen(app, input, execution.info({ activeStep })));
+        }
+        if (typeof testCase.verify === 'function') {
+          return Boolean(await testCase.verify(app, input, execution.info({ activeStep })));
+        }
+
+        // A small host-side fallback keeps simple cases independently verifiable
+        // even when their declarative module predates the verify hook. The model
+        // report is never used as the verdict.
+        const nativeTree = await nativeRequest('/source').catch(() => '');
+        const webText = currentContext?.startsWith('WEBVIEW')
+          ? await pageRequest('POST', '/execute/sync', {
+              script: 'return document.body?.innerText || document.documentElement?.innerText || ""',
+              args: [],
+            }).then(value => String(value ?? '')).catch(() => '')
+          : '';
+        const screen = `${nativeTree}\n${webText}`;
+        if (testCase.id === 'open-orders') {
+          return /(?:name|label)="我的订单"/.test(screen)
+            && /(?:name|label)="(?:待付款|待支付)"/.test(screen)
+            && /(?:name|label)="已退费"/.test(screen);
+        }
+        if (testCase.id === 'pending-orders') {
+          return /(?:name|label)="(?:待付款|待支付)"/.test(screen)
+            && (/您还没有待付款订单/.test(screen) || /(?:name|label)="立即支付"/.test(screen));
+        }
+        return false;
+      };
+      const autonomous = await runAutonomousCase({
+        shared: sharedAgent, device: borrowedDevice, testCase, fixture: input,
+        script: autonomousScript, requirements: taskRequirements ?? [],
+        goal: process.env.IOS_AGENT_GOAL || testCase.title, caseRepo,
+        verify: verifyAgentOwnedCase,
+        log: progress.activity,
+      });
+      const evidence = await finalEvidence();
+      const codex = await finishPilot(autonomous.passed);
+      results.push({ title, time: secondsSince(caseStarted), pages: pageTimings(), evidence, codex,
+        agentOwned: true, agentExplanation: autonomous.explanation });
+      if (autonomous.passed) console.log(`用例通过 ${title} · Agent-owned Tapwright Session`);
+      else console.error(`用例未通过或未确认 ${title} · Agent-owned Tapwright Session`);
+      return autonomous.passed;
+    }
     if (reuseStartup) {
       await resetForCase();
       if (pilot) await pilot.run('startup', startupController(async () => {}), '复用本轮已完成的启动检查');
@@ -1249,7 +1298,8 @@ try {
   if(selection==='agent' || sdkRecovery){
     const task=process.env.IOS_BUSINESS_TASK?JSON.parse(await readFile(process.env.IOS_BUSINESS_TASK,'utf8')):{};
     business=await createBusiness({repo:caseRepo,tools,suite:baseSuite,task,offline:!!sdkRecovery,recognize:data=>localVision({tools,work,screenshot:async()=>data.toString('base64')})('ocr')});
-    sharedAgent=continuousSession({...recoveryConfig,business});
+    sharedAgent=continuousSession({...recoveryConfig,business,
+      deviceToolsMode: process.env.IOS_AGENT_CASE === '1' || process.env.IOS_CODEX_MODE === 'agent-owned' ? 'tapwright' : 'legacy'});
     await sharedAgent.connect().catch(error=>console.warn(`主 Agent 会话待首次异常时重试：${safe(error.message)}`));
     for(const item of business.catalog())console.log(`[业务资料] ${item.kind} · ${item.revision??''} ${item.status??'已加载'} ${item.count??''}`);
   }

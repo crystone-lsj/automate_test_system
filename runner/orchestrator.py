@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from device.tapwright_mcp import OfficialTapwrightClient
+
+from .cases import CaseCatalog
+from .engine import TestRun
+from .model import RunState, utc_now
+
+
+TERMINAL_RESULTS = {"PASS", "FAIL", "BLOCKED", "CANCELLED"}
+RUN_ID_PATTERN = re.compile(r"^run_[A-Za-z0-9T_.-]+$")
+SUPPORTED_TOOLS = {"open_app", "open_url", "look", "tap", "type_text", "wait", "wait_for", "run", "scroll", "back", "toggle", "drive"}
+
+
+class OrchestratorError(RuntimeError):
+    pass
+
+
+class OrchestratorService:
+    """The phase-two orchestration API used by the Codex MCP server.
+
+    The service is deliberately independent of any UI control abstraction. A
+    run delegates device actions to ``TestRun`` and the official Tapwright
+    command surface only. The in-memory registry is a convenience for runs
+    started by this MCP process. Status and reports are always recoverable from
+    the report directory after a process restart.
+    """
+
+    def __init__(
+        self,
+        project_root: Path,
+        reports_root: Path | None = None,
+        case_root: Path | None = None,
+        client_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.project_root = project_root.resolve()
+        self.reports_root = (reports_root or self.project_root / "reports" / "orchestrator").resolve()
+        self.case_root = (case_root or self.project_root.parent / "自动化测试方案研究" / "学什么测试用例仓库" / "flows").resolve()
+        self.catalog = CaseCatalog(self.case_root)
+        self.client_factory = client_factory
+        self._runs: dict[str, TestRun] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        self._lock = threading.RLock()
+
+    def list_cases(self, include_steps: bool = False) -> dict[str, Any]:
+        cases = []
+        for case in self.catalog.list_cases():
+            item: dict[str, Any] = {
+                "case_id": case.id,
+                "title": case.title,
+                "app": case.app,
+                "step_count": len(case.steps),
+            }
+            if include_steps:
+                item["steps"] = [{"id": step.id, "tool": step.tool} for step in case.steps]
+            cases.append(item)
+        return {"cases": cases, "count": len(cases), "case_root": str(self.case_root)}
+
+    def health_check(self, run_doctor: bool = True) -> dict[str, Any]:
+        executable = self.project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
+        accounts = self.project_root / ".ios-test-accounts.local.json"
+        recovery = self.project_root / ".ios-smoke-tools" / "recovery.local.json"
+        signing = self.project_root / ".ios-smoke.local.zsh"
+        checks = {
+            "tapwright_executable": executable.exists() and os.access(executable, os.X_OK),
+            "case_repository": self.case_root.exists(),
+            "reports_directory": self.reports_root.exists() or self.reports_root.parent.exists(),
+            "test_accounts": accounts.exists(),
+            "sdk_gateway_config": recovery.exists(),
+            "wda_signing_config": signing.exists(),
+        }
+        doctor: dict[str, Any] | None = None
+        if run_doctor and checks["tapwright_executable"]:
+            command = [str(executable), "doctor", "--unattended"]
+            if accounts.exists():
+                command.extend(["--accounts", str(accounts)])
+            completed = subprocess.run(command, cwd=self.project_root, capture_output=True, text=True, timeout=90, check=False)
+            doctor = {
+                "returncode": completed.returncode,
+                "ok": completed.returncode == 0,
+                "output": (completed.stdout + completed.stderr).strip()[-12000:],
+            }
+        ready = all(checks.values()) and (doctor is None or doctor["ok"])
+        return {"ready": ready, "checks": checks, "doctor": doctor, "project_root": str(self.project_root)}
+
+    def start_run(self, case_id: str, reuse_daemon: bool = False) -> dict[str, Any]:
+        case = self.catalog.find(case_id)
+        with self._lock:
+            for run_id in list(self._runs):
+                current = self._read_state(run_id)
+                if current and current.get("status") in {"pending", "running"}:
+                    raise OrchestratorError(f"已有运行正在执行: {run_id}")
+            client = self.client_factory(case.app) if self.client_factory else None
+            test_run = TestRun(case, self.reports_root, self.project_root, client)
+            self._runs[test_run.state.run_id] = test_run
+            thread = threading.Thread(
+                target=self._execute,
+                args=(test_run, not reuse_daemon),
+                name=f"test-run-{test_run.state.run_id}",
+                daemon=True,
+            )
+            self._threads[test_run.state.run_id] = thread
+            thread.start()
+            return self._state_with_runtime(test_run.state.as_dict())
+
+    def _execute(self, test_run: TestRun, manage_daemon: bool) -> None:
+        test_run.run(manage_daemon=manage_daemon)
+
+    def get_run_status(self, run_id: str) -> dict[str, Any]:
+        return self._state_with_runtime(self._load_state(run_id))
+
+    def list_runs(self, case_id: str | None = None, status: str | None = None, limit: int = 20) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 100))
+        runs: list[dict[str, Any]] = []
+        if self.reports_root.exists():
+            paths = sorted(self.reports_root.glob("run_*/run.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+            for path in paths:
+                try:
+                    state = self._read_json(path)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if case_id and state.get("case_id") != case_id:
+                    continue
+                if status and state.get("status") != status:
+                    continue
+                runs.append(self._state_with_runtime(state))
+                if len(runs) >= limit:
+                    break
+        return {"runs": runs, "count": len(runs), "reports_root": str(self.reports_root)}
+
+    def validate_case(self, case_id: str) -> dict[str, Any]:
+        errors: list[str] = []
+        warnings: list[str] = []
+        try:
+            case = self.catalog.find(case_id)
+        except (KeyError, OSError, json.JSONDecodeError) as error:
+            return {"valid": False, "case_id": case_id, "errors": [str(error)], "warnings": []}
+        seen: set[str] = set()
+        for step in case.steps:
+            if step.id in seen:
+                errors.append(f"duplicate step id: {step.id}")
+            seen.add(step.id)
+            if step.tool not in SUPPORTED_TOOLS:
+                errors.append(f"unsupported tool {step.tool!r} at step {step.id}")
+            if step.timeout is not None and step.timeout <= 0:
+                errors.append(f"timeout must be positive at step {step.id}")
+            if step.tool == "tap" and not step.args.get("target"):
+                errors.append(f"tap step has no target: {step.id}")
+            if step.tool == "open_app" and not step.args.get("app", case.app):
+                errors.append(f"open_app has no app: {step.id}")
+        if not case.steps:
+            errors.append("case has no steps")
+        if not case.final_expect_text:
+            warnings.append("case has no final_expect_text")
+        return {
+            "valid": not errors,
+            "case_id": case.id,
+            "title": case.title,
+            "app": case.app,
+            "step_count": len(case.steps),
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    def cancel_run(self, run_id: str, reason: str = "user_requested") -> dict[str, Any]:
+        state = self._load_state(run_id)
+        if state.get("result") in TERMINAL_RESULTS or state.get("status") in {"completed", "failed", "blocked", "cancelled"}:
+            return {"requested": False, "already_terminal": True, "run": self._state_with_runtime(state)}
+        test_run = self._runs.get(run_id)
+        if test_run is None:
+            return {"requested": False, "recoverable": False, "reason": "运行由其他 MCP 进程拥有，当前进程不能取消它。", "run": state}
+        test_run.cancel(reason)
+        return {"requested": True, "run": self.get_run_status(run_id)}
+
+    def wait_run(self, run_id: str, timeout_seconds: float = 300.0) -> dict[str, Any]:
+        timeout_seconds = max(0.0, min(float(timeout_seconds), 3600.0))
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            state = self.get_run_status(run_id)
+            if state.get("result") in TERMINAL_RESULTS or state.get("status") in {"completed", "failed", "blocked", "cancelled"}:
+                return state
+            if time.monotonic() >= deadline:
+                return {"timed_out": True, "timeout_seconds": timeout_seconds, "run": state}
+            time.sleep(0.25)
+
+    def get_handoff(self, run_id: str) -> dict[str, Any]:
+        run_dir = self._run_dir(run_id)
+        handoff = run_dir / "handoff.json"
+        if handoff.exists():
+            return {"available": True, "run_id": run_id, "handoff": self._read_json(handoff)}
+        state = self._load_state(run_id)
+        return {
+            "available": False,
+            "run_id": run_id,
+            "owner": state.get("owner", "runner"),
+            "status": state.get("status"),
+            "current_step": state.get("current_step"),
+            "reason": "当前运行没有产生可接管的 handoff。",
+        }
+
+    def takeover_run(self, run_id: str, owner: str = "codex") -> dict[str, Any]:
+        if not owner.strip():
+            raise OrchestratorError("owner 不能为空")
+        run_dir = self._run_dir(run_id)
+        handoff = run_dir / "handoff.json"
+        if not handoff.exists():
+            return {
+                "accepted": False,
+                "run_id": run_id,
+                "owner": owner,
+                "reason": "当前第二阶段只提供接管协议，运行器尚未产生可接管的 handoff。",
+            }
+        request = {
+            "run_id": run_id,
+            "owner": owner,
+            "requested_at": utc_now(),
+            "status": "requested",
+        }
+        (run_dir / "takeover.request.json").write_text(json.dumps(request, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {"accepted": True, "run_id": run_id, "owner": owner, "status": "requested", "handoff": self._read_json(handoff)}
+
+    def verify_run(self, run_id: str, expected_result: str | None = None) -> dict[str, Any]:
+        state = self._load_state(run_id)
+        result = state.get("result")
+        if expected_result is not None and expected_result not in TERMINAL_RESULTS:
+            raise OrchestratorError(f"expected_result 必须是 {sorted(TERMINAL_RESULTS)} 之一")
+        verified = result in TERMINAL_RESULTS and (expected_result is None or result == expected_result)
+        return {
+            "verified": verified,
+            "run_id": run_id,
+            "result": result,
+            "status": state.get("status"),
+            "expected_result": expected_result,
+            "error": state.get("error"),
+            "evidence_dir": state.get("evidence_dir"),
+        }
+
+    def get_report(self, run_id: str) -> dict[str, Any]:
+        run_dir = self._run_dir(run_id)
+        state = self._load_state(run_id)
+        events_path = run_dir / "events.jsonl"
+        events = []
+        if events_path.exists():
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    events.append(json.loads(line))
+        files = sorted(path.name for path in run_dir.iterdir() if path.is_file())
+        return {
+            "run": state,
+            "events": events,
+            "evidence_files": files,
+            "report_dir": str(run_dir),
+        }
+
+    def get_run_events(self, run_id: str, after: int = 0, limit: int = 100) -> dict[str, Any]:
+        self._validate_run_id(run_id)
+        after = max(0, int(after))
+        limit = max(1, min(int(limit), 1000))
+        path = self._run_dir(run_id) / "events.jsonl"
+        if not path.exists():
+            raise OrchestratorError(f"events not found: {run_id}")
+        events: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        selected = events[after:after + limit]
+        return {
+            "run_id": run_id,
+            "events": selected,
+            "after": after,
+            "next": after + len(selected),
+            "has_more": after + len(selected) < len(events),
+            "total": len(events),
+        }
+
+    def _state_with_runtime(self, state: dict[str, Any]) -> dict[str, Any]:
+        run_id = state.get("run_id")
+        thread = self._threads.get(run_id)
+        return {**state, "thread_alive": bool(thread and thread.is_alive())}
+
+    def _read_state(self, run_id: str) -> dict[str, Any] | None:
+        path = self._run_dir(run_id) / "run.json"
+        if not path.exists():
+            return None
+        return self._read_json(path)
+
+    def _load_state(self, run_id: str) -> dict[str, Any]:
+        self._validate_run_id(run_id)
+        state = self._read_state(run_id)
+        if state is None:
+            raise OrchestratorError(f"run not found: {run_id}")
+        return state
+
+    def _run_dir(self, run_id: str) -> Path:
+        self._validate_run_id(run_id)
+        return self.reports_root / run_id
+
+    @staticmethod
+    def _validate_run_id(run_id: str) -> None:
+        if not isinstance(run_id, str) or not RUN_ID_PATTERN.fullmatch(run_id):
+            raise OrchestratorError("无效的 run_id")
+
+    @staticmethod
+    def _read_json(path: Path) -> dict[str, Any]:
+        return json.loads(path.read_text(encoding="utf-8"))
+
