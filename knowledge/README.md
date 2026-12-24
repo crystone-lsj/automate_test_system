@@ -52,3 +52,17 @@ python3 -m knowledge --refresh
 - 不自动生成正式测试用例
 
 后续阶段会把这里的 JSON 结果传给候选用例生成器。
+
+## 第二阶段：读取本地 Git 变更和源码
+
+第二阶段读取开发分支相对 `main` 或 `master` 的提交记录、变更文件和源码正文。源码只从本地工作区读取，不上传到飞书或其他远程服务。
+
+```bash
+python3 -m knowledge changes \
+  --repo . \
+  --base main \
+  --pretty \
+  --output /tmp/git-changes.json
+```
+
+不指定 `--base` 时，会依次尝试 `master`、`main`、`origin/master` 和 `origin/main`。默认单个文件最多读取 200 KB，全部源码正文最多读取 2 MB。当前阶段只输出资料，不生成正式测试用例。
