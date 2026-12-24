@@ -13,3 +13,6 @@
 __pycache__/
 *.pyc
 /.tapwright-accounts.local.json
+
+# 本地 PRD 读取缓存
+/knowledge_cache/
