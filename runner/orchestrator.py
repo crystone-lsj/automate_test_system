@@ -17,13 +17,14 @@ from .engine import TestRun
 from .agent_session import AgentResultError, AgentSessionManager, parse_agent_result
 from .auto_agent import AgentDriver, AgentDriverError, CodexCliAgentDriver
 from .ownership import DeviceOwnership, OwnershipError
+from .paths import PathStore
 from .model import RunState, utc_now
 
 
 TERMINAL_RESULTS = {"PASS", "FAIL", "BLOCKED", "UNKNOWN", "CANCELLED"}
 WAITABLE_STATUSES = {"completed", "failed", "blocked", "unknown", "cancelled", "handoff_required"}
 RUN_ID_PATTERN = re.compile(r"^run_[A-Za-z0-9T_.-]+$")
-SUPPORTED_TOOLS = {"open_app", "open_url", "look", "tap", "type_text", "wait", "wait_for", "run", "scroll", "back", "toggle", "drive"}
+SUPPORTED_TOOLS = {"open_app", "open_url", "look", "tap", "type_text", "wait", "wait_for", "run", "scroll", "swipe", "back", "toggle", "drive"}
 
 
 class OrchestratorError(RuntimeError):
@@ -59,6 +60,7 @@ class OrchestratorService:
         self.ownership = DeviceOwnership(self.reports_root / "device.lease.json")
         self.agent_sessions = AgentSessionManager()
         self.agent_driver = agent_driver or CodexCliAgentDriver()
+        self.path_store = PathStore(self.project_root, paths_root=self.reports_root / "paths")
 
     def list_cases(self, include_steps: bool = False) -> dict[str, Any]:
         cases = []
@@ -172,6 +174,9 @@ class OrchestratorService:
             self.cancel_run(run_id, reason="auto_run_timeout")
             return {"run": self.get_run_status(run_id), "report": self.get_report(run_id), "timed_out": True}
         state = self.get_run_status(run_id)
+        if state.get("status") == "completed" and state.get("result") == "PASS" and test_run is not None and not state.get("candidate_path_id"):
+            self._ensure_candidate_path(test_run, state)
+            state = self.get_run_status(run_id)
         if state.get("status") == "handoff_required":
             handoff_result = self.get_handoff(run_id)
             takeover = self.takeover_run(run_id, owner="codex-auto")
@@ -194,14 +199,66 @@ class OrchestratorService:
             submitted = self.submit_agent_result(run_id, agent_result, takeover["agent_session"].get("lease_id"))
             if test_run is not None:
                 test_run.events.append("auto_run_completed", result=submitted.get("result"))
-            final = {"run": self.get_run_status(run_id), "handoff": handoff_result, "takeover": takeover, "agent_result": submitted.get("agent_result"), "host_assertion": submitted.get("host_assertion"), "report": self.get_report(run_id)}
+            final = {
+                "run": self.get_run_status(run_id),
+                "handoff": handoff_result,
+                "takeover": takeover,
+                "agent_result": submitted.get("agent_result"),
+                "host_assertion": submitted.get("host_assertion"),
+                "candidate_path": submitted.get("candidate_path"),
+                "report": self.get_report(run_id),
+            }
             return final
-        return {"run": state, "report": self.get_report(run_id)}
+        return {
+            "run": state,
+            "candidate_path": self.path_store.find_by_source_run(run_id),
+            "report": self.get_report(run_id),
+        }
 
     def _execute(self, test_run: TestRun, manage_daemon: bool) -> None:
         state = test_run.run(manage_daemon=manage_daemon)
+        if state.status == "completed" and state.result == "PASS":
+            self._ensure_candidate_path(test_run, state.as_dict())
         if state.status != "handoff_required":
             self.ownership.release(state.run_id, state.lease_id)
+
+    def _ensure_candidate_path(self, test_run: TestRun, run_state: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            existing = self.path_store.find_by_source_run(test_run.state.run_id)
+            if existing is not None:
+                return existing
+            artifact = self.path_store.save_candidate(
+                run_dir=test_run.run_dir,
+                case=test_run.case,
+                run_state=run_state,
+            )
+            state_dict = self._read_state(test_run.state.run_id)
+            if state_dict is not None and not state_dict.get("candidate_path_id"):
+                state_dict["candidate_path_id"] = artifact["path_id"]
+                self._write_state_file(test_run.state.run_id, state_dict)
+            return artifact
+
+    def list_paths(self, status: str | None = None, limit: int = 100) -> dict[str, Any]:
+        return self.path_store.list(status=status, limit=limit)
+
+    def get_path(self, path_id: str) -> dict[str, Any]:
+        return self.path_store.load(path_id)
+
+    def replay_path(self, path_id: str) -> dict[str, Any]:
+        replay_lock_id = f"replay_lock_{time.time_ns()}"
+        try:
+            lease = self.ownership.acquire(replay_lock_id, "path-replay")
+        except OwnershipError as exc:
+            raise OrchestratorError(str(exc)) from exc
+        try:
+            result = self.path_store.replay(path_id, project_root=self.project_root, client_factory=self.client_factory)
+            result["lease_id"] = lease.lease_id
+            return result
+        finally:
+            self.ownership.release(replay_lock_id, lease.lease_id)
+
+    def promote_path(self, path_id: str, replay_id: str) -> dict[str, Any]:
+        return self.path_store.promote(path_id, replay_id)
 
     def get_run_status(self, run_id: str) -> dict[str, Any]:
         return self._state_with_runtime(self._load_state(run_id))
@@ -378,13 +435,31 @@ class OrchestratorService:
         state["finished_at"] = utc_now()
         state["host_assertion"] = host
         state["error"] = None if final == "PASS" else (agent.summary or agent.blocked_reason or host.get("reason"))
+        candidate_path = None
+        if final == "PASS" and test_run is not None:
+            candidate_path = self.path_store.find_by_source_run(run_id)
+            if candidate_path is None:
+                candidate_path = self.path_store.save_candidate(
+                    run_dir=test_run.run_dir,
+                    case=test_run.case,
+                    run_state=state,
+                    agent_result=agent.as_dict(),
+                )
+            state["candidate_path_id"] = candidate_path["path_id"]
         self._write_state_file(run_id, state)
         if test_run is not None:
             test_run.events.append("agent_result_submitted", agent_outcome=agent.outcome, result=final, host_assertion=host)
             test_run.events.append("run_completed", result=final, owner=state.get("owner"))
             test_run.client.stop()
         self.ownership.release(run_id, state.get("lease_id"))
-        return {"run_id": run_id, "agent_result": agent.as_dict(), "host_assertion": host, "result": final, "status": state["status"]}
+        return {
+            "run_id": run_id,
+            "agent_result": agent.as_dict(),
+            "host_assertion": host,
+            "result": final,
+            "status": state["status"],
+            "candidate_path": candidate_path,
+        }
 
     def release_run(self, run_id: str, owner: str | None = None) -> dict[str, Any]:
         state = self._load_state(run_id)

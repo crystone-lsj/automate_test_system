@@ -71,7 +71,11 @@ Session：
             self.codex_bin,
             "exec",
             "--cd", str(project_root),
-            "--sandbox", "read-only",
+            # The takeover Agent must be able to request approval for
+            # side-effecting official Tapwright MCP calls. In a non-interactive
+            # ``codex exec`` process there is no person to answer prompts, so
+            # route eligible requests through Codex's automatic reviewer.
+            "--approve-for-me",
             "--skip-git-repo-check",
             "--ephemeral",
             "--color", "never",

@@ -190,6 +190,10 @@ class OrchestratorServiceTests(unittest.TestCase):
             self.assertIn("auto_agent_started", events)
             self.assertIn("auto_agent_finished", events)
             self.assertIn("auto_run_completed", events)
+            self.assertIsNotNone(result["candidate_path"])
+            self.assertEqual(result["candidate_path"]["status"], "candidate")
+            self.assertEqual([item["step_id"] for item in result["candidate_path"]["actions"] if item.get("source") == "runner"], ["open-app"])
+            self.assertEqual(service.list_paths(status="candidate")["count"], 1)
 
 
 if __name__ == "__main__":

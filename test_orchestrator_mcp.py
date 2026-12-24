@@ -104,6 +104,28 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}}, "required": ["run_id"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
+    {
+        "name": "list_paths",
+        "description": "列出 Agent 或脚本产生的候选路径和正式路径。",
+        "inputSchema": {"type": "object", "properties": {"status": {"type": "string", "enum": ["candidate", "formal"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "get_path",
+        "description": "读取一条候选路径或正式路径的完整动作、快照和断言。",
+        "inputSchema": {"type": "object", "properties": {"path_id": {"type": "string", "minLength": 1}}, "required": ["path_id"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "replay_path",
+        "description": "在新的官方 Tapwright Session 中严格回放一条路径，并返回 PASS、FAIL 或 BLOCKED。",
+        "inputSchema": {"type": "object", "properties": {"path_id": {"type": "string", "minLength": 1}}, "required": ["path_id"], "additionalProperties": False},
+    },
+    {
+        "name": "promote_path",
+        "description": "只有关联回放结果为 PASS 时，才将候选路径晋升为正式路径。",
+        "inputSchema": {"type": "object", "properties": {"path_id": {"type": "string", "minLength": 1}, "replay_id": {"type": "string", "minLength": 1}}, "required": ["path_id", "replay_id"], "additionalProperties": False},
+    },
 ]
 
 
@@ -149,6 +171,14 @@ def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any])
         return service.verify_run(arguments["run_id"], arguments.get("expected_result"))
     if name == "get_report":
         return service.get_report(arguments["run_id"])
+    if name == "list_paths":
+        return service.list_paths(arguments.get("status"), int(arguments.get("limit", 100)))
+    if name == "get_path":
+        return service.get_path(arguments["path_id"])
+    if name == "replay_path":
+        return service.replay_path(arguments["path_id"])
+    if name == "promote_path":
+        return service.promote_path(arguments["path_id"], arguments["replay_id"])
     raise OrchestratorError(f"未知工具: {name}")
 
 
@@ -161,7 +191,7 @@ def main() -> int:
                 continue
             method = request.get("method")
             if method == "initialize":
-                response = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "test_orchestrator", "version": "0.5.0"}}
+                response = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "test_orchestrator", "version": "0.6.0"}}
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": response}, ensure_ascii=False), flush=True)
             elif method == "ping":
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {}}, ensure_ascii=False), flush=True)

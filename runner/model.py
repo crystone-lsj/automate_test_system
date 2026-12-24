@@ -70,6 +70,7 @@ class RunState:
     handoff_id: str | None = None
     lease_id: str | None = None
     agent_session_id: str | None = None
+    candidate_path_id: str | None = None
     host_assertion: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:

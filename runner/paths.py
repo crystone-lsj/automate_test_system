@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
+
+from .handoff import sanitize
+from .model import TestCase, utc_now
+
+
+PATH_SCHEMA_VERSION = 1
+PATH_ID_PATTERN = re.compile(r"^path_[A-Za-z0-9T_.-]+$")
+REPLAY_ID_PATTERN = re.compile(r"^replay_[A-Za-z0-9T_.-]+$")
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        content = value.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            if parts:
+                return "\n".join(parts)
+        value = value.get("structured_content", value.get("structuredContent", ""))
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def _hash_text(value: str) -> str:
+    normalized = "\n".join(line.strip() for line in value.splitlines() if line.strip())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _snapshot(text: str, source: str, at: str | None = None) -> dict[str, Any]:
+    screen_match = re.search(r"Screen\s+([^\n]+)", text)
+    app_match = re.search(r"App:\s*([^\n]+)", text)
+    layout = screen_match.group(1).split("·", 1)[0].strip() if screen_match else None
+    return {
+        "source": source,
+        "captured_at": at or utc_now(),
+        "text": text,
+        "text_hash": _hash_text(text),
+        "app_identity": app_match.group(1).strip() if app_match else None,
+        "device_layout": layout,
+    }
+
+
+def _safe_json(path: Path) -> dict[str, Any] | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+class PathStore:
+    """Stores candidate and promoted paths outside the test-case repository.
+
+    A path is evidence produced by a real run. The store keeps candidate paths
+    immutable until promotion and writes replay runs separately so a failed
+    replay never changes the candidate artifact.
+    """
+
+    def __init__(self, project_root: Path, paths_root: Path | None = None):
+        self.project_root = project_root.resolve()
+        self.root = (paths_root or self.project_root / "reports" / "paths").resolve()
+        self.candidates = self.root / "candidates"
+        self.formal = self.root / "formal"
+        self.replays = self.root / "replays"
+        for directory in (self.candidates, self.formal, self.replays):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    def _path_file(self, path_id: str) -> Path:
+        self._validate_path_id(path_id)
+        candidate = self.candidates / f"{path_id}.json"
+        if candidate.exists():
+            return candidate
+        formal = self.formal / f"{path_id}.json"
+        if formal.exists():
+            return formal
+        raise FileNotFoundError(f"path not found: {path_id}")
+
+    def load(self, path_id: str) -> dict[str, Any]:
+        value = _safe_json(self._path_file(path_id))
+        if value is None:
+            raise ValueError(f"invalid path artifact: {path_id}")
+        return value
+
+    def list(self, status: str | None = None, limit: int = 100) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 500))
+        values: list[dict[str, Any]] = []
+        files = sorted(
+            [*self.candidates.glob("path_*.json"), *self.formal.glob("path_*.json")],
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+        seen: set[str] = set()
+        for path in files:
+            value = _safe_json(path)
+            if not value:
+                continue
+            path_id = str(value.get("path_id", ""))
+            if path_id in seen:
+                continue
+            seen.add(path_id)
+            if status and value.get("status") != status:
+                continue
+            values.append(value)
+            if len(values) >= limit:
+                break
+        return {"paths": values, "count": len(values), "paths_root": str(self.root)}
+
+    def find_by_source_run(self, run_id: str) -> dict[str, Any] | None:
+        for value in self.list(limit=500)["paths"]:
+            if value.get("source_run_id") == run_id:
+                return value
+        return None
+
+    def save_candidate(self, *, run_dir: Path, case: TestCase, run_state: dict[str, Any], agent_result: dict[str, Any] | None = None) -> dict[str, Any]:
+        path_id = f"path_{utc_now().replace(':', '').replace('-', '').replace('.', '')}_{uuid.uuid4().hex[:8]}"
+        handoff = _safe_json(run_dir / "handoff.json") or {}
+        actions, snapshots = self._collect_script_trace(run_dir, case, run_state)
+        agent_actions, agent_snapshots = self._collect_agent_trace(run_dir, agent_result or {})
+        actions.extend(agent_actions)
+        snapshots.extend(agent_snapshots)
+        layout = next((item.get("device_layout") for item in snapshots if item.get("device_layout")), None)
+        app_identity = next((item.get("app_identity") for item in snapshots if item.get("app_identity")), None)
+        business_objects = [case.id, case.title]
+        for step in case.steps:
+            target = step.args.get("target") if isinstance(step.args, dict) else None
+            if isinstance(target, dict):
+                for key in ("label", "text", "id"):
+                    value = target.get(key)
+                    if value and str(value) not in business_objects:
+                        business_objects.append(str(value))
+        artifact = {
+            "schema_version": PATH_SCHEMA_VERSION,
+            "path_id": path_id,
+            "status": "candidate",
+            "created_at": utc_now(),
+            "source_run_id": run_state.get("run_id", run_dir.name),
+            "source_agent_session_id": run_state.get("agent_session_id"),
+            "case_id": case.id,
+            "title": case.title,
+            "app": case.app,
+            "app_identity": app_identity or case.app,
+            "app_version": os.environ.get("IOS_APP_VERSION", "unknown"),
+            "device_layout": layout or "unknown",
+            "target_description": handoff.get("next_goal") or case.title,
+            "business_objects": business_objects,
+            "preconditions": list(case.steps[0].expect_text if case.steps else ()),
+            "postconditions": list(case.final_expect_text),
+            "assertions": sorted({text for step in case.steps for text in step.expect_text} | set(case.final_expect_text)),
+            "actions": actions,
+            "snapshots": snapshots,
+            "evidence_dir": str(run_dir),
+            "replay": {
+                "required_new_process": True,
+                "strict_device_layout": True,
+                "strict_app_identity": True,
+                "promotion_requires_pass": True,
+            },
+        }
+        output = self.candidates / f"{path_id}.json"
+        output.write_text(json.dumps(artifact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return artifact
+
+    def _collect_script_trace(self, run_dir: Path, case: TestCase, run_state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        handoff_step = run_state.get("current_step") if (run_state.get("status") == "handoff_required" or run_state.get("handoff_id")) else None
+        actions: list[dict[str, Any]] = []
+        snapshots: list[dict[str, Any]] = []
+        for step in case.steps:
+            if handoff_step and step.id == handoff_step:
+                break
+            response_file = run_dir / f"{step.id}.response.json"
+            response = _safe_json(response_file) or {}
+            response_text = _text(response)
+            actions.append({
+                "source": "runner",
+                "tool": step.tool,
+                "arguments": sanitize(step.args),
+                "step_id": step.id,
+                "replayable": True,
+                "expect_text": list(step.expect_text),
+                "response_text": response_text,
+            })
+            if response_text and (step.tool in {"look", "open_app"} or step.expect_text):
+                snapshots.append(_snapshot(response_text, f"runner:{step.id}"))
+        final = _safe_json(run_dir / "final.look.json")
+        if final:
+            final_text = _text(final)
+            snapshots.append(_snapshot(final_text, "runner:final"))
+        return actions, snapshots
+
+    def _collect_agent_trace(self, run_dir: Path, agent_result: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        events_file = run_dir / "agent-codex-events.jsonl"
+        actions: list[dict[str, Any]] = []
+        snapshots: list[dict[str, Any]] = []
+        if events_file.exists():
+            for line in events_file.read_text(encoding="utf-8").splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != "item.completed":
+                    continue
+                item = event.get("item") or {}
+                if item.get("type") != "mcp_tool_call" or str(item.get("server", "")).lower() != "tapwright":
+                    continue
+                tool = str(item.get("tool", ""))
+                arguments = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+                result = item.get("result") or {}
+                result_text = _text(result)
+                status = str(item.get("status", "completed"))
+                actions.append({
+                    "source": "agent",
+                    "tool": tool,
+                    "arguments": sanitize(arguments),
+                    "replayable": status == "completed" and not (tool == "wait_for" and status != "completed"),
+                    "status": status,
+                    "response_text": result_text,
+                })
+                if tool == "look" and result_text:
+                    snapshots.append(_snapshot(result_text, "agent:look"))
+        if not actions:
+            for item in agent_result.get("actions", []) if isinstance(agent_result.get("actions"), list) else []:
+                description = item.get("description", "") if isinstance(item, dict) else str(item)
+                match = re.match(r"\s*(look|tap|type_text|wait|wait_for|scroll|back|open_app)\b", description, re.I)
+                if match:
+                    actions.append({"source": "agent", "tool": match.group(1), "arguments": {}, "replayable": True, "response_text": ""})
+        return actions, snapshots
+
+    def replay(self, path_id: str, *, project_root: Path, client_factory: Callable[[str], Any] | None = None) -> dict[str, Any]:
+        artifact = self.load(path_id)
+        replay_id = f"replay_{utc_now().replace(':', '').replace('-', '').replace('.', '')}_{uuid.uuid4().hex[:8]}"
+        replay_dir = self.replays / replay_id
+        replay_dir.mkdir(parents=True, exist_ok=True)
+        result: dict[str, Any] = {
+            "replay_id": replay_id,
+            "path_id": path_id,
+            "status": "running",
+            "result": None,
+            "started_at": utc_now(),
+            "finished_at": None,
+            "error": None,
+            "evidence_dir": str(replay_dir),
+            "new_process": True,
+            "checks": [],
+        }
+        replay_file = replay_dir / "replay.json"
+        replay_file.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        client = client_factory(artifact["app"]) if client_factory else OfficialTapwrightClient(TapwrightConfig.from_environment(project_root, artifact["app"]))
+        try:
+            client.start(keep_alive=False)
+            expected_layout = artifact.get("device_layout")
+            expected_app = artifact.get("app") or artifact.get("app_identity")
+            expected_version = artifact.get("app_version")
+            current_version = os.environ.get("IOS_APP_VERSION", "unknown")
+            if expected_version and expected_version != "unknown" and current_version != expected_version:
+                raise AssertionError(f"app version mismatch: expected {expected_version}, got {current_version}")
+            last_look = ""
+            for index, action in enumerate(item for item in artifact.get("actions", []) if item.get("replayable", True)):
+                tool = str(action.get("tool", ""))
+                arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+                response = client.call(tool, arguments)
+                response_text = _text(response)
+                (replay_dir / f"{index:03d}-{tool}.response.json").write_text(json.dumps(response, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                required = [str(value) for value in action.get("expect_text", [])]
+                if index == 0:
+                    required = [*map(str, artifact.get("preconditions", [])), *required]
+                missing = [value for value in required if value not in response_text]
+                if missing:
+                    # Tapwright action responses can acknowledge a tap without
+                    # returning the new page. Use a fresh look before failing.
+                    observed = client.call("look", {})
+                    observed_text = _text(observed)
+                    last_look = observed_text
+                    missing = [value for value in required if value not in observed_text]
+                if missing:
+                    raise AssertionError(f"replay action {index} {tool} missing expected text: {missing}")
+                if tool == "look" or last_look:
+                    observed_text = response_text if tool == "look" else last_look
+                    if observed_text:
+                        screen = _snapshot(observed_text, f"replay:{index}:{tool}")
+                        if expected_layout and expected_layout != "unknown" and screen.get("device_layout") and screen["device_layout"] != expected_layout:
+                            raise AssertionError(f"device layout mismatch: expected {expected_layout}, got {screen['device_layout']}")
+                        if expected_app and screen.get("app_identity") and str(expected_app) not in str(screen["app_identity"]):
+                            raise AssertionError(f"app identity mismatch: expected {expected_app}, got {screen['app_identity']}")
+                        result["checks"].append({"index": index, "tool": tool, "passed": True, "snapshot": screen})
+            final = client.call("look", {})
+            final_text = _text(final)
+            final_missing = [str(value) for value in artifact.get("postconditions", []) if str(value) not in final_text]
+            if final_missing:
+                raise AssertionError(f"replay final assertion missing expected text: {final_missing}")
+            result["checks"].append({"final": True, "passed": True, "snapshot": _snapshot(final_text, "replay:final")})
+            result["status"] = "completed"
+            result["result"] = "PASS"
+        except AssertionError as exc:
+            result["status"] = "failed"
+            result["result"] = "FAIL"
+            result["error"] = str(exc)
+        except Exception as exc:
+            result["status"] = "blocked"
+            result["result"] = "BLOCKED"
+            result["error"] = str(exc)
+        finally:
+            result["finished_at"] = utc_now()
+            try:
+                client.stop()
+            finally:
+                replay_file.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return result
+
+    def promote(self, path_id: str, replay_id: str) -> dict[str, Any]:
+        artifact = self.load(path_id)
+        self._validate_replay_id(replay_id)
+        replay_file = self.replays / replay_id / "replay.json"
+        replay = _safe_json(replay_file)
+        if replay is None or replay.get("path_id") != path_id:
+            raise ValueError(f"replay not found for path: {path_id} / {replay_id}")
+        if replay.get("result") != "PASS":
+            raise ValueError("only a passing replay can promote a path")
+        artifact = {**artifact, "status": "formal", "promoted_at": utc_now(), "promotion_replay_id": replay_id}
+        output = self.formal / f"{path_id}.json"
+        output.write_text(json.dumps(artifact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        candidate = self.candidates / f"{path_id}.json"
+        if candidate.exists():
+            candidate.unlink()
+        return artifact
+
+    @staticmethod
+    def _validate_path_id(path_id: str) -> None:
+        if not isinstance(path_id, str) or not PATH_ID_PATTERN.fullmatch(path_id):
+            raise ValueError("invalid path_id")
+
+    @staticmethod
+    def _validate_replay_id(replay_id: str) -> None:
+        if not isinstance(replay_id, str) or not REPLAY_ID_PATTERN.fullmatch(replay_id):
+            raise ValueError("invalid replay_id")
