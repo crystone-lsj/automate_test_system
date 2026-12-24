@@ -195,6 +195,35 @@ class OrchestratorServiceTests(unittest.TestCase):
             self.assertEqual([item["step_id"] for item in result["candidate_path"]["actions"] if item.get("source") == "runner"], ["open-app"])
             self.assertEqual(service.list_paths(status="candidate")["count"], 1)
 
+    def test_run_suite_executes_all_cases_and_writes_summary(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            case_root = Path(directory) / "flows"
+            suite = case_root / "家长端购课需求"
+            suite.mkdir(parents=True)
+            for case_id, title in (("course-list", "课程列表"), ("cart-add", "加入选课单")):
+                (suite / f"{case_id}.json").write_text(
+                    json.dumps({
+                        "id": case_id,
+                        "title": title,
+                        "app": "com.student.learnwhat",
+                        "steps": [{"id": "open-app", "tool": "open_app", "args": {}}],
+                        "final_expect_text": ["学什么"],
+                    }),
+                    encoding="utf-8",
+                )
+            service = OrchestratorService(
+                root,
+                reports_root=Path(directory) / "reports",
+                case_root=case_root,
+                client_factory=lambda _app: FakeTapwright(),
+            )
+            result = service.run_suite("家长端购课需求", timeout_seconds=10)
+            self.assertEqual(result["result"], "PASS")
+            self.assertEqual(result["case_count"], 2)
+            self.assertEqual(result["passed_count"], 2)
+            self.assertTrue(Path(result["report_file"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

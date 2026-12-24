@@ -2,6 +2,8 @@
 
 第四阶段提供高层 `run_case` MCP。Codex 只需要调用一次，编排器会完成整条用例生命周期。
 
+对于一个需求目录，使用 `run_suite`。它会按目录内 JSON 文件名顺序逐条调用 `run_case`，并返回整套汇总结果。
+
 ## 自动流程
 
 ```text
@@ -22,6 +24,10 @@ run_case(case_id)
 
 ```text
 run_case
+```
+
+```text
+run_suite({"suite": "家长端购课需求"})
 ```
 
 参数：

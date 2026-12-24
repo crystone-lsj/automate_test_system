@@ -6,6 +6,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -172,6 +173,13 @@ class OrchestratorService:
         if waited.get("timed_out"):
             self.cancel_run(run_id, reason="auto_run_timeout")
             return {"run": self.get_run_status(run_id), "report": self.get_report(run_id), "timed_out": True}
+        # ``wait_run`` observes the persisted terminal state, which can be
+        # written just before the worker releases its device lease. Join the
+        # worker before returning so a following case in ``run_suite`` can
+        # acquire the device without racing the previous cleanup.
+        worker = self._threads.get(run_id)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=min(10.0, max(0.0, deadline - time.monotonic())))
         state = self.get_run_status(run_id)
         if state.get("status") == "completed" and state.get("result") == "PASS" and test_run is not None and not state.get("candidate_path_id"):
             self._ensure_candidate_path(test_run, state)
@@ -213,6 +221,83 @@ class OrchestratorService:
             "candidate_path": self.path_store.find_by_source_run(run_id),
             "report": self.get_report(run_id),
         }
+
+    def run_suite(
+        self,
+        suite: str,
+        timeout_seconds: float = 1800.0,
+        agent_timeout_seconds: float = 900.0,
+        reuse_daemon: bool = False,
+        stop_on_failure: bool = False,
+    ) -> dict[str, Any]:
+        """Run every JSON case in one formal requirement directory in order."""
+
+        suite_path = Path(suite).expanduser()
+        if not suite_path.is_absolute():
+            suite_path = self.case_root / suite_path
+        suite_path = suite_path.resolve()
+        if not suite_path.is_dir():
+            raise OrchestratorError(f"测试用例目录不存在：{suite}")
+        try:
+            suite_path.relative_to(self.case_root)
+        except ValueError as exc:
+            raise OrchestratorError("测试用例目录必须位于正式 flows 目录内") from exc
+
+        case_paths = sorted(suite_path.rglob("*.json"))
+        if not case_paths:
+            raise OrchestratorError(f"测试用例目录中没有 JSON 用例：{suite_path}")
+        cases = [self.catalog.load(path) for path in case_paths]
+        suite_id = f"suite_{utc_now().replace(':', '').replace('-', '').replace('.', '')}_{uuid.uuid4().hex[:8]}"
+        suite_dir = self.reports_root / suite_id
+        suite_dir.mkdir(parents=True, exist_ok=True)
+        results: list[dict[str, Any]] = []
+        for case in cases:
+            try:
+                result = self.run_case(
+                    case.id,
+                    timeout_seconds=timeout_seconds,
+                    agent_timeout_seconds=agent_timeout_seconds,
+                    reuse_daemon=reuse_daemon,
+                )
+            except Exception as exc:
+                result = {
+                    "run": {
+                        "case_id": case.id,
+                        "title": case.title,
+                        "status": "blocked",
+                        "result": "BLOCKED",
+                        "error": str(exc),
+                    },
+                    "error": str(exc),
+                }
+            results.append(result)
+            if stop_on_failure and result.get("run", {}).get("result") != "PASS":
+                break
+
+        run_results = [item.get("run", {}).get("result") for item in results]
+        if all(result == "PASS" for result in run_results) and len(results) == len(cases):
+            suite_result = "PASS"
+        elif any(result == "FAIL" for result in run_results):
+            suite_result = "FAIL"
+        else:
+            suite_result = "BLOCKED"
+        report = {
+            "suite_id": suite_id,
+            "suite": str(suite_path),
+            "result": suite_result,
+            "case_count": len(cases),
+            "executed_count": len(results),
+            "passed_count": sum(result == "PASS" for result in run_results),
+            "failed_count": sum(result == "FAIL" for result in run_results),
+            "blocked_count": sum(result not in {"PASS", "FAIL"} for result in run_results),
+            "stop_on_failure": stop_on_failure,
+            "cases": results,
+            "generated_at": utc_now(),
+        }
+        report_file = suite_dir / "suite.json"
+        report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        report["report_file"] = str(report_file)
+        return report
 
     def _execute(self, test_run: TestRun, manage_daemon: bool) -> None:
         state = test_run.run(manage_daemon=manage_daemon)

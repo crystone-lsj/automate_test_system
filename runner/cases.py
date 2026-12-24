@@ -18,12 +18,22 @@ class CaseCatalog:
         self.root = root
 
     def list_cases(self) -> list[TestCase]:
-        return [self.load(path) for path in sorted(self.root.glob("*.json"))]
+        # Requirement suites are stored as subdirectories under flows. Every
+        # JSON file inside a suite is a runnable case, while Markdown files
+        # remain documentation for human review.
+        return [self.load(path) for path in sorted(self.root.rglob("*.json"))]
 
     def load(self, path_or_id: str | Path) -> TestCase:
         path = Path(path_or_id)
         if not path.is_absolute() and path.suffix != ".json":
-            path = self.root / f"{path}.json"
+            direct = self.root / f"{path}.json"
+            if direct.exists():
+                path = direct
+            else:
+                matches = [candidate for candidate in self.root.rglob("*.json") if candidate.stem == path.name]
+                if len(matches) != 1:
+                    raise FileNotFoundError(f"case not found or ambiguous: {path_or_id}")
+                path = matches[0]
         with path.open(encoding="utf-8") as stream:
             return TestCase.from_mapping(json.load(stream))
 

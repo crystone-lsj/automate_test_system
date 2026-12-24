@@ -30,6 +30,12 @@ def build_parser() -> argparse.ArgumentParser:
     start = sub.add_parser("start", help="execute one case")
     start.add_argument("case_id")
     start.add_argument("--reuse-daemon", action="store_true", help="use an already running official Tapwright daemon")
+    suite = sub.add_parser("suite", help="execute every case in one requirement directory")
+    suite.add_argument("suite")
+    suite.add_argument("--timeout-seconds", type=float, default=1800)
+    suite.add_argument("--agent-timeout-seconds", type=float, default=900)
+    suite.add_argument("--reuse-daemon", action="store_true")
+    suite.add_argument("--stop-on-failure", action="store_true")
     status = sub.add_parser("status", help="read a saved run.json")
     status.add_argument("run_id")
     return parser
@@ -56,6 +62,17 @@ def main(argv: list[str] | None = None) -> int:
         result = TestRun(case, root / args.reports_root, root).run(manage_daemon=not args.reuse_daemon)
         print(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
         return 0 if result.result == "PASS" else 1
+    if args.command == "suite":
+        service = OrchestratorService(root, reports_root=root / args.reports_root, case_root=catalog.root)
+        result = service.run_suite(
+            args.suite,
+            timeout_seconds=args.timeout_seconds,
+            agent_timeout_seconds=args.agent_timeout_seconds,
+            reuse_daemon=args.reuse_daemon,
+            stop_on_failure=args.stop_on_failure,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["result"] == "PASS" else 1
     run_file = root / args.reports_root / args.run_id / "run.json"
     if args.command == "status":
         if not run_file.exists():

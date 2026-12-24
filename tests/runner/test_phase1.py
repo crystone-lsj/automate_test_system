@@ -66,6 +66,22 @@ class PhaseOneRunnerTests(unittest.TestCase):
         self.assertEqual(case.app, "com.student.learnwhat")
         self.assertEqual(case.steps[0].tool, "open_app")
 
+    def test_catalog_loads_cases_inside_requirement_suite_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "flows"
+            suite = root / "家长端购课需求"
+            suite.mkdir(parents=True)
+            case = {
+                "id": "course-list",
+                "title": "课程列表",
+                "app": "com.student.learnwhat",
+                "steps": [{"id": "open-app", "tool": "open_app", "args": {}}],
+                "final_expect_text": ["学什么"],
+            }
+            (suite / "01-course-list.json").write_text(json.dumps(case), encoding="utf-8")
+            self.assertEqual(CaseCatalog(root).find("course-list").title, "课程列表")
+            self.assertEqual(len(CaseCatalog(root).list_cases()), 1)
+
     def test_run_writes_state_and_events_without_device_adapter(self):
         root = Path(__file__).resolve().parents[2]
         case = CaseCatalog(root / "学什么测试用例仓库" / "flows").find("course-cart-add")

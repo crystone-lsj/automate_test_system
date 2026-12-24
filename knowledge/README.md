@@ -66,3 +66,46 @@ python3 -m knowledge changes \
 ```
 
 不指定 `--base` 时，会依次尝试 `master`、`main`、`origin/master` 和 `origin/main`。默认单个文件最多读取 200 KB，全部源码正文最多读取 2 MB。当前阶段只输出资料，不生成正式测试用例。
+
+## 第三阶段：合并为 Codex 分析上下文
+
+将已经读取的 PRD JSON 和 Git JSON 合并为一个上下文文件：
+
+```bash
+python3 -m knowledge context \
+  --prd-json /tmp/prd-check.json \
+  --git-json /tmp/app-git-changes.json \
+  --output /tmp/analysis-context.json \
+  --pretty
+```
+
+也可以省略两个 JSON 参数，让命令现场读取飞书和 Git。上下文文件供 Codex 生成候选用例，当前不会自动修改正式 `flows/`。
+
+Codex 生成候选草稿后，可以先校验：
+
+```bash
+python3 -m knowledge candidates validate --input '/path/to/candidate-suite'
+```
+
+推荐按一个需求建立一个候选目录。目录名称使用需求文档标题生成，目录内放一份审核清单、每条用例一个 JSON，以及一份按顺序介绍全部用例的 Markdown。Markdown 至少应说明测试目标、前置条件、操作步骤、预期结果、测试数据、PRD 和源码依据、回归范围、风险以及当前缺口。
+
+推荐的候选目录结构如下：
+
+```text
+学什么测试用例仓库/candidate_cases/
+└── 家长端购课需求/
+    ├── candidate.json
+    ├── 01-course-list.json
+    ├── 02-cart-add.json
+    └── test-plan.md
+```
+
+人工审核并将 `review.status` 改成 `approved` 后，再晋级到正式用例：
+
+```bash
+python3 -m knowledge candidates promote \
+  --input '/path/to/candidate-suite' \
+  --flows-dir '学什么测试用例仓库/flows'
+```
+
+晋级时会把整个需求目录复制到 `flows/`，但不会复制候选审核用的 `candidate.json`。`review.status` 不是 `approved`、用例文件缺失或 `test-plan.md` 为空时，命令都会拒绝晋级。

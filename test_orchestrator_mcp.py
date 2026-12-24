@@ -31,6 +31,11 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string", "minLength": 1}, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
     },
     {
+        "name": "run_suite",
+        "description": "一次按顺序执行正式 flows 下一个需求目录中的全部测试用例，并返回整套汇总报告。默认会继续执行后续用例。",
+        "inputSchema": {"type": "object", "properties": {"suite": {"type": "string", "minLength": 1}, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}, "stop_on_failure": {"type": "boolean"}}, "required": ["suite"], "additionalProperties": False},
+    },
+    {
         "name": "health_check",
         "description": "检查 Tapwright、设备测试配置和运行环境是否可用。",
         "inputSchema": {"type": "object", "properties": {"run_doctor": {"type": "boolean"}}, "additionalProperties": False},
@@ -144,6 +149,14 @@ def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any])
             float(arguments.get("timeout_seconds", 1800)),
             float(arguments.get("agent_timeout_seconds", 900)),
             bool(arguments.get("reuse_daemon", False)),
+        )
+    if name == "run_suite":
+        return service.run_suite(
+            arguments["suite"],
+            float(arguments.get("timeout_seconds", 1800)),
+            float(arguments.get("agent_timeout_seconds", 900)),
+            bool(arguments.get("reuse_daemon", False)),
+            bool(arguments.get("stop_on_failure", False)),
         )
     if name == "health_check":
         return service.health_check(bool(arguments.get("run_doctor", True)))
