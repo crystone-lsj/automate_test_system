@@ -78,9 +78,8 @@ class OrchestratorService:
 
     def health_check(self, run_doctor: bool = True) -> dict[str, Any]:
         executable = self.project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
-        # The legacy smoke runner uses .ios-test-accounts.local.json. Official
-        # Tapwright has a different versioned vault format, so never pass the
-        # legacy file to ``tapwright doctor``.
+        # Official Tapwright has its own versioned vault format. Do not pass
+        # unrelated local account files to ``tapwright doctor``.
         accounts = Path(os.environ.get("TAPWRIGHT_ACCOUNTS_FILE", self.project_root / ".tapwright-accounts.local.json")).expanduser()
         if not accounts.is_absolute():
             accounts = self.project_root / accounts

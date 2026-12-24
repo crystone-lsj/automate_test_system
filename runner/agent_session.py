@@ -89,7 +89,7 @@ class AgentSessionManager:
     def create(self, handoff: dict[str, Any], owner: str, lease: dict[str, Any]) -> dict[str, Any]:
         session_id = f"agent_{uuid.uuid4().hex[:12]}"
         prompt = (
-            "你接管了一条移动端测试用例。只能使用已注册的官方 tapwright MCP 操作当前 App，禁止调用 ios_test、Appium 或其他旧设备工具。\n"
+            "你接管了一条移动端测试用例。只能使用已注册的官方 tapwright MCP 操作当前 App。\n"
             f"目标：{handoff.get('next_goal', '')}\n"
             f"当前步骤：{handoff.get('current_step')}\n"
             f"接管原因：{handoff.get('reason')}\n"

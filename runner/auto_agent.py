@@ -56,7 +56,7 @@ class CodexCliAgentDriver:
         }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         prompt = f"""你是移动端测试接管 Agent。你拥有当前用例的设备控制权，必须完成 handoff 中的目标。
 
-只允许使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用 `ios_test`、Appium、WDA 旧封装、`test_orchestrator` 或 shell 操作设备。
+只允许使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用其他设备工具、`test_orchestrator` 或 shell 操作设备。
 先观察当前页面，再使用最新观察结果选择动作。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。如果官方 Tapwright 返回 phone、WebDriverAgent、usbmuxd、connection refused 或 not connected to the phone 等设备连接错误，立即返回 BLOCKED，不要无限重试。
 
 接管上下文：

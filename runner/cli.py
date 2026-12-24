@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .cases import CaseCatalog
 from .engine import TestRun
+from .orchestrator import OrchestratorService
 
 
 def project_root() -> Path:
@@ -22,6 +23,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reports-root", default="reports/orchestrator")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="list declarative cases")
+    validate = sub.add_parser("validate", help="validate one declarative case")
+    validate.add_argument("case_id")
+    health = sub.add_parser("health", help="check the official Tapwright environment")
+    health.add_argument("--no-doctor", action="store_true", help="skip the Tapwright doctor command")
     start = sub.add_parser("start", help="execute one case")
     start.add_argument("case_id")
     start.add_argument("--reuse-daemon", action="store_true", help="use an already running official Tapwright daemon")
@@ -38,6 +43,14 @@ def main(argv: list[str] | None = None) -> int:
         for case in catalog.list_cases():
             print(f"{case.id}\t{case.title}")
         return 0
+    if args.command == "health":
+        value = OrchestratorService(root, case_root=case_root(root, args.case_root)).health_check(run_doctor=not args.no_doctor)
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return 0 if value.get("ready") else 1
+    if args.command == "validate":
+        value = OrchestratorService(root, case_root=case_root(root, args.case_root)).validate_case(args.case_id)
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return 0 if value.get("valid") else 1
     if args.command == "start":
         case = catalog.find(args.case_id)
         result = TestRun(case, root / args.reports_root, root).run(manage_daemon=not args.reuse_daemon)

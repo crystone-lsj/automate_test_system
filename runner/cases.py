@@ -9,9 +9,9 @@ from .model import TestCase
 class CaseCatalog:
     """Loads declarative cases from the separate case repository.
 
-    Existing JavaScript cases remain supported by the legacy runner. Phase one
-    introduces a small JSON contract so the new execution path has a stable,
-    language-neutral input while the rest of the case repository is migrated.
+    The repository contains language-neutral JSON flows only. Runtime behavior
+    is provided by the official Tapwright tool surface, so the catalog never
+    loads project-specific page objects or JavaScript device adapters.
     """
 
     def __init__(self, root: Path):
