@@ -26,6 +26,11 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string", "minLength": 1}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
     },
     {
+        "name": "run_case",
+        "description": "一次调用完成测试启动、状态监控、Agent 接管、官方 Tapwright 执行、宿主核验和报告输出。",
+        "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string", "minLength": 1}, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
+    },
+    {
         "name": "health_check",
         "description": "检查 Tapwright、设备测试配置和运行环境是否可用。",
         "inputSchema": {"type": "object", "properties": {"run_doctor": {"type": "boolean"}}, "additionalProperties": False},
@@ -111,6 +116,13 @@ def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any])
         return service.list_cases(bool(arguments.get("include_steps", False)))
     if name == "start_run":
         return service.start_run(arguments["case_id"], bool(arguments.get("reuse_daemon", False)))
+    if name == "run_case":
+        return service.run_case(
+            arguments["case_id"],
+            float(arguments.get("timeout_seconds", 1800)),
+            float(arguments.get("agent_timeout_seconds", 900)),
+            bool(arguments.get("reuse_daemon", False)),
+        )
     if name == "health_check":
         return service.health_check(bool(arguments.get("run_doctor", True)))
     if name == "get_run_status":
@@ -149,7 +161,7 @@ def main() -> int:
                 continue
             method = request.get("method")
             if method == "initialize":
-                response = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "test_orchestrator", "version": "0.4.0"}}
+                response = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "test_orchestrator", "version": "0.5.0"}}
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": response}, ensure_ascii=False), flush=True)
             elif method == "ping":
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {}}, ensure_ascii=False), flush=True)

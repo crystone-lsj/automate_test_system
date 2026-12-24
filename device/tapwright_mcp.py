@@ -18,13 +18,18 @@ class TapwrightConfig:
     executable: Path
     app: str
     call_timeout: float = 120.0
+    accounts_file: Path | None = None
 
     @classmethod
     def from_environment(cls, project_root: Path, app: str) -> "TapwrightConfig":
         default = project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
         executable = Path(os.environ.get("TAPWRIGHT_BIN", str(default)))
         timeout = float(os.environ.get("TAPWRIGHT_CALL_TIMEOUT", "120"))
-        return cls(executable=executable, app=app, call_timeout=timeout)
+        configured_accounts = os.environ.get("TAPWRIGHT_ACCOUNTS_FILE")
+        accounts = Path(configured_accounts).expanduser() if configured_accounts else project_root / ".tapwright-accounts.local.json"
+        if not accounts.exists():
+            accounts = None
+        return cls(executable=executable, app=app, call_timeout=timeout, accounts_file=accounts)
 
 
 class OfficialTapwrightClient:
@@ -43,6 +48,8 @@ class OfficialTapwrightClient:
         if not self.config.executable.exists():
             raise TapwrightError(f"Tapwright executable not found: {self.config.executable}")
         command = [str(self.config.executable), "serve", "--apps", self.config.app]
+        if self.config.accounts_file is not None:
+            command.extend(["--accounts", str(self.config.accounts_file)])
         if keep_alive:
             command.append("--keep-alive")
         self._daemon = subprocess.Popen(

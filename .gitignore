@@ -12,3 +12,4 @@
 # Python generated files
 __pycache__/
 *.pyc
+/.tapwright-accounts.local.json

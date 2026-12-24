@@ -53,14 +53,27 @@ def parse_agent_result(value: Any) -> AgentResult:
     evidence = value.get("evidence", [])
     if not isinstance(actions, list) or not isinstance(evidence, list):
         raise AgentResultError("actions 和 evidence 必须是数组")
+
+    def normalize_items(items: list[Any]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, dict):
+                normalized.append(item)
+            elif isinstance(item, str) and item.strip():
+                # The Codex CLI schema intentionally uses string arrays to
+                # remain compatible with its Structured Outputs validator.
+                # Keep those entries instead of silently dropping the trail.
+                normalized.append({"description": item})
+        return normalized
+
     return AgentResult(
         outcome=outcome,
         protocol=str(value.get("protocol", "")),
         confidence=str(value.get("confidence", "unknown")),
         summary=str(value.get("summary", "")),
         observed_goal=str(value.get("observed_goal", "")),
-        actions=[item for item in actions if isinstance(item, dict)],
-        evidence=[item for item in evidence if isinstance(item, dict)],
+        actions=normalize_items(actions),
+        evidence=normalize_items(evidence),
         blocked_reason=str(value["blocked_reason"]) if value.get("blocked_reason") is not None else None,
         raw=value,
     )

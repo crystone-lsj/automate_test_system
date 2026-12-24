@@ -61,6 +61,25 @@ class HandoffFakeTapwright(FakeTapwright):
         self.calls.append(("stop", {}))
 
 
+class FakeAgentDriver:
+    def __init__(self, result=None):
+        self.result = result or {
+            "outcome": "PASS",
+            "protocol": "official-tapwright-mcp",
+            "confidence": "confirmed",
+            "summary": "自动 Agent 已完成",
+            "observed_goal": "学什么",
+            "actions": [{"tool": "look"}],
+            "evidence": [{"kind": "look"}],
+            "blocked_reason": None,
+        }
+        self.calls = []
+
+    def run(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.result
+
+
 class OrchestratorServiceTests(unittest.TestCase):
     def test_mcp_lifecycle_tools_read_and_verify_a_run(self):
         root = Path(__file__).resolve().parents[2]
@@ -142,6 +161,35 @@ class OrchestratorServiceTests(unittest.TestCase):
             takeover = service.takeover_run(started["run_id"])
             submitted = service.submit_agent_result(started["run_id"], {"outcome": "PASS", "summary": "Agent 自称完成"}, takeover["agent_session"]["lease_id"])
             self.assertEqual(submitted["result"], "BLOCKED")
+
+    def test_phase4_run_case_completes_without_manual_lifecycle_calls(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            driver = FakeAgentDriver()
+            service = OrchestratorService(root, reports_root=Path(directory), client_factory=lambda _app: FakeTapwright(), agent_driver=driver)
+            result = service.run_case("course-cart-add", timeout_seconds=10)
+            self.assertEqual(result["run"]["result"], "PASS")
+            self.assertEqual(result["run"]["status"], "completed")
+            self.assertEqual(driver.calls, [])
+            self.assertIn("run_completed", [item["event"] for item in result["report"]["events"]])
+
+    def test_phase4_run_case_automatically_takes_over_and_submits_agent_result(self):
+        root = Path(__file__).resolve().parents[2]
+        fake = HandoffFakeTapwright()
+        fake.allow_host_assertion = True
+        driver = FakeAgentDriver()
+        with tempfile.TemporaryDirectory() as directory:
+            service = OrchestratorService(root, reports_root=Path(directory), client_factory=lambda _app: fake, agent_driver=driver)
+            result_holder = {}
+            result = service.run_case("course-cart-add", timeout_seconds=10, agent_timeout_seconds=30)
+            result_holder.update(result)
+            self.assertEqual(result_holder["run"]["result"], "PASS")
+            self.assertEqual(result_holder["run"]["owner"], "codex-auto")
+            self.assertEqual(len(driver.calls), 1)
+            events = [item["event"] for item in result_holder["report"]["events"]]
+            self.assertIn("auto_agent_started", events)
+            self.assertIn("auto_agent_finished", events)
+            self.assertIn("auto_run_completed", events)
 
 
 if __name__ == "__main__":

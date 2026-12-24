@@ -15,6 +15,7 @@ from device.tapwright_mcp import TapwrightError
 from .cases import CaseCatalog
 from .engine import TestRun
 from .agent_session import AgentResultError, AgentSessionManager, parse_agent_result
+from .auto_agent import AgentDriver, AgentDriverError, CodexCliAgentDriver
 from .ownership import DeviceOwnership, OwnershipError
 from .model import RunState, utc_now
 
@@ -45,6 +46,7 @@ class OrchestratorService:
         reports_root: Path | None = None,
         case_root: Path | None = None,
         client_factory: Callable[[str], Any] | None = None,
+        agent_driver: AgentDriver | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.reports_root = (reports_root or self.project_root / "reports" / "orchestrator").resolve()
@@ -56,6 +58,7 @@ class OrchestratorService:
         self._lock = threading.RLock()
         self.ownership = DeviceOwnership(self.reports_root / "device.lease.json")
         self.agent_sessions = AgentSessionManager()
+        self.agent_driver = agent_driver or CodexCliAgentDriver()
 
     def list_cases(self, include_steps: bool = False) -> dict[str, Any]:
         cases = []
@@ -73,7 +76,12 @@ class OrchestratorService:
 
     def health_check(self, run_doctor: bool = True) -> dict[str, Any]:
         executable = self.project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
-        accounts = self.project_root / ".ios-test-accounts.local.json"
+        # The legacy smoke runner uses .ios-test-accounts.local.json. Official
+        # Tapwright has a different versioned vault format, so never pass the
+        # legacy file to ``tapwright doctor``.
+        accounts = Path(os.environ.get("TAPWRIGHT_ACCOUNTS_FILE", self.project_root / ".tapwright-accounts.local.json")).expanduser()
+        if not accounts.is_absolute():
+            accounts = self.project_root / accounts
         recovery = self.project_root / ".ios-smoke-tools" / "recovery.local.json"
         signing = self.project_root / ".ios-smoke.local.zsh"
         checks = {
@@ -90,12 +98,24 @@ class OrchestratorService:
             if accounts.exists():
                 command.extend(["--accounts", str(accounts)])
             completed = subprocess.run(command, cwd=self.project_root, capture_output=True, text=True, timeout=90, check=False)
+            doctor_output = (completed.stdout + completed.stderr).strip()[-12000:]
+            wda_ready = "WebDriverAgent is installed" in doctor_output or "WebDriverAgent set up" in doctor_output
+            fail_lines = [line.strip().lower() for line in doctor_output.splitlines() if line.strip().lower().startswith("fail")]
+            only_missing_identity = (
+                any("no signing identity" in line for line in fail_lines)
+                and len(fail_lines) == 1
+                and wda_ready
+                and "accounts file" not in doctor_output.lower()
+            )
             doctor = {
                 "returncode": completed.returncode,
                 "ok": completed.returncode == 0,
-                "output": (completed.stdout + completed.stderr).strip()[-12000:],
+                "usable": completed.returncode == 0 or only_missing_identity,
+                "wda_installed": wda_ready,
+                "signing_identity_missing": only_missing_identity,
+                "output": doctor_output,
             }
-        ready = all(checks.values()) and (doctor is None or doctor["ok"])
+        ready = all(checks.values()) and (doctor is None or doctor["usable"])
         return {"ready": ready, "checks": checks, "doctor": doctor, "project_root": str(self.project_root)}
 
     def start_run(self, case_id: str, reuse_daemon: bool = False) -> dict[str, Any]:
@@ -126,6 +146,57 @@ class OrchestratorService:
             self._threads[test_run.state.run_id] = thread
             thread.start()
             return self._state_with_runtime(test_run.state.as_dict())
+
+    def run_case(
+        self,
+        case_id: str,
+        timeout_seconds: float = 1800.0,
+        agent_timeout_seconds: float = 900.0,
+        reuse_daemon: bool = False,
+    ) -> dict[str, Any]:
+        """Run a case end to end, including automatic Agent takeover.
+
+        This is the phase-four high-level entry point. The caller gets one
+        operation and a final report. The Agent driver is injectable for
+        offline tests and uses Codex CLI with official Tapwright by default.
+        """
+        started = self.start_run(case_id, reuse_daemon=reuse_daemon)
+        run_id = started["run_id"]
+        run_dir = self._run_dir(run_id)
+        test_run = self._runs.get(run_id)
+        if test_run is not None:
+            test_run.events.append("auto_run_started", case_id=case_id)
+        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+        waited = self.wait_run(run_id, timeout_seconds=max(0.0, deadline - time.monotonic()))
+        if waited.get("timed_out"):
+            self.cancel_run(run_id, reason="auto_run_timeout")
+            return {"run": self.get_run_status(run_id), "report": self.get_report(run_id), "timed_out": True}
+        state = self.get_run_status(run_id)
+        if state.get("status") == "handoff_required":
+            handoff_result = self.get_handoff(run_id)
+            takeover = self.takeover_run(run_id, owner="codex-auto")
+            if not takeover.get("accepted"):
+                return {"run": self.get_run_status(run_id), "handoff": handoff_result, "takeover": takeover, "report": self.get_report(run_id)}
+            if test_run is not None:
+                test_run.events.append("auto_agent_started", session_id=takeover["agent_session"]["session_id"])
+            try:
+                agent_result = self.agent_driver.run(
+                    project_root=self.project_root,
+                    run_dir=run_dir,
+                    session=takeover["agent_session"],
+                    handoff=handoff_result["handoff"],
+                    timeout_seconds=min(float(agent_timeout_seconds), max(30.0, deadline - time.monotonic())),
+                )
+            except AgentDriverError as exc:
+                agent_result = {"outcome": "BLOCKED", "protocol": "", "confidence": "unknown", "summary": str(exc), "observed_goal": "", "actions": [], "evidence": [], "blocked_reason": str(exc)}
+            if test_run is not None:
+                test_run.events.append("auto_agent_finished", outcome=agent_result.get("outcome"), protocol=agent_result.get("protocol", ""))
+            submitted = self.submit_agent_result(run_id, agent_result, takeover["agent_session"].get("lease_id"))
+            if test_run is not None:
+                test_run.events.append("auto_run_completed", result=submitted.get("result"))
+            final = {"run": self.get_run_status(run_id), "handoff": handoff_result, "takeover": takeover, "agent_result": submitted.get("agent_result"), "host_assertion": submitted.get("host_assertion"), "report": self.get_report(run_id)}
+            return final
+        return {"run": state, "report": self.get_report(run_id)}
 
     def _execute(self, test_run: TestRun, manage_daemon: bool) -> None:
         state = test_run.run(manage_daemon=manage_daemon)
