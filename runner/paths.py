@@ -11,6 +11,7 @@ from typing import Any, Callable
 from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
 
 from .handoff import sanitize
+from .goal_evidence import case_goals, evaluate, incomplete
 from .agent_trace import as_actions, collect
 from .observation import poll_look, response_text as _text, target_arguments, transition_needed
 from .model import TestCase, utc_now
@@ -145,6 +146,7 @@ class PathStore:
             "business_objects": business_objects,
             "preconditions": list(case.steps[0].expect_text if case.steps else ()),
             "postconditions": list(case.final_expect_text),
+            "goals": sanitize(case_goals(case)),
             "assertions": sorted({text for step in case.steps for text in step.expect_text} | set(case.final_expect_text)),
             "actions": actions,
             "agent_trace": "agent-trace.jsonl" if (run_dir / "agent-trace.jsonl").exists() else None,
@@ -202,6 +204,7 @@ class PathStore:
                 "tool": "look" if step.id in searches else step.tool,
                 "arguments": {} if step.id in searches else receipts.get(
                     step.id, sanitize({"tool": step.tool, "args": step.args})["args"]),
+                "screen_size": step.screen_size,
                 "match_mode": step.match_mode, "expect_change": step.expect_change, "timeout": step.timeout,
                 "step_id": step.id,
                 "replayable": step.tool != "type_text",
@@ -258,9 +261,14 @@ class PathStore:
             if expected_version and expected_version != "unknown" and current_version != expected_version:
                 raise AssertionError(f"app version mismatch: expected {expected_version}, got {current_version}")
             last_look = ""
+            observations = []
             for index, action in enumerate(item for item in artifact.get("actions", []) if item.get("replayable", True)):
                 tool = str(action.get("tool", ""))
                 arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+                if action.get("screen_size"):
+                    last_look = _text(client.call("look", {"screenshot": False}))
+                    if f"Screen {action['screen_size']} pt" not in last_look:
+                        raise AssertionError("坐标操作屏幕尺寸不匹配")
                 if tool == "tap":
                     arguments = target_arguments(arguments, last_look, action.get("match_mode", "normalized"))
                 response = client.call(tool, arguments)
@@ -271,6 +279,8 @@ class PathStore:
                 if index == 0:
                     required = [*map(str, artifact.get("preconditions", [])), *required]
                 need_change = transition_needed(last_look, tool, arguments, required, action.get("expect_change"))
+                reference = f"{index:03d}-{tool}"
+                observations.append((reference + ".response.json", tool, arguments, ""))
                 if required or need_change or tool == "look":
                     observed, reason = poll_look(
                         lambda: client.call("look", {"screenshot": False}), required,
@@ -280,6 +290,10 @@ class PathStore:
                     if reason:
                         raise AssertionError(f"replay action {index} {tool} {reason}")
                     observed_text = last_look = _text(observed)
+                    if artifact.get("goals"):
+                        evidence = reference + ".look.json"
+                        (replay_dir / evidence).write_text(json.dumps(observed, ensure_ascii=False), encoding="utf-8")
+                        observations.append((evidence, "look", {}, observed_text))
                     if observed_text:
                         screen = _snapshot(observed_text, f"replay:{index}:{tool}")
                         if expected_layout and expected_layout != "unknown" and screen.get("device_layout") and screen["device_layout"] != expected_layout:
@@ -292,6 +306,14 @@ class PathStore:
             if reason:
                 raise AssertionError(f"replay final assertion {reason}")
             result["checks"].append({"final": True, "passed": True, "snapshot": _snapshot(final_text, "replay:final")})
+            if artifact.get("goals"):
+                (replay_dir / "final.look.json").write_text(json.dumps(final, ensure_ascii=False), encoding="utf-8")
+                observations.append(("final.look.json", "look", {}, final_text))
+                goals = evaluate(artifact["goals"], observations)
+                result["goal_results"] = goals
+                if incomplete(goals):
+                    result.update(status="unknown", result="UNKNOWN", error=f"缺少业务目标证据 {incomplete(goals)}")
+                    return result
             result["status"] = "completed"
             result["result"] = "PASS"
         except AssertionError as exc:

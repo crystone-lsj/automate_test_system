@@ -46,6 +46,19 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--source", choices=("formal", "candidate"), default=argparse.SUPPRESS)
         if command != suite:
             command.add_argument("--suite", help="限定需求目录")
+    agent = sub.add_parser("agent", help="按编号管理独立探索版本，仅 replay 操作设备")
+    agent.add_argument("action", choices=("list", "validate", "replay", "approved", "rejected",
+                                          "pin", "unpin", "promote", "import-run", "rebuild"))
+    agent.add_argument("--suite")
+    agent.add_argument("--case-id")
+    agent.add_argument("--version", type=int)
+    agent.add_argument("--revision")
+    agent.add_argument("--run-id")
+    agent.add_argument("--timeout-seconds", type=float, default=1800)
+    agent.add_argument("--agent-timeout-seconds", type=float, default=900)
+    agent.add_argument("--reuse-daemon", action="store_true")
+    agent.add_argument("--dry-run", action="store_true")
+    agent.add_argument("--overwrite", action="store_true")
     status = sub.add_parser("status", help="read a saved run.json")
     status.add_argument("run_id")
     return parser
@@ -66,6 +79,14 @@ def execute(args: argparse.Namespace) -> int:
                                   case_root=case_root(root, args.case_root), candidate_root=args.candidate_root)
     source = args.source
     suite = getattr(args, "suite", None)
+    if args.command == "agent":
+        options = {key: value for key, value in vars(args).items()
+                   if key not in {"case_root", "candidate_root", "reports_root", "source", "command"}}
+        result = service.agent_cases(**options)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.action == "replay":
+            return 0 if result["independent_replay"] == "passed" else 1
+        return 0 if result.get("valid", True) and result.get("saved", True) else 1
     if args.command == "list":
         for case in service.list_cases(source=source, suite=suite)["cases"]:
             print(f"{case['case_id']}\t{case['title']}\t{source}\t{case['suite']}")

@@ -61,7 +61,7 @@ class CodexCliAgentDriver:
         prompt = f"""你是移动端测试接管 Agent。你拥有当前用例的设备控制权，必须完成 handoff 中的目标。
 
 可只读检索 handoff 指定的 iOS、H5 源码和历史用例。脚本是参考，按实际业务目标自主修正错误步骤。使用带截图的 look 保存关键页面。设备操作只使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用其他设备工具、`test_orchestrator` 或 shell 操作设备。
-先观察当前页面，再使用最新观察结果选择动作。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。如果官方 Tapwright 返回 phone、WebDriverAgent、usbmuxd、connection refused 或 not connected to the phone 等设备连接错误，立即返回 BLOCKED，不要无限重试。
+结合 goal_results 自主决定顺序，在 evidence 中分目标写明观察依据、脚本偏差和修复建议。先观察当前页面，再使用最新观察结果选择动作。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。如果官方 Tapwright 返回 phone、WebDriverAgent、usbmuxd、connection refused 或 not connected to the phone 等设备连接错误，立即返回 BLOCKED，不要无限重试。
 
 接管上下文：
 请读取完整接管文件 {run_dir / "handoff.json"}。其中包含完整测试 JSON、源码路径、已完成步骤、目标及相关历史用例。\n{json.dumps({key: handoff.get(key) for key in ("title", "current_step", "reason", "next_goal", "completed_steps", "source_paths")}, ensure_ascii=False)}

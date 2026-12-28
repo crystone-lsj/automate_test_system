@@ -22,6 +22,19 @@ CASE_SCOPE = {
 
 TOOLS = [
     {
+        "name": "agent_cases",
+        "description": "管理独立的探索版本。list 列出指定 suite 的版本，import-run 从已成功接管的 run_id 整理用例，rebuild 按当前规则从 run_id 重新生成，路径变化时另存新版。其他操作指定 suite、case_id 和 version。仅 replay 操作设备。approved、rejected 和正式 promote 须提供当前 revision，用户确认后才能审核或晋级。promote 支持 dry_run 和 overwrite。",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["list", "validate", "replay", "approved", "rejected",
+                                                     "pin", "unpin", "promote", "import-run", "rebuild"]},
+            "suite": {"type": "string"}, "case_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
+            "run_id": {"type": "string"}, "revision": {"type": "string"},
+            "overwrite": {"type": "boolean"}, "dry_run": {"type": "boolean"}, "reuse_daemon": {"type": "boolean"},
+            "timeout_seconds": {"type": "number", "minimum": 1},
+            "agent_timeout_seconds": {"type": "number", "minimum": 30}},
+            "required": ["action"], "additionalProperties": False},
+    },
+    {
         "name": "list_cases",
         "description": "列出测试用例仓库中的声明式用例。",
         "inputSchema": {"type": "object", "properties": {**CASE_SCOPE, "include_steps": {"type": "boolean"}}, "additionalProperties": False},
@@ -156,6 +169,8 @@ def result(value: Any, is_error: bool = False) -> dict[str, Any]:
 def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     source = arguments.get("source", "formal")
     suite = arguments.get("suite")
+    if name == "agent_cases":
+        return service.agent_cases(**arguments)
     if name == "list_cases":
         return service.list_cases(bool(arguments.get("include_steps", False)), source=source, suite=suite)
     if name == "start_run":

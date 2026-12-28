@@ -19,6 +19,7 @@ class CaseStep:
     match_mode: str = "normalized"
     expect_change: bool | None = None
     max_scrolls: int = 4
+    screen_size: str | None = None
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "CaseStep":
@@ -32,6 +33,7 @@ class CaseStep:
             expect_text=tuple(str(item) for item in expected),
             match_mode=value.get("match_mode", "normalized"),
             expect_change=value.get("expect_change"),
+            screen_size=value.get("screen_size"),
             max_scrolls=value.get("max_scrolls", 4),
             timeout=float(value["timeout"]) if value.get("timeout") is not None else None,
         )
@@ -44,7 +46,7 @@ class TestCase:
     app: str
     steps: tuple[CaseStep, ...]
     final_expect_text: tuple[str, ...] = ()
-    origin: dict[str, str] = field(default_factory=dict)
+    origin: dict[str, Any] = field(default_factory=dict)
     snapshot: dict[str, Any] = field(default_factory=dict, repr=False)
     requirement: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -83,7 +85,7 @@ class RunState:
     candidate_path_id: str | None = None
     host_assertion: dict[str, Any] | None = None
 
-    origin: dict[str, str] = field(default_factory=dict)
+    origin: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         result = asdict(self)

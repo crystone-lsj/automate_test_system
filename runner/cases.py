@@ -72,6 +72,8 @@ class CaseCatalog:
             seen.add(case.id)
             origin = {"source": self.source, "suite": suite, "case_file": name,
                       "case_revision": content_digest(value), "suite_revision": revision}
+            if value.get("case_number"):
+                origin["case_number"] = value["case_number"]
             if review_status:
                 origin["review_status"] = review_status
             cases.append(replace(case, origin=origin, snapshot=value, requirement=requirement))

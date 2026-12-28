@@ -104,7 +104,7 @@ def build_context(*, prd_data: dict[str, Any], git_data: dict[str, Any]) -> Anal
                 "区分 PRD 明确要求、源码现状、历史事实和推测",
                 "推测不得直接成为验收标准",
                 "每条候选用例应能追溯到 PRD 文档或代码变更依据",
-                "每个需求必须生成一个候选目录，目录名称根据需求文档标题设置，目录中每条用例单独保存 JSON",
+                "每个需求必须生成一个候选目录，目录名称根据需求文档标题设置，清单设置 layout_version=2，按英文 id 保留固定 case_number，在 cases/ 内按 TC001_标题.json 命名。agent_cases/ 单独保存探索结果，不写入清单",
                 "每个需求目录必须提供一份按用例顺序编写的 Markdown 说明，覆盖目标、前置条件、步骤、预期结果、测试数据、依据、回归范围、风险和缺口",
                 "候选用例先进入人工审核，不直接写入正式 flows",
                 "资料不足时标记缺口，不通过换对象或跳过步骤制造通过",
@@ -112,7 +112,7 @@ def build_context(*, prd_data: dict[str, Any], git_data: dict[str, Any]) -> Anal
             "next_output": {
                 "format": "candidate-suite.v1",
                 "directory": "学什么测试用例仓库/candidate_cases/<requirement-directory>/",
-                "required_files": ["candidate.json", "<case-id>.json", "test-plan.md"],
+                "required_files": ["candidate.json", "cases/<case_number>_<title>.json", "test-plan.md"],
                 "markdown_file": "test-plan.md",
                 "required_review_status": "approved",
             },

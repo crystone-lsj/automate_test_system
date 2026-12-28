@@ -85,6 +85,19 @@ def signature(text: str) -> tuple[str, ...]:
     return (normalize(text),)
 
 
+def same_viewport(before: str, after: str) -> bool:
+    """A list can move without gaining or losing any labels. Ignore 1–2 pt jitter."""
+    if signature(before) != signature(after):
+        return False
+
+    def positions(text):
+        return [(int(m[1]), int(m[2])) for row in elements(text) if (m := _GEOMETRY.search(row))]
+
+    old, new = positions(before), positions(after)
+    return len(old) == len(new) and all(
+        abs(x - u) <= 2 and abs(y - v) <= 2 for (x, y), (u, v) in zip(old, new))
+
+
 def loading(text: str, expected: Iterable[str] = ()) -> bool:
     if any(_LOADING.search(v) for v in expected):
         return False
@@ -149,7 +162,7 @@ def ready_reason(text: str, expected: Iterable[str], mode: str = "normalized",
 
 
 def poll_look(read, expected, *, timeout=3.0, mode="normalized", before="",
-              pause=None, on_retry=None, initial=None, final_steps=()):
+              pause=None, on_retry=None, initial=None, final_steps=(), search_target=()):
     """Read-only, bounded polling. Return the last observation also on timeout."""
     deadline = time.monotonic() + timeout
     attempt = 0
@@ -160,6 +173,11 @@ def poll_look(read, expected, *, timeout=3.0, mode="normalized", before="",
         attempt += 1
         text = response_text(response)
         reason = ready_reason(text, expected, mode, before)
+        if not reason and search_target and missing_text(text, search_target, mode):
+            # An H5 list can initially expose only its navigation heading.
+            rows = elements(text)
+            if rows and all(row.startswith("header ") for row in rows):
+                reason = "waiting for list content"
         if not reason and final_steps and entry_only(text, final_steps, expected):
             reason = ENTRY_ONLY
         if not reason and before and attempt == 1 and re.search(r"· 1 elements?\b", text):
@@ -204,6 +222,13 @@ def target_arguments(args: dict, before: str, mode: str) -> dict:
     if not isinstance(value, str) or not value:
         return args
     choices = labels(before)
+    # Bind a stable locator to the current reward label only when unambiguous.
+    if any(normalize(re.split(r"\s+[+＋]\d+", label, maxsplit=1)[0]) == normalize(value)
+           and re.search(r"\s+[+＋]\d+", label) for label in choices):
+        hits = [label for label in choices if not missing_text(label, [value])]
+        if len(hits) != 1:
+            raise AssertionError("ambiguous reward target")
+        return {**args, "target": {key: hits[0]}}
     if any(value in label for label in choices):
         return args
     hits = [label for label in choices if not missing_text(label, [value])]

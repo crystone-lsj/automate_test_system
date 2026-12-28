@@ -50,6 +50,15 @@ class Device:
         return {"text": self.current}
 
 
+class ScrollDevice(Device):
+    """Repeated observations do not advance the list. Only a gesture does."""
+    def call(self, tool, arguments):
+        self.calls.append((tool, arguments))
+        if tool in ("scroll", "swipe"):
+            self.current = next(self.frames, self.current)
+        return {"text": self.current}
+
+
 def sample(*steps):
     return {"id": "entry", "title": "作业入口", "app": "demo",
             "steps": [OPEN, *steps], "final_expect_text": ["专属探索"]}
@@ -95,7 +104,7 @@ class PhaseTwoTests(unittest.TestCase):
         self.assertEqual([t for t, _ in device.calls].count("tap"), 1)
 
     def test_reuse_direction_for_assertion_above_scroll_chain(self):
-        device = Device(COURSE, [COURSE, ENTRIES])
+        device = ScrollDevice(COURSE, [ENTRIES])
         run = self.execute(device, {"id": "groups", "tool": "look",
                                   "expect_text": ["练·巩固练习", "必做", "拓·进阶挑战"]},
                            {"id": "before", "tool": "look"},
@@ -107,8 +116,8 @@ class PhaseTwoTests(unittest.TestCase):
 
     def test_tab_search_bounded_and_skip_when_visible(self):
         for frames, count, status in [([ENTRIES], 0, "completed"), ([COURSE, "其他", ENTRIES], 2, "completed"),
-                                      ([COURSE], 1, "handoff_required")]:
-            device = Device(COURSE, frames)
+                                      ([COURSE], 2, "handoff_required")]:
+            device = ScrollDevice(frames[0], frames[1:])
             with patch.object(TestRun, "_pause", return_value=None):
                 run = self.execute(device, {"id": "before", "tool": "look"},
                                    {"id": "move", "tool": "scroll", "args": {"direction": "left"},

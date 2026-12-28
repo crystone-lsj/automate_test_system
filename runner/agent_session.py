@@ -95,7 +95,7 @@ class AgentSessionManager:
             f"接管原因：{handoff.get('reason')}\n"
             "请阅读 handoff 的 case_json、business_goal、completed_steps、source_paths 和 related_formal_cases。"
             "脚本可能有误，可根据现场纠正步骤，自主选择路径。关键页面请用带截图的 look 取证。"
-            "可只读查看源码及历史用例。请核实跳转后页面，无法确认时说明缺口。"
+            "可只读查看源码及历史用例。结合 goal_results 自主决定顺序，记录各目标对应的观察、实际路径及脚本偏差。缺少跳转证据时说明缺口。"
             "规则：先 look，使用最新观察结果选择目标，每次动作后再次 look。不要依赖瞬时 Toast，必须确认业务最终状态。"
             "结束时返回 JSON：{outcome, protocol, confidence, summary, observed_goal, actions, evidence, blocked_reason}，其中 protocol 必须是 official-tapwright-mcp。"
         )

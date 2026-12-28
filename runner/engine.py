@@ -5,16 +5,42 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig, TapwrightError
 
+from .agent_trace import save_image
 from .observation import (elements, loading, missing_text, poll_look, response_text,
-                          signature, target_arguments, transition_needed)
+                          same_viewport, target_arguments, transition_needed)
 from .events import EventLog
+from .goal_evidence import case_goals, evaluate, incomplete
 from .handoff import build_handoff, sanitize
 from .model import CaseStep, RunCancelled, RunState, TestCase, utc_now
+
+
+# Confirm the list with a second read instead of acting on a single H5 frame.
+_SEARCH_SETTLE_SECONDS = 0.4
+_STALL_LIMIT = 2
+
+
+@dataclass
+class _SearchProgress:
+    attempts: int = 0
+    stalled: int = 0
+    frames: int = 0
+    visible_at: str | None = None
+    deadline: float | None = None
+
+    def stop_reason(self, limit: int, deadline: float) -> str | None:
+        if self.stalled >= _STALL_LIMIT:
+            return "no_progress"
+        if self.attempts >= limit:
+            return "max_scrolls"
+        if time.monotonic() >= deadline:
+            return "timeout"
+        return None
 
 
 class TestRun:
@@ -27,7 +53,7 @@ class TestRun:
         self.state = RunState(
             run_id=run_id,
             case_id=case.id,
-            origin=case.origin,
+            origin=dict(case.origin),
             title=case.title,
             evidence_dir=str(self.run_dir),
             events_file=str(self.run_dir / "events.jsonl"),
@@ -43,6 +69,9 @@ class TestRun:
         self.last_response: dict[str, Any] | None = None
         self.handoff: dict[str, Any] | None = None
         self.completed_steps: list[str] = []
+        self.goals = case_goals(case)
+        self.observations = []
+        self._searches: dict[str, _SearchProgress] = {}
         self.history_root = project_root / "学什么测试用例仓库" / "flows"
         self.keep_device = False
         self.lease: dict[str, Any] | None = None
@@ -82,6 +111,8 @@ class TestRun:
                 self.state.current_step = step.id
                 self.events.append("step_started", step_id=step.id, tool=step.tool)
                 response = self._call_step_until_ready(step, index)
+                if self.goals:
+                    self.observations.append((f"{step.id}.response.json", "look" if step.tool == "tap" else step.tool, step.args, response_text(response)))
                 self.completed_steps.append(step.id)
                 self.last_response = response
                 self.events.append("step_passed", step_id=step.id, tool=step.tool)
@@ -93,6 +124,12 @@ class TestRun:
             self._save_response("final", "look", final)
             if reason:
                 raise AssertionError(f"final assertion {reason}")
+            if self.goals:
+                self.observations.append(("final.look.json", "look", {}, response_text(final)))
+                results = evaluate(self.goals, self.observations)
+                self.state.origin["goal_results"] = results
+                if incomplete(results):
+                    raise AssertionError(f"缺少业务目标证据 {incomplete(results)}")
             self.state.status = "completed"
             self.state.result = "PASS"
             self.events.append("run_completed", result="PASS")
@@ -100,6 +137,8 @@ class TestRun:
             self.state.status = "handoff_required"
             self.state.result = None
             self.state.error = str(exc)
+            if self.goals:
+                self.state.origin["goal_results"] = evaluate(self.goals, self.observations)
             self.handoff = build_handoff(
                 self.run_dir,
                 self.case,
@@ -111,6 +150,7 @@ class TestRun:
                 lease=self.lease,
                 completed_steps=self.completed_steps,
                 history_root=self.history_root,
+                goal_results=self.state.origin.get("goal_results"),
             )
             self.state.handoff_id = self.handoff["handoff_id"]
             self.keep_device = True
@@ -174,38 +214,105 @@ class TestRun:
 
     def _search(self, step: CaseStep, expected, mode: str, initial: dict,
                 deadline: float, *, partial: bool = False) -> dict:
-        """Use only a direction or gesture already declared by the test."""
-        observed = initial
-        previous = set()
-        self.events.append("search_started", step_id=self.state.current_step, gesture_id=step.id)
+        """Confirm a settled viewport before scrolling and after each declared gesture."""
+        step_id = self.state.current_step
+        # A late rebound in the following look must not reset the gesture budget.
+        progress = self._searches.setdefault(step.id, _SearchProgress())
+        if not partial:
+            # The paired look has its own timeout, but cannot extend the gesture's.
+            if progress.deadline is None:
+                progress.deadline = deadline
+            deadline = min(deadline, progress.deadline)
+        context = {"step_id": step_id, "gesture_id": step.id}
+        self.events.append("search_started", **context)
         args = dict(step.args)
         if step.tool == "scroll" and args.get("direction") and args.get("to") == "target":
             args.pop("to")
             args.pop("target", None)
-        for n in range(step.max_scrolls):
-            text = response_text(observed)
-            if not missing_text(text, expected, mode):
-                if n == 0:
-                    self.events.append("scroll_skipped", step_id=step.id, reason="target visible")
+
+        def capture(page, source):
+            progress.frames += 1
+            stem = f"{step_id}.search-{progress.attempts}-frame-{progress.frames}"
+            frame = {"at": utc_now(), "source": source, "text": response_text(page),
+                     "screenshot": save_image(self.run_dir, stem, page, local=True)}
+            name = stem + ".json"
+            (self.run_dir / name).write_text(json.dumps(frame, ensure_ascii=False, indent=2) + "\n",
+                                             encoding="utf-8")
+            return name
+
+        def warn(reason, first, last):
+            warning = dict(context, attempt=progress.attempts, reason=reason, evidence=[first, last])
+            self.state.origin.setdefault("scroll_warnings", []).append(warning)
+            self.events.append("scroll_rebound", **warning)
+
+        def settled_page(first=None, *, baseline=None, receipt=None):
+            previous = None
+            moved_at = None
+            # A gesture receipt can show a transient target. Never use it as proof of success.
+            if receipt and elements(response_text(receipt)):
+                ref = capture(receipt, "gesture")
+                if not missing_text(response_text(receipt), expected, mode):
+                    progress.visible_at = ref
+            while True:
+                page, reason = poll_look(lambda: self._call("look", {"screenshot": True}), (),
+                                         initial=first, mode=mode, search_target=expected,
+                                         timeout=max(0, deadline - time.monotonic()), pause=self._pause)
+                first = None
+                ref = capture(page, "look")
+                if reason:
+                    raise AssertionError(f"step {step.id} {reason}")
+                text = response_text(page)
+                if not missing_text(text, expected, mode):
+                    progress.visible_at = ref
+                elif progress.visible_at:
+                    warn("target_disappeared", progress.visible_at, ref)
+                    progress.visible_at = None
+                    moved_at = None
+                elif baseline is not None:
+                    if not same_viewport(baseline, text):
+                        moved_at = ref
+                    elif moved_at:
+                        warn("position_restored", moved_at, ref)
+                        moved_at = None
+
+                if previous is not None and same_viewport(previous, text):
+                    return page
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(f"step {step.id} timed out waiting for stable viewport")
+                previous = text
+                self._pause(min(_SEARCH_SETTLE_SECONDS, remaining))
+
+        observed = settled_page(first=initial)
+        while True:
+            before = response_text(observed)
+            if not missing_text(before, expected, mode):
+                if not progress.attempts:
+                    self.events.append("scroll_skipped", **context, reason="target visible")
                 break
-            screen = signature(text)
-            if screen in previous or time.monotonic() >= deadline:
-                break
-            previous.add(screen)
-            self._call(step.tool, args)
-            self.events.append("search_scroll", step_id=self.state.current_step, gesture_id=step.id,
-                               tool=step.tool, attempt=n + 1, arguments=sanitize(args))
-            observed, reason = poll_look(self._look, (), timeout=max(0, deadline - time.monotonic()), pause=self._pause)
-            self._save_response(self.state.current_step, f"search-{len(previous)}", observed)
+            reason = progress.stop_reason(step.max_scrolls, deadline)
             if reason:
-                raise AssertionError(f"step {step.id} {reason}")
-            if not partial and time.monotonic() < deadline and signature(response_text(observed)) == screen:
-                self._pause(min(0.3, deadline - time.monotonic()))
-                observed = self._look()
+                self.events.append("search_stopped", **context, reason=reason, attempts=progress.attempts)
+                break
+            receipt = self._call(step.tool, args)
+            progress.attempts += 1
+            self.events.append("search_scroll", **context, tool=step.tool, attempt=progress.attempts,
+                               arguments=sanitize(args))
+            observed = settled_page(baseline=before, receipt=receipt)
+            self._save_response(step_id, f"search-{progress.attempts}", observed)
+            if same_viewport(before, response_text(observed)):
+                progress.stalled += 1
+                self.events.append("scroll_no_progress", **context, attempt=progress.attempts,
+                                   consecutive=progress.stalled)
+            else:
+                progress.stalled = 0
+        if partial:
+            # The older group assertion and the declared search use different targets.
+            progress.visible_at = None
         return observed
 
     def _call_step_until_ready(self, step: CaseStep, index: int) -> dict:
-        budget = 3.0 * step.max_scrolls if step.tool in {"scroll", "swipe"} else 3.0
+        budget = 1.0 + 4.0 * step.max_scrolls if step.tool in {"scroll", "swipe"} else 3.0
         deadline = time.monotonic() + (step.timeout or budget)
         upcoming = self.case.steps[index + 1:index + 4]
         before = response_text(self.last_response or {})
@@ -223,9 +330,19 @@ class TestRun:
                 self._save_response(step.id, "loading", initial)
                 initial, _ = poll_look(lambda: self._call("look", step.args), (), initial=initial,
                                        timeout=max(0, deadline - time.monotonic()), pause=self._pause)
+            # The list may reset after the gesture step passed but before this fresh look.
+            previous = self.case.steps[index - 1] if index else None
+            progress = self._searches.get(previous.id) if previous else None
+            if (progress and progress.visible_at and step.expect_text
+                    and missing_text(response_text(initial), step.expect_text, step.match_mode)):
+                initial = self._search(previous, step.expect_text, step.match_mode, initial, deadline)
         else:
             if step.expect_change and not before:
                 before = response_text(self._look())
+            if step.screen_size:
+                before = response_text(self._look())
+                if f"Screen {step.screen_size} pt" not in before:
+                    raise AssertionError(f"step {step.id} requires screen {step.screen_size}")
             args = step.args
             if step.tool == "tap":
                 target = step.args.get("target")
@@ -245,6 +362,8 @@ class TestRun:
                 action = {"text": "[redacted]"}
                 self.last_response = action
             self._save_response(step.id, "action", action)
+            if self.goals and step.tool == "tap":
+                self.observations.append((f"{step.id}.action.json", step.tool, step.args, ""))
             self.events.append("action_returned", step_id=step.id, tool=step.tool,
                                arguments=sanitize({"tool": step.tool, "args": args})["args"])
             if step.tool not in {"tap", "back", "open_url", "type_text"} or not (step.expect_text or step.expect_change):

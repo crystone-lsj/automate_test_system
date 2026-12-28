@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -75,10 +76,45 @@ def step_option_errors(step: dict[str, Any], label: str) -> list[str]:
     return errors
 
 
+def goal_errors(goals, label):
+    if not goals or (isinstance(goals, list) and all(isinstance(g, str) for g in goals)):
+        return []
+    if not isinstance(goals, list):
+        return [f"{label}.goals 必须是目标数组"]
+    seen = set()
+    for goal in goals:
+        if (not isinstance(goal, dict) or not isinstance(goal.get("id"), str)
+                or not goal["id"].strip() or goal["id"] in seen):
+            return [f"{label}.goals 需要唯一的目标 id"]
+        seen.add(goal["id"])
+        if not any(goal.get(k) for k in ("expect_text", "button", "header", "group")):
+            return [f"{label}.goals 必须提供可观察的目标条件"]
+        if "can_finish" in goal and (type(goal["can_finish"]) is not bool
+                                     or not goal.get("via") or not goal.get("header")):
+            return [f"{label}.goals 的可结束目标需要入口和详情标题"]
+        for key in ("header", "button", "via", "from_goal", "same_prefix_as"):
+            if key in goal and (not isinstance(goal[key], str) or not goal[key].strip()):
+                return [f"{label}.goals 的 {key} 必须是非空文本"]
+        for key in ("expect_text", "group"):
+            items = goal.get(key, [])
+            if (not isinstance(items, list) or not all(isinstance(i, str) and i.strip() for i in items)
+                    or (key == "group" and key in goal and len(items) != 2)):
+                return [f"{label}.goals 的 {key} 条件无效"]
+    headers = {g["id"] for g in goals if g.get("header")}
+    if any("same_prefix_as" in g and (not g.get("header") or g["same_prefix_as"] not in headers)
+           for g in goals):
+        return [f"{label}.goals 需要有效的标题对照目标"]
+    if any("from_goal" in g and (g["from_goal"] not in seen or not g.get("via")
+                                 or g["from_goal"] == g["id"]) for g in goals):
+        return [f"{label}.goals 的入口来源无效"]
+    return []
+
+
 def _flow_case_errors(case: Any, label: str) -> list[str]:
     errors: list[str] = []
     if not isinstance(case, dict):
         return [f"{label} 必须是对象"]
+    errors.extend(goal_errors(case.get("goals"), label))
     case_id = case.get("id")
     if not isinstance(case_id, str) or not CASE_ID_RE.fullmatch(case_id):
         errors.append(f"{label}.id 必须使用小写字母、数字、点、下划线或连字符")
@@ -199,6 +235,8 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path, files: dict[str, Any])
         overview_path = _inside(suite_dir, overview_file)
         if overview_path is None:
             errors.append("overview_file 不得访问候选目录之外的路径")
+        elif "agent_cases" in Path(overview_file).parts or overview_path != suite_dir.resolve() / overview_file:
+            errors.append("overview_file 不可指向探索目录或符号链接")
         elif not overview_path.is_file():
             errors.append(f"overview_file 不存在：{overview_file}")
         else:
@@ -215,6 +253,7 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path, files: dict[str, Any])
         return errors
     case_ids: set[str] = set()
     case_files: set[str] = set()
+    numbers = set()
     for index, item in enumerate(cases):
         label = f"cases[{index}]"
         if not isinstance(item, dict):
@@ -228,6 +267,9 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path, files: dict[str, Any])
         if Path(case_file).name == "candidate.json" or str(Path(case_file)) != case_file or ORDER_FILE in Path(case_file).parts:
             errors.append(f"{label}.file 必须使用规范路径且不能指向候选清单")
             continue
+        if "agent_cases" in Path(case_file).parts:
+            errors.append(f"{label} 不能引用 Agent 探索用例")
+            continue
         if case_file in case_files:
             errors.append(f"存在重复候选用例文件：{case_file}")
             continue
@@ -235,6 +277,9 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path, files: dict[str, Any])
         case_path = _inside(suite_dir, case_file)
         if case_path is None:
             errors.append(f"{label}.file 不得访问候选目录之外的路径")
+            continue
+        if case_path != suite_dir.resolve() / case_file:
+            errors.append(f"{label}.file 不可指向符号链接")
             continue
         if not case_path.is_file():
             errors.append(f"{label}.file 不存在：{case_file}")
@@ -244,6 +289,17 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path, files: dict[str, Any])
         except CandidateCaseError as exc:
             errors.append(str(exc))
             continue
+        if case.get("source") == "agent" or "agent_metadata" in case:
+            errors.append(f"{label} 不能通过普通候选清单发布探索用例")
+        number = item.get("case_number")
+        if number is not None or case.get("case_number") is not None or value.get("layout_version") == 2:
+            if (not isinstance(number, str) or not re.fullmatch(r"TC[0-9]{3,}", number)
+                    or number in numbers or number != case.get("case_number")):
+                errors.append(f"{label} 需要唯一且与 JSON 一致的 case_number")
+            else:
+                numbers.add(number)
+            if value.get("layout_version") == 2 and not case_file.startswith(f"cases/{number}_"):
+                errors.append(f"{label} 必须位于 cases/ 并以固定编号开头")
         files[case_file] = case
         errors.extend(_flow_case_errors(case, f"{label}.data"))
         actual_id = case.get("id")
@@ -341,7 +397,7 @@ def validate_command(path: str | Path) -> tuple[bool, list[str]]:
 
 
 def _formal_case(case: dict[str, Any]) -> dict[str, Any]:
-    allowed = ("id", "title", "app", "steps", "final_expect_text", "goals", "guidance")
+    allowed = ("id", "case_number", "title", "app", "steps", "final_expect_text", "goals", "guidance")
     return {key: case[key] for key in allowed if key in case}
 
 
@@ -442,9 +498,71 @@ def promote_draft(path: str | Path, flows_dir: str | Path, *, overwrite: bool = 
     return _promote_legacy(value, source, Path(flows_dir).expanduser(), overwrite)
 
 
+def case_stem(number: str, title: str) -> str:
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", title.strip())
+    return number + "_" + safe.encode("utf-8")[:180].decode("utf-8", "ignore")
+
+
+def migrate_suite(path: str | Path, *, dry_run: bool = False) -> dict[str, Any]:
+    suite = read_suite(path)
+    root = suite.source.parent
+    if any(p.is_symlink() for p in root.rglob("*")):
+        raise CandidateCaseError("候选目录含符号链接，不能自动迁移")
+    manifest = suite.manifest
+    plan = manifest["overview_file"]
+    overview = suite.files[plan]
+    used = {item.get("case_number") for item in manifest["cases"]}
+    next_id = 1
+    moves = {}
+    for item in manifest["cases"]:
+        old = item["file"]
+        while f"TC{next_id:03d}" in used:
+            next_id += 1
+        number = item.get("case_number") or f"TC{next_id:03d}"
+        used.add(number)
+        data = suite.files[old]
+        new = f"cases/{case_stem(number, data['title'])}.json"
+        if old != new and (root / new).exists():
+            raise CandidateCaseError(f"迁移目标已存在：{new}")
+        item.update(case_number=number, file=new)
+        data["case_number"] = number
+        moves[old] = new
+        overview = overview.replace(old, new)
+    manifest["layout_version"] = 2
+    changed = {a: b for a, b in moves.items() if a != b}
+    if dry_run or (not changed and (root / "agent_cases").is_dir()):
+        return {"moves": changed, "dry_run": dry_run}
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".layout-") as temp:
+        staged = Path(temp) / root.name
+        shutil.copytree(root, staged)
+        (staged / "cases").mkdir(exist_ok=True)
+        (staged / "agent_cases").mkdir(exist_ok=True)
+        (staged / "agent_cases" / ".gitkeep").touch()
+        for old, new in moves.items():
+            (staged / new).write_text(_render(suite.files[old]), encoding="utf-8")
+            if old != new:
+                (staged / old).unlink()
+        (staged / plan).write_text(overview, encoding="utf-8")
+        (staged / "candidate.json").write_text(_render(manifest), encoding="utf-8")
+        updated = read_suite(staged)
+        if read_suite(root).revision != suite.revision:
+            raise CandidateCaseError("迁移过程中候选已变化")
+        backup = Path(temp) / ".original"
+        root.rename(backup)
+        try:
+            staged.rename(root)
+        except OSError:
+            backup.rename(root)
+            raise
+    return {"moves": changed, **updated.summary()}
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="校验或晋级候选用例需求目录")
     sub = parser.add_subparsers(dest="command", required=True)
+    migrate = sub.add_parser("migrate", help="迁移到 cases 和 agent_cases 双目录")
+    migrate.add_argument("--input", required=True)
+    migrate.add_argument("--dry-run", action="store_true")
     validate = sub.add_parser("validate", help="校验候选用例 JSON 或需求目录")
     validate.add_argument("--input", required=True)
     review = sub.add_parser("review", help="只记录当前版本的人工审核，保留候选")
@@ -462,7 +580,9 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        if args.command == "review":
+        if args.command == "migrate":
+            result = migrate_suite(args.input, dry_run=args.dry_run)
+        elif args.command == "review":
             result = review_suite(args.input, args.status, revision=args.revision)
         else:
             value, source, mode = _load_input(args.input)

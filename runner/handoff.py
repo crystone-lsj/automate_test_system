@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .goal_evidence import case_goals
 from .model import CaseStep, TestCase, utc_now
 
 
@@ -105,6 +106,7 @@ def build_handoff(
     lease: dict[str, Any] | None = None,
     completed_steps: list[str] | None = None,
     history_root: Path | None = None,
+    goal_results: list | None = None,
 ) -> dict[str, Any]:
     snapshot = case.snapshot or {"id": case.id, "title": case.title, "app": case.app,
                                  "steps": [asdict(s) for s in case.steps],
@@ -113,11 +115,12 @@ def build_handoff(
     handoff = {
         "case_json": sanitize(snapshot),
         "source_paths": source_paths(case),
-        "business_goal": sanitize({"title": case.title, "goals": snapshot.get("goals", []),
+        "business_goal": sanitize({"title": case.title, "goals": case_goals(case),
                                    "guidance": snapshot.get("guidance", ""),
                                    "checkpoints": [{"step_id": s.id, "expected": list(s.expect_text)}
                                                    for s in case.steps if s.expect_text],
                                    "final": list(case.final_expect_text)}),
+        "goal_results": goal_results or [],
         "completed_steps": done,
         "interruption": "final_assertion" if len(done) == len(case.steps) else "step",
         "action_receipt": (f"{current_step.id}.action.json" if current_step

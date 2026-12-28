@@ -4,7 +4,9 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -15,9 +17,12 @@ from typing import Any, Callable
 from device.tapwright_mcp import OfficialTapwrightClient
 from device.tapwright_mcp import TapwrightError
 
-from knowledge.candidate_cases import step_option_errors
+from knowledge.candidate_cases import goal_errors, step_option_errors
 
+from .goal_evidence import evaluate, finish_expectation, incomplete, trace_observations
 from .cases import CaseCatalog
+from .agent_cases import AgentCases
+from .exploration_builder import build_exploration
 from .agent_trace import TRACE, collect, record
 from .handoff import sanitize
 from .observation import ENTRY_ONLY, missing_text, poll_look, response_text
@@ -63,6 +68,7 @@ class OrchestratorService:
         self.case_root = (case_root or self.project_root / "学什么测试用例仓库" / "flows").resolve()
         self.catalog = CaseCatalog(self.case_root)
         self.candidates = CaseCatalog(candidate_root or self.case_root.parent / "candidate_cases", "candidate")
+        self.explorations = AgentCases(self.candidates.root, self.case_root, self.reports_root)
         self.client_factory = client_factory
         self._runs: dict[str, TestRun] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -71,6 +77,76 @@ class OrchestratorService:
         self.agent_sessions = AgentSessionManager()
         self.agent_driver = agent_driver or CodexCliAgentDriver()
         self.path_store = PathStore(self.project_root, paths_root=self.reports_root / "paths")
+
+    def _save_exploration(self, case, state, handoff, rows, *, rebuild=False):
+        run_dir = self._run_dir(state["run_id"])
+        try:
+            host = state.get("host_assertion") or {}
+            if state.get("result") != "PASS" or not host.get("passed") or not state.get("handoff_id"):
+                raise ValueError("仅保存宿主核验通过的接管记录")
+            if any(r.get("run_id") != state["run_id"] or r.get("handoff_id") != state["handoff_id"] for r in rows):
+                raise ValueError("探索记录不属于当前运行或接管会话")
+            goals = [g for g in case.snapshot.get("goals") or [] if isinstance(g, dict)]
+            if goals and {g["id"] for g in goals} != {g["id"] for g in state.get("goal_results", [])}:
+                raise ValueError("缺少本次业务目标核验结果")
+            if incomplete(state.get("goal_results", [])):
+                raise ValueError("目标证据不完整")
+            data = build_exploration(case, handoff, rows, host["observed_text"])
+            self._require_valid(TestCase.from_mapping(data))
+            result = self.explorations.save(state["suite"], data, state, run_dir, rebuild=rebuild)
+        except Exception as exc:
+            # A capture issue must never replace a business result or keep a lease.
+            result = {"saved": False, "reason": str(exc)}
+        return result
+
+    def import_exploration(self, run_id, *, rebuild=False):
+        """Build from a saved run without altering the original observation files."""
+        state = self._load_state(run_id)
+        directory = self._run_dir(run_id)
+        handoff = self._read_json(directory / "handoff.json")
+        case = TestCase.from_mapping(self._read_json(directory / "case.snapshot.json"))
+        if handoff.get("run_id") != run_id or handoff.get("case_id") != case.id:
+            raise OrchestratorError("接管文件不属于该用例或运行")
+        if (state.get("run_id") != run_id or state.get("case_id") != case.id
+                or state.get("handoff_id") != handoff.get("handoff_id")):
+            raise OrchestratorError("报告、用例快照与接管记录不一致")
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / run_id
+            copy.mkdir()
+            for name in ("agent-trace.jsonl", "takeover-observations.json", "agent-codex-events.jsonl", "handoff.json"):
+                if (directory / name).is_file():
+                    shutil.copyfile(directory / name, copy / name)
+            rows = collect(copy)
+        return self._save_exploration(case, state, handoff, rows, rebuild=rebuild)
+
+    def agent_cases(self, action, *, suite=None, case_id=None, version=None, revision=None,
+                    overwrite=False, dry_run=False, run_id=None, reuse_daemon=False,
+                    timeout_seconds=1800, agent_timeout_seconds=900):
+        store = self.explorations
+        if action != "promote" and (dry_run or overwrite):
+            raise ValueError("dry_run 和 overwrite 仅适用于 promote")
+        if action in {"import-run", "rebuild"}:
+            return self.import_exploration(run_id, rebuild=action == "rebuild")
+        if action == "list":
+            items = store.list(suite, case_id)
+            return {"cases": items, "count": len(items)}
+        if not case_id or type(version) is not int or version < 1:
+            raise ValueError("需要指定用例 ID 和正整数版本号")
+        case = store.resolve(suite, case_id, version)
+        if action == "validate":
+            return self._validation(case)
+        self._require_valid(case)
+        if action == "replay":
+            # Record the independent verdict even when a new takeover later succeeds.
+            outcome = self._run_case(case, float(timeout_seconds), float(agent_timeout_seconds), reuse_daemon)
+            run = outcome["run"]
+            outcome["independent_replay"] = run.get("independent_replay", "pending")
+            return outcome
+        if action == "promote":
+            return store.promote(suite, case_id, version, revision=revision, overwrite=overwrite, dry_run=dry_run)
+        if action not in {"approved", "rejected", "pin", "unpin"}:
+            raise ValueError("未知探索用例操作")
+        return store.update(suite, case_id, version, action, revision=revision)
 
     def _catalog(self, source: str) -> CaseCatalog:
         if source == "candidate":
@@ -241,6 +317,7 @@ class OrchestratorService:
                 "agent_result": submitted.get("agent_result"),
                 "host_assertion": submitted.get("host_assertion"),
                 "candidate_path": submitted.get("candidate_path"),
+                "agent_case": submitted.get("agent_case"),
                 "report": self.get_report(run_id),
             }
             return final
@@ -301,6 +378,8 @@ class OrchestratorService:
             suite_result = "CANCELLED"
         elif any(result == "FAIL" for result in run_results):
             suite_result = "FAIL"
+        elif "UNKNOWN" in run_results and "BLOCKED" not in run_results:
+            suite_result = "UNKNOWN"
         else:
             suite_result = "BLOCKED"
         report = {
@@ -315,7 +394,9 @@ class OrchestratorService:
             "executed_count": len(results),
             "passed_count": sum(result == "PASS" for result in run_results),
             "failed_count": sum(result == "FAIL" for result in run_results),
-            "blocked_count": sum(result not in {"PASS", "FAIL"} for result in run_results),
+            "blocked_count": run_results.count("BLOCKED"),
+            "unknown_count": run_results.count("UNKNOWN"),
+            "cancelled_count": run_results.count("CANCELLED"),
             "stop_on_failure": stop_on_failure,
             "cases": results,
             "generated_at": utc_now(),
@@ -327,10 +408,21 @@ class OrchestratorService:
 
     def _execute(self, test_run: TestRun, manage_daemon: bool) -> None:
         state = test_run.run(manage_daemon=manage_daemon)
-        if state.status == "completed" and state.result == "PASS":
-            self._ensure_candidate_path(test_run, state.as_dict())
-        if state.status != "handoff_required":
-            self.ownership.release(state.run_id, state.lease_id)
+        try:
+            if state.origin.get("source") == "agent":
+                independent = "passed" if state.result == "PASS" and not state.handoff_id else "failed"
+                state.origin["independent_replay"] = independent
+                try:
+                    self.explorations.update(state.origin["suite"], state.case_id, state.origin["agent_version"],
+                                             "replay", revision=state.origin["case_revision"], run=state.as_dict())
+                except (ValueError, OSError, KeyError, TypeError) as exc:
+                    state.origin["replay_record_error"] = str(exc)
+                test_run._write_state()
+            if state.status == "completed" and state.result == "PASS":
+                self._ensure_candidate_path(test_run, state.as_dict())
+        finally:
+            if state.status != "handoff_required":
+                self.ownership.release(state.run_id, state.lease_id)
 
     def _ensure_candidate_path(self, test_run: TestRun, run_state: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -412,7 +504,7 @@ class OrchestratorService:
 
     @staticmethod
     def _validation(case: TestCase) -> dict[str, Any]:
-        errors: list[str] = []
+        errors = goal_errors(case.snapshot.get("goals"), case.id)
         warnings: list[str] = []
         seen: set[str] = set()
         for step in case.steps:
@@ -428,6 +520,9 @@ class OrchestratorService:
                 warnings.append(f"{step.id} 同时指定 direction 和 to: target，条件查找时使用 direction")
             if step.timeout is not None and (not math.isfinite(step.timeout) or step.timeout <= 0):
                 errors.append(f"timeout must be positive at step {step.id}")
+            if step.screen_size is not None and (not isinstance(step.screen_size, str)
+                                                  or not re.fullmatch(r"[1-9]\d*x[1-9]\d*", step.screen_size)):
+                errors.append(f"invalid screen_size at step {step.id}")
             if step.tool == "tap" and not step.args.get("target"):
                 errors.append(f"tap step has no target: {step.id}")
             if step.tool == "open_app" and not step.args.get("app", case.app):
@@ -603,6 +698,10 @@ class OrchestratorService:
                                              final_steps=test_run.case.steps)
                 test_run._save_response("agent-host", "look", observed)
                 host_text = response_text(observed)
+                if reason and agent.outcome == "PASS":
+                    alternate = finish_expectation(test_run.goals, host_text)
+                    if alternate:
+                        expected, reason = alternate, ""
                 missing = missing_text(host_text, expected)
                 host = {"passed": not reason, "expected_text": list(expected), "observed_text": host_text,
                         "missing": missing, "reason": reason or "宿主重新 look 后核对最终业务状态"}
@@ -619,6 +718,15 @@ class OrchestratorService:
             final = agent.outcome
         else:
             final = "UNKNOWN"
+        if test_run and test_run.goals:
+            observations = list(test_run.observations)
+            observations.extend(trace_observations(rows, run_id, state["handoff_id"]))
+            observations.append(("agent-host.look.json", "look", {}, host_text))
+            goals = evaluate(test_run.goals, observations)
+            state["goal_results"] = host["goal_results"] = goals
+            if final == "PASS" and incomplete(goals):
+                final = "UNKNOWN"
+                host.update(passed=False, reason=f"缺少业务目标证据 {incomplete(goals)}")
         state["status"] = {"PASS": "completed", "FAIL": "failed", "BLOCKED": "blocked", "UNKNOWN": "unknown"}[final]
         state["result"] = final
         state["finished_at"] = utc_now()
@@ -626,22 +734,29 @@ class OrchestratorService:
         state["error"] = None if final == "PASS" else (
             host.get("reason") if agent.outcome == "PASS" else agent.summary or agent.blocked_reason or host.get("reason"))
         candidate_path = None
-        if final == "PASS" and test_run is not None:
-            candidate_path = self.path_store.find_by_source_run(run_id)
-            if candidate_path is None:
-                candidate_path = self.path_store.save_candidate(
-                    run_dir=test_run.run_dir,
-                    case=test_run.case,
-                    run_state=state,
-                    agent_result=agent.as_dict(),
-                )
-            state["candidate_path_id"] = candidate_path["path_id"]
-        self._write_state_file(run_id, state)
-        if test_run is not None:
-            test_run.events.append("agent_result_submitted", agent_outcome=agent.outcome, result=final, host_assertion=host)
-            test_run.events.append("run_completed", result=final, owner=state.get("owner"))
-            test_run.client.stop()
-        self.ownership.release(run_id, state.get("lease_id"))
+        try:
+            if final == "PASS" and test_run is not None:
+                candidate_path = self.path_store.find_by_source_run(run_id)
+                if candidate_path is None:
+                    candidate_path = self.path_store.save_candidate(
+                        run_dir=test_run.run_dir,
+                        case=test_run.case,
+                        run_state=state,
+                        agent_result=agent.as_dict(),
+                    )
+                state["candidate_path_id"] = candidate_path["path_id"]
+                state["agent_case"] = self._save_exploration(test_run.case, state, test_run.handoff or {}, rows)
+                test_run.events.append("agent_case_processed", **state["agent_case"])
+            self._write_state_file(run_id, state)
+            if test_run is not None:
+                test_run.events.append("agent_result_submitted", agent_outcome=agent.outcome, result=final, host_assertion=host)
+                test_run.events.append("run_completed", result=final, owner=state.get("owner"))
+        finally:
+            try:
+                if test_run is not None:
+                    test_run.client.stop()
+            finally:
+                self.ownership.release(run_id, state.get("lease_id"))
         return {
             "run_id": run_id,
             "agent_result": agent.as_dict(),
@@ -649,6 +764,7 @@ class OrchestratorService:
             "result": final,
             "status": state["status"],
             "candidate_path": candidate_path,
+            "agent_case": state.get("agent_case"),
         }
 
     def release_run(self, run_id: str, owner: str | None = None) -> dict[str, Any]:

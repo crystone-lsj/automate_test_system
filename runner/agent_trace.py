@@ -29,7 +29,7 @@ def _read_lines(file: Path):
                     yield item
 
 
-def _image(run_dir: Path, sequence: int, result: dict, *, local: bool = False) -> str | None:
+def save_image(run_dir: Path, stem: str, result: dict, *, local: bool = False) -> str | None:
     """Persist MCP image bytes or a trusted Tapwright CLI temporary image."""
     data = None
     try:
@@ -46,7 +46,7 @@ def _image(run_dir: Path, sequence: int, result: dict, *, local: bool = False) -
             return None
         ext = ".jpg" if data.startswith(b"\xff\xd8") else ".png" if data.startswith(b"\x89PNG") else None
         if ext:
-            target = run_dir / f"agent-screen-{sequence:04d}{ext}"
+            target = run_dir / f"{Path(stem).name}{ext}"
             target.write_bytes(data)
             return target.name
     except (TypeError, OSError, ValueError):
@@ -71,7 +71,7 @@ def record(run_dir: Path, tool: str, arguments: dict, result: dict, *, source="i
             text = "[redacted]"
             screenshot = None
         else:
-            screenshot = _image(run_dir, sequence, result, local=local) or screenshot
+            screenshot = save_image(run_dir, f"agent-screen-{sequence:04d}", result, local=local) or screenshot
         row = sanitize({
             "schema_version": 1, "sequence": sequence, "at": at or utc_now(),
             "run_id": run_dir.name, "handoff_id": handoff.get("handoff_id"),

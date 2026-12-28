@@ -32,7 +32,7 @@ class ContextBuilderTests(unittest.TestCase):
         self.assertEqual(context["analysis_contract"]["next_output"]["format"], "candidate-suite.v1")
         self.assertEqual(
             context["analysis_contract"]["next_output"]["required_files"],
-            ["candidate.json", "<case-id>.json", "test-plan.md"],
+            ["candidate.json", "cases/<case_number>_<title>.json", "test-plan.md"],
         )
 
     def test_main_can_combine_saved_reader_outputs_without_network(self):
