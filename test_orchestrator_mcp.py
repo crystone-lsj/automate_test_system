@@ -57,7 +57,7 @@ TOOLS = [
     },
     {
         "name": "health_check",
-        "description": "检查 Tapwright、设备测试配置和运行环境是否可用。",
+        "description": "检查 Tapwright、设备配置及本机 OCR 能力。OCR 不可用时返回警告，允许继续测试。",
         "inputSchema": {"type": "object", "properties": {"run_doctor": {"type": "boolean"}}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },

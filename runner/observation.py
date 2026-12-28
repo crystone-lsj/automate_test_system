@@ -59,22 +59,29 @@ def labels(text: str) -> list[str]:
 
 
 def missing_text(text: str, expected: Iterable[str], mode: str = "normalized") -> list[str]:
+    """Require every entry. An explicit 'any_of:A|B' entry accepts either literal."""
     values = labels(text)
     if text.startswith(("Error ", "Tapped ", "Scrolled ")) and not _ELEMENT.search(text):
         values = []
-    if mode == "exact":
-        return [item for item in expected if not any(item in v for v in values)]
-    folded = [normalize(v) for v in values]
-    missing = []
-    for item in expected:
+    folded = [] if mode == "exact" else [normalize(v) for v in values]
+
+    def matches(item: str) -> bool:
+        if mode == "exact":
+            return any(item in v for v in values)
         key = normalize(item)
         # A numeric fragment must not be the prefix/suffix of another number.
         pattern = (r"(?<!\d)" if key[:1].isdigit() else "") + re.escape(key)
         if key[-1:].isdigit():
             pattern += r"(?!\d)"
-        if not key or not any(re.search(pattern, value) for value in folded):
-            missing.append(item)
-    return missing
+        return bool(key) and any(re.search(pattern, value) for value in folded)
+
+    def satisfied(item: str) -> bool:
+        if not item.startswith("any_of:"):
+            return matches(item)
+        choices = [part.strip() for part in item[len("any_of:"):].split("|")]
+        return len(choices) >= 2 and all(choices) and any(map(matches, choices))
+
+    return [item for item in expected if not satisfied(item)]
 
 
 def signature(text: str) -> tuple[str, ...]:
@@ -102,7 +109,7 @@ def loading(text: str, expected: Iterable[str] = ()) -> bool:
     if any(_LOADING.search(v) for v in expected):
         return False
     return (not text.strip() or bool(re.search(r"^e\d+ activityindicator ", text, re.M))
-            or bool(re.search(r"· 0 elements\b", text))
+            or (bool(re.search(r"· 0 elements\b", text)) and not elements(text))
             or any(_LOADING.search(v) for v in labels(text)))
 
 
@@ -162,7 +169,8 @@ def ready_reason(text: str, expected: Iterable[str], mode: str = "normalized",
 
 
 def poll_look(read, expected, *, timeout=3.0, mode="normalized", before="",
-              pause=None, on_retry=None, initial=None, final_steps=(), search_target=()):
+              pause=None, on_retry=None, initial=None, final_steps=(), search_target=(),
+              page_check=None):
     """Read-only, bounded polling. Return the last observation also on timeout."""
     deadline = time.monotonic() + timeout
     attempt = 0
@@ -173,6 +181,8 @@ def poll_look(read, expected, *, timeout=3.0, mode="normalized", before="",
         attempt += 1
         text = response_text(response)
         reason = ready_reason(text, expected, mode, before)
+        if not reason and page_check:
+            reason = page_check(text)
         if not reason and search_target and missing_text(text, search_target, mode):
             # An H5 list can initially expose only its navigation heading.
             rows = elements(text)
@@ -213,15 +223,29 @@ def entry_only(text: str, steps, expected) -> bool:
 
 
 def target_arguments(args: dict, before: str, mode: str) -> dict:
-    """Only substitute a unique visible spelling for a simple text locator."""
+    """Resolve a simple text locator against the current visible labels."""
     target = args.get("target")
-    if (mode != "normalized" or not _ELEMENT.search(before) or not isinstance(target, dict) or len(target) != 1
+    if (not _ELEMENT.search(before) or not isinstance(target, dict) or len(target) != 1
             or not ("text" in target or "label" in target)):
         return args
     key, value = next(iter(target.items()))
     if not isinstance(value, str) or not value:
         return args
-    choices = labels(before)
+    # OCR refs belong only to this frame. Never persist them in the case or
+    # guess between multiple OCR rows. Prefer native labels when available.
+    if re.search(r"^o\d+\s", before, re.M):
+        native = re.sub(r"^o\d+\s.*$", "", before, flags=re.M)
+        if missing_text(native, [value], mode):
+            header = next((line for line in before.splitlines() if line.startswith("Screen ")), "")
+            rows = re.findall(r"^o\d+[ \t]+.+$", before, re.M)
+            hits = [row for row in rows if not missing_text(f"{header}\n{row}", [value], mode)]
+            if len(hits) > 1:
+                raise AssertionError("ambiguous OCR target")
+            if hits:
+                return {**args, "target": {"ref": hits[0].split()[0]}}
+    if mode != "normalized":
+        return args
+    choices = labels(re.sub(r"^o\d+\s.*$", "", before, flags=re.M))
     # Bind a stable locator to the current reward label only when unambiguous.
     if any(normalize(re.split(r"\s+[+＋]\d+", label, maxsplit=1)[0]) == normalize(value)
            and re.search(r"\s+[+＋]\d+", label) for label in choices):

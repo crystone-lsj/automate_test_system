@@ -21,6 +21,13 @@ class CaseStep:
     max_scrolls: int = 4
     screen_size: str | None = None
 
+    def argument_error(self) -> str | None:
+        if self.tool == "tap" and not self.args.get("target"):
+            return f"tap step has no target: {self.id}"
+        if self.tool == "open_app" and "app" in self.args and not self.args["app"]:
+            return f"open_app has no app: {self.id}"
+        return None
+
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "CaseStep":
         expected = value.get("expect_text", ())

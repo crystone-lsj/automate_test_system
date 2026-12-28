@@ -31,6 +31,7 @@ class PrepareMainTests(unittest.TestCase):
             self.assertEqual(code, 0)
             value = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(value["status"], "needs_confirmation")
+            self.assertNotIn("data", value)
             read_git.assert_not_called()
 
     def test_main_writes_ready_context_after_selected_candidate(self):
@@ -69,6 +70,7 @@ class PrepareMainTests(unittest.TestCase):
             self.assertEqual(code, 0)
             value = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(value["status"], "ready")
+            self.assertEqual(set(value["data"]["history"]), {"matches", "common_behaviors"})
             self.assertEqual(value["selected_prd"]["node_token"], "node-1")
             self.assertEqual(value["data"]["git"]["head_ref"], "feature/checkout")
 

@@ -98,8 +98,13 @@ def evaluate(goals, observations):
                     continue
                 action, target, before, source = tap
                 name = rule["via"]
+                # A sheet can leave its opener visible underneath. Require
+                # newly visible destination text in addition to the tap.
+                markers = [rule.get("header", name)]
+                if rule.get("from_goal") and not rule.get("header"):
+                    markers.extend(missing_text(before, rule.get("expect_text", [])))
                 if (normalize(name) not in normalize(target) or missing_text(before, [name])
-                        or not changed(before, page, [rule.get("header", name)])):
+                        or not changed(before, page, markers)):
                     continue
                 if rule.get("from_goal") and not _matches(rules[rule["from_goal"]], before):
                     continue

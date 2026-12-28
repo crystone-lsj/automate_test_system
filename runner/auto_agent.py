@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -31,7 +32,8 @@ class CodexCliAgentDriver:
     def __init__(self, codex_bin: str | None = None):
         self.codex_bin = codex_bin or os.environ.get("CODEX_BIN") or shutil.which("codex")
 
-    def run(self, *, project_root: Path, run_dir: Path, session: dict[str, Any], handoff: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+    def run(self, *, project_root: Path, run_dir: Path, session: dict[str, Any], handoff: dict[str, Any],
+            timeout_seconds: float, cancel_event: threading.Event | None = None) -> dict[str, Any]:
         if not self.codex_bin:
             raise AgentDriverError("找不到 codex 可执行文件")
         schema_path = run_dir / "agent-result.schema.json"
@@ -60,8 +62,9 @@ class CodexCliAgentDriver:
         }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         prompt = f"""你是移动端测试接管 Agent。你拥有当前用例的设备控制权，必须完成 handoff 中的目标。
 
+先查看 history.common_behaviors 和 history.matches，结合当前页面选择可用步骤。如有 history.current_version，可查看当前脚本的过往表现。历史记录仅供参考，不照搬历史数据和坐标。采纳时在 evidence 说明来源和调整。
 可只读检索 handoff 指定的 iOS、H5 源码和历史用例。脚本是参考，按实际业务目标自主修正错误步骤。使用带截图的 look 保存关键页面。设备操作只使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用其他设备工具、`test_orchestrator` 或 shell 操作设备。
-结合 goal_results 自主决定顺序，在 evidence 中分目标写明观察依据、脚本偏差和修复建议。先观察当前页面，再使用最新观察结果选择动作。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。如果官方 Tapwright 返回 phone、WebDriverAgent、usbmuxd、connection refused 或 not connected to the phone 等设备连接错误，立即返回 BLOCKED，不要无限重试。
+结合 goal_results 自主决定顺序，在 evidence 中分目标写明观察依据、脚本偏差和修复建议。按 Session 中的恢复提示处理异常，恢复后根据最新观察继续。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。
 
 接管上下文：
 请读取完整接管文件 {run_dir / "handoff.json"}。其中包含完整测试 JSON、源码路径、已完成步骤、目标及相关历史用例。\n{json.dumps({key: handoff.get(key) for key in ("title", "current_step", "reason", "next_goal", "completed_steps", "source_paths")}, ensure_ascii=False)}
@@ -100,6 +103,8 @@ Session：
         # Drain stdout as events arrive, including a partial run that times out.
         # Keep stderr off the JSONL stream. No parent MCP stdin is inherited.
         with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as errors:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgentDriverError("接管已取消")
             process = subprocess.Popen(command, cwd=project_root, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=errors, text=True, errors="replace",
                                        start_new_session=(os.name != "nt"))
@@ -119,7 +124,17 @@ Session：
             reader = threading.Thread(target=capture, daemon=True)
             reader.start()
             try:
-                process.wait(timeout=max(30.0, float(timeout_seconds)))
+                deadline = time.monotonic() + max(30.0, float(timeout_seconds))
+                while process.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._terminate_process_group(process)
+                        raise AgentDriverError("接管已取消")
+                    remaining = deadline - time.monotonic()
+                    try:
+                        process.wait(timeout=min(0.25, max(0, remaining)))
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            raise
             except subprocess.TimeoutExpired as exc:
                 self._terminate_process_group(process)
                 raise AgentDriverError(f"Codex Agent 超时（{timeout_seconds:.0f} 秒），已终止 Agent 进程和 MCP 子进程") from exc

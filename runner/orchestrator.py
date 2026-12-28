@@ -14,8 +14,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
-from device.tapwright_mcp import OfficialTapwrightClient
-from device.tapwright_mcp import TapwrightError
+from device.tapwright_env import ocr_health
+from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig, TapwrightError
 
 from knowledge.candidate_cases import goal_errors, step_option_errors
 
@@ -28,7 +28,7 @@ from .handoff import sanitize
 from .observation import ENTRY_ONLY, missing_text, poll_look, response_text
 from .engine import TestRun
 from .agent_session import AgentResultError, AgentSessionManager, parse_agent_result
-from .auto_agent import AgentDriver, AgentDriverError, CodexCliAgentDriver
+from .auto_agent import AgentDriver, CodexCliAgentDriver
 from .ownership import DeviceOwnership, OwnershipError
 from .paths import PathStore
 from .model import RunState, TestCase, utc_now
@@ -135,7 +135,7 @@ class OrchestratorService:
         case = store.resolve(suite, case_id, version)
         if action == "validate":
             return self._validation(case)
-        self._require_valid(case)
+        self._require_valid(case, for_execution=action == "replay")
         if action == "replay":
             # Record the independent verdict even when a new takeover later succeeds.
             outcome = self._run_case(case, float(timeout_seconds), float(agent_timeout_seconds), reuse_daemon)
@@ -172,7 +172,7 @@ class OrchestratorService:
         return {"cases": cases, "count": len(cases), "case_root": str(catalog.root), "source": source}
 
     def health_check(self, run_doctor: bool = True) -> dict[str, Any]:
-        executable = self.project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
+        executable = TapwrightConfig.executable_path(self.project_root)
         # Official Tapwright has its own versioned vault format. Do not pass
         # unrelated local account files to ``tapwright doctor``.
         accounts = Path(os.environ.get("TAPWRIGHT_ACCOUNTS_FILE", self.project_root / ".tapwright-accounts.local.json")).expanduser()
@@ -181,7 +181,7 @@ class OrchestratorService:
         recovery = self.project_root / ".ios-smoke-tools" / "recovery.local.json"
         signing = self.project_root / ".ios-smoke.local.zsh"
         checks = {
-            "tapwright_executable": executable.exists() and os.access(executable, os.X_OK),
+            "tapwright_executable": executable.is_file() and os.access(executable, os.X_OK),
             "case_repository": self.case_root.exists(),
             "reports_directory": self.reports_root.exists() or self.reports_root.parent.exists(),
             "test_accounts": accounts.exists(),
@@ -212,11 +212,18 @@ class OrchestratorService:
                 "output": doctor_output,
             }
         ready = all(checks.values()) and (doctor is None or doctor["usable"])
-        return {"ready": ready, "checks": checks, "doctor": doctor, "project_root": str(self.project_root)}
+        # The optional CPU fallback must never change the readiness of a device.
+        checks.update(ocr_health(executable))
+        warnings = []
+        if not checks["ocr_available"]:
+            warnings.append("本机 OCR 未安装或不可用。可继续使用原生元素、普通截图和 Agent 接管。"
+                            "运行安装学什么测试环境.command 可补装 OCR。")
+        return {"ready": ready, "checks": checks, "warnings": warnings, "doctor": doctor,
+                "project_root": str(self.project_root)}
 
     def resolve_case(self, case_id: str, *, source: str = "formal", suite: str | None = None) -> TestCase:
         case = self._catalog(source).find(case_id, suite)
-        self._require_valid(case)
+        self._require_valid(case, for_execution=True)
         return case
 
     def start_run(self, case_id: str, reuse_daemon: bool = False, *, source: str = "formal",
@@ -232,6 +239,7 @@ class OrchestratorService:
             client = self.client_factory(case.app) if self.client_factory else None
             test_run = TestRun(case, self.reports_root, self.project_root, client)
             test_run.history_root = self.case_root
+            test_run.candidate_root = self.candidates.root
             try:
                 lease = self.ownership.acquire(test_run.state.run_id, "runner")
             except OwnershipError as exc:
@@ -296,18 +304,26 @@ class OrchestratorService:
             if test_run is not None:
                 test_run.events.append("auto_agent_started", session_id=takeover["agent_session"]["session_id"])
             try:
+                driver_options = {}
+                if isinstance(self.agent_driver, CodexCliAgentDriver) and test_run is not None:
+                    driver_options["cancel_event"] = test_run.cancel_event
                 agent_result = self.agent_driver.run(
                     project_root=self.project_root,
                     run_dir=run_dir,
                     session=takeover["agent_session"],
                     handoff=handoff_result["handoff"],
                     timeout_seconds=min(float(agent_timeout_seconds), max(30.0, deadline - time.monotonic())),
+                    **driver_options,
                 )
-            except (AgentDriverError, OSError) as exc:
+            except Exception as exc:
                 agent_result = {"outcome": "BLOCKED", "protocol": "", "confidence": "unknown", "summary": str(exc), "observed_goal": "", "actions": [], "evidence": [], "blocked_reason": str(exc)}
             if test_run is not None:
                 test_run.events.append("auto_agent_finished", outcome=agent_result.get("outcome"), protocol=agent_result.get("protocol", ""))
-            submitted = self.submit_agent_result(run_id, agent_result, takeover["agent_session"].get("lease_id"))
+            with self._lock:
+                if test_run is not None and test_run.cancel_event.is_set():
+                    self._cancel_handoff(test_run, self._load_state(run_id))
+                    return {"run": self.get_run_status(run_id), "report": self.get_report(run_id)}
+                submitted = self.submit_agent_result(run_id, agent_result, takeover["agent_session"].get("lease_id"))
             if test_run is not None:
                 test_run.events.append("auto_run_completed", result=submitted.get("result"))
             final = {
@@ -342,7 +358,7 @@ class OrchestratorService:
         if not cases:
             raise OrchestratorError(f"测试用例目录中没有 JSON 用例：{suite_path}")
         for case in cases:
-            self._require_valid(case)
+            self._require_valid(case, for_execution=True)
         suite_id = f"suite_{utc_now().replace(':', '').replace('-', '').replace('.', '')}_{uuid.uuid4().hex[:8]}"
         suite_dir = self.reports_root / suite_id
         suite_dir.mkdir(parents=True, exist_ok=True)
@@ -497,13 +513,13 @@ class OrchestratorService:
                     "errors": [str(error)], "warnings": []}
         return self._validation(case)
 
-    def _require_valid(self, case: TestCase) -> None:
-        errors = self._validation(case)["errors"]
+    def _require_valid(self, case: TestCase, *, for_execution: bool = False) -> None:
+        errors = self._validation(case, for_execution=for_execution)["errors"]
         if errors:
             raise OrchestratorError(f"{case.id}: " + "；".join(errors))
 
     @staticmethod
-    def _validation(case: TestCase) -> dict[str, Any]:
+    def _validation(case: TestCase, *, for_execution: bool = False) -> dict[str, Any]:
         errors = goal_errors(case.snapshot.get("goals"), case.id)
         warnings: list[str] = []
         seen: set[str] = set()
@@ -523,10 +539,11 @@ class OrchestratorService:
             if step.screen_size is not None and (not isinstance(step.screen_size, str)
                                                   or not re.fullmatch(r"[1-9]\d*x[1-9]\d*", step.screen_size)):
                 errors.append(f"invalid screen_size at step {step.id}")
-            if step.tool == "tap" and not step.args.get("target"):
-                errors.append(f"tap step has no target: {step.id}")
-            if step.tool == "open_app" and not step.args.get("app", case.app):
-                errors.append(f"open_app has no app: {step.id}")
+            # Explicit validation stays strict. The runner hands a malformed action
+            # to the Agent at its step, before sending it to the device.
+            argument_error = step.argument_error()
+            if argument_error and not for_execution:
+                errors.append(argument_error)
         if not case.id.strip() or not case.app.strip():
             errors.append("case id and app are required")
         if not case.steps:
@@ -545,14 +562,40 @@ class OrchestratorService:
         }
 
     def cancel_run(self, run_id: str, reason: str = "user_requested") -> dict[str, Any]:
+        with self._lock:
+            return self._cancel_run(run_id, reason)
+
+    def _cancel_run(self, run_id: str, reason: str) -> dict[str, Any]:
         state = self._load_state(run_id)
         if state.get("result") in TERMINAL_RESULTS or state.get("status") in {"completed", "failed", "blocked", "cancelled"}:
             return {"requested": False, "already_terminal": True, "run": self._state_with_runtime(state)}
         test_run = self._runs.get(run_id)
         if test_run is None:
             return {"requested": False, "recoverable": False, "reason": "运行由其他 MCP 进程拥有，当前进程不能取消它。", "run": state}
-        test_run.cancel(reason)
+        if state["status"] in {"handoff_required", "agent_owned"}:
+            # The script worker has already stopped. Keep the active Agent's lease
+            # until the driver has actually exited, and never publish its late result.
+            test_run.cancel_event.set()
+            test_run.events.append("run_cancel_requested", reason=reason)
+            state["error"] = f"cancellation requested: {reason}"
+            if state["status"] == "agent_owned" and state["owner"] == "codex-auto":
+                state["status"] = "cancelling"
+                self._write_state_file(run_id, state)
+            else:
+                self._cancel_handoff(test_run, state)
+        elif state["status"] != "cancelling":
+            test_run.cancel(reason)
         return {"requested": True, "run": self.get_run_status(run_id)}
+
+    def _cancel_handoff(self, test_run: TestRun, state: dict[str, Any]) -> None:
+        run_id = state["run_id"]
+        state.update(status="cancelled", result="CANCELLED", finished_at=utc_now())
+        try:
+            self._write_state_file(run_id, state)
+            test_run.events.append("run_cancelled", result="CANCELLED", error=state["error"])
+            test_run.client.stop()
+        finally:
+            self.ownership.release(run_id, state["lease_id"])
 
     def wait_run(self, run_id: str, timeout_seconds: float = 300.0) -> dict[str, Any]:
         timeout_seconds = max(0.0, min(float(timeout_seconds), 3600.0))
@@ -582,6 +625,10 @@ class OrchestratorService:
         }
 
     def takeover_run(self, run_id: str, owner: str = "codex") -> dict[str, Any]:
+        with self._lock:
+            return self._takeover_run(run_id, owner)
+
+    def _takeover_run(self, run_id: str, owner: str) -> dict[str, Any]:
         if not owner.strip():
             raise OrchestratorError("owner 不能为空")
         run_dir = self._run_dir(run_id)
@@ -630,17 +677,27 @@ class OrchestratorService:
         return {"accepted": True, "run_id": run_id, "owner": owner, "status": "agent_owned", "handoff": self._read_json(handoff), "agent_session": session}
 
     @staticmethod
-    def _capture_boundary(test_run: TestRun, source: str) -> dict:
-        args = {"screenshot": True}
+    def _capture_boundary(test_run: TestRun, source: str, args=None) -> dict:
+        if args is None:
+            args = {"screenshot": True}
+            if test_run.visual.disabled:
+                args["ocr"] = False
         try:
             response = test_run.client.call("look", args)
+            if not isinstance(response, dict):
+                raise TapwrightError("invalid look response")
         except Exception as exc:
             record(test_run.run_dir, "look", args, {"text": str(exc)}, source=source, status="failed")
+            if source == "host":
+                # Let VisualReader distinguish implicit OCR failure from a lost connection.
+                raise
             return {}
         row = record(test_run.run_dir, "look", args, response, source=source, local=True)
         test_run.events.append("agent_observation", source=source, sequence=row["sequence"],
                                screenshot=row["screenshot"], step_id=test_run.state.current_step)
-        return response
+        if source == "host" and row["status"] != "completed":
+            raise TapwrightError(response_text(response)[:500] or "宿主观察失败")
+        return response if row["status"] == "completed" else {}
 
     def agent_call(self, run_id: str, lease_id: str, tool: str, arguments: dict) -> dict:
         """Forward an interactive call through the retained official client and journal it."""
@@ -689,7 +746,9 @@ class OrchestratorService:
                 expected = test_run.case.final_expect_text
 
                 def read_host():
-                    response = self._capture_boundary(test_run, "host")
+                    response = test_run.visual.read(
+                        lambda args: self._capture_boundary(test_run, "host", args),
+                        {"screenshot": True}, expected if agent.outcome == "PASS" else ())
                     if not response:
                         raise TapwrightError("宿主观察失败")
                     return response
@@ -707,6 +766,8 @@ class OrchestratorService:
                         "missing": missing, "reason": reason or "宿主重新 look 后核对最终业务状态"}
             except Exception as exc:
                 host = {"passed": None, "reason": f"宿主无法重新观察设备: {exc}"}
+            if test_run.state.origin.get("ocr_fallback"):
+                state["ocr_fallback"] = test_run.state.origin["ocr_fallback"]
         if agent.outcome == "PASS" and agent.protocol != "official-tapwright-mcp":
             final = "BLOCKED"
             host = {**host, "passed": False, "reason": "Agent 结果未声明 official-tapwright-mcp，拒绝把旧设备链路当作成功"}
@@ -722,7 +783,15 @@ class OrchestratorService:
             observations = list(test_run.observations)
             observations.extend(trace_observations(rows, run_id, state["handoff_id"]))
             observations.append(("agent-host.look.json", "look", {}, host_text))
-            goals = evaluate(test_run.goals, observations)
+            try:
+                goals = evaluate(test_run.goals, observations)
+            except Exception as exc:
+                goals = [{"id": goal["id"], "result": "UNKNOWN", "evidence": []}
+                         for goal in test_run.goals if isinstance(goal, dict)]
+                test_run.events.append("goal_evaluation_failed", error_type=type(exc).__name__)
+                if final == "PASS":
+                    final = "UNKNOWN"
+                    host.update(passed=False, reason="业务目标核验异常")
             state["goal_results"] = host["goal_results"] = goals
             if final == "PASS" and incomplete(goals):
                 final = "UNKNOWN"

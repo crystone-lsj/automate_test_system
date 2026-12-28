@@ -15,6 +15,7 @@ from .agent_trace import save_image
 from .observation import (elements, loading, missing_text, poll_look, response_text,
                           same_viewport, target_arguments, transition_needed)
 from .events import EventLog
+from .ocr import VisualReader, needs_ocr
 from .goal_evidence import case_goals, evaluate, incomplete
 from .handoff import build_handoff, sanitize
 from .model import CaseStep, RunCancelled, RunState, TestCase, utc_now
@@ -23,6 +24,24 @@ from .model import CaseStep, RunCancelled, RunState, TestCase, utc_now
 # Confirm the list with a second read instead of acting on a single H5 frame.
 _SEARCH_SETTLE_SECONDS = 0.4
 _STALL_LIMIT = 2
+_LEARNWHAT = "com.student.learnwhat"
+_HOME_TIMEOUT = 20.0
+
+
+def _home_reason(text: str) -> str:
+    """A sentence containing 学习 is not evidence of the home tab bar."""
+    if not any(line.startswith("App: ") and f"({_LEARNWHAT})" in line
+               for line in text.splitlines()):
+        return "学什么尚未进入前台"
+    rows = elements(text)
+    if any(row.startswith(("alert ", "sheet ")) for row in rows):
+        return "首页仍有弹窗"
+    tabs = {row.split('"')[1]: row for row in rows if row.startswith('tab "')}
+    if not {"选课", "学习", "我的"}.issubset(tabs):
+        return "未看到首页底部的选课、学习、我的标签"
+    if "selected" not in tabs["选课"].split():
+        return "首页尚未选中选课标签"
+    return ""
 
 
 @dataclass
@@ -62,6 +81,7 @@ class TestRun:
             (self.run_dir / "case.snapshot.json").write_text(
                 json.dumps(sanitize(case.snapshot), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.events = EventLog(self.run_dir / "events.jsonl", run_id)
+        self.visual = VisualReader(self.run_dir, self.state, self.events)
         self.project_root = project_root
         self.client = client or OfficialTapwrightClient(TapwrightConfig.from_environment(project_root, case.app))
         self.cancel_event = cancel_event or threading.Event()
@@ -72,6 +92,7 @@ class TestRun:
         self.goals = case_goals(case)
         self.observations = []
         self._searches: dict[str, _SearchProgress] = {}
+        self.candidate_root = None
         self.history_root = project_root / "学什么测试用例仓库" / "flows"
         self.keep_device = False
         self.lease: dict[str, Any] | None = None
@@ -104,6 +125,7 @@ class TestRun:
         self.events.append("run_started", case_id=self.case.id, title=self.case.title)
         self._write_state()
         try:
+            self._check_cancelled()
             if manage_daemon:
                 self.client.start(keep_alive=False)
             for index, step in enumerate(self.case.steps):
@@ -119,7 +141,8 @@ class TestRun:
                 self._write_state()
             self._check_cancelled()
             self.last_action = {"tool": "look", "arguments": {}}
-            final, reason = poll_look(self._look, self.case.final_expect_text, pause=self._pause,
+            final, reason = poll_look(lambda: self._observe(self.case.final_expect_text),
+                                      self.case.final_expect_text, pause=self._pause,
                                       final_steps=self.case.steps)
             self._save_response("final", "look", final)
             if reason:
@@ -130,41 +153,25 @@ class TestRun:
                 self.state.origin["goal_results"] = results
                 if incomplete(results):
                     raise AssertionError(f"缺少业务目标证据 {incomplete(results)}")
+            self._check_cancelled()
             self.state.status = "completed"
             self.state.result = "PASS"
             self.events.append("run_completed", result="PASS")
-        except AssertionError as exc:
-            self.state.status = "handoff_required"
-            self.state.result = None
-            self.state.error = str(exc)
-            if self.goals:
-                self.state.origin["goal_results"] = evaluate(self.goals, self.observations)
-            self.handoff = build_handoff(
-                self.run_dir,
-                self.case,
-                next((step for step in self.case.steps if step.id == self.state.current_step), None),
-                str(exc),
-                self.last_action,
-                self.last_response,
-                self._recent_events(),
-                lease=self.lease,
-                completed_steps=self.completed_steps,
-                history_root=self.history_root,
-                goal_results=self.state.origin.get("goal_results"),
-            )
-            self.state.handoff_id = self.handoff["handoff_id"]
-            self.keep_device = True
-            self.events.append("handoff_required", reason=str(exc), step_id=self.state.current_step, handoff_id=self.state.handoff_id)
-        except RunCancelled as exc:
-            self.state.status = "cancelled"
-            self.state.result = "CANCELLED"
-            self.state.error = str(exc)
-            self.events.append("run_cancelled", result="CANCELLED", error=str(exc), step_id=self.state.current_step)
         except Exception as exc:
-            self.state.status = "blocked"
-            self.state.result = "BLOCKED"
-            self.state.error = str(exc)
-            self.events.append("run_blocked", result="BLOCKED", error=str(exc), step_id=self.state.current_step)
+            # Cancellation wins even when an in-flight tool failed instead of returning.
+            if isinstance(exc, RunCancelled) or self.cancel_event.is_set():
+                self._mark_cancelled()
+            else:
+                try:
+                    self._request_handoff(exc)
+                except RunCancelled:
+                    self._mark_cancelled()
+                except Exception as failure:
+                    # Do not leave the worker running indefinitely if the handoff itself fails.
+                    self.state.status = "blocked"
+                    self.state.result = "BLOCKED"
+                    self.state.error = f"无法生成接管上下文 ({type(failure).__name__})，原异常为 {self.state.error}"
+                    self.events.append("handoff_failed", result="BLOCKED", error=self.state.error)
         finally:
             if not self.handoff:
                 self.state.finished_at = utc_now()
@@ -172,6 +179,43 @@ class TestRun:
             if manage_daemon and not self.keep_device:
                 self.client.stop()
         return self.state
+
+    def _mark_cancelled(self) -> None:
+        self.state.status = "cancelled"
+        self.state.result = "CANCELLED"
+        self.state.error = self.state.error or "cancellation requested"
+        self.events.append("run_cancelled", result="CANCELLED", error=self.state.error,
+                           step_id=self.state.current_step)
+
+    def _request_handoff(self, exc: Exception) -> None:
+        # Tool error codes describe the interruption. They never decide eligibility.
+        error_type = type(exc).__name__
+        reason = str(exc) or error_type
+        if (self.last_action or {}).get("tool") == "type_text":
+            reason = f"type_text failed ({error_type})"
+        self.state.error = reason
+        self.state.origin["interruption_error_type"] = error_type
+        if self.goals and "goal_results" not in self.state.origin:
+            try:
+                self.state.origin["goal_results"] = evaluate(self.goals, self.observations)
+            except Exception as error:
+                self.events.append("goal_evaluation_failed", error_type=type(error).__name__)
+        current = next((s for s in self.case.steps if s.id == self.state.current_step), None)
+        handoff = build_handoff(
+            self.run_dir, self.case, current, reason, self.last_action, self.last_response,
+            self._recent_events(), lease=self.lease, completed_steps=self.completed_steps,
+            history_root=self.history_root, candidate_root=self.candidate_root,
+            goal_results=self.state.origin.get("goal_results"), error_type=error_type,
+            ocr_fallback=self.state.origin.get("ocr_fallback"),
+        )
+        self._check_cancelled()
+        self.events.append("handoff_required", reason=reason, error_type=error_type,
+                           step_id=self.state.current_step, handoff_id=handoff["handoff_id"])
+        self.handoff = handoff
+        self.state.status = "handoff_required"
+        self.state.result = None
+        self.state.handoff_id = handoff["handoff_id"]
+        self.keep_device = True
 
     def _recent_events(self) -> list[dict[str, Any]]:
         path = self.run_dir / "events.jsonl"
@@ -192,28 +236,59 @@ class TestRun:
     def _call(self, tool: str, args: dict) -> dict:
         self._check_cancelled()
         self.last_action = {"tool": tool, "arguments": args}
-        try:
-            response = self.client.call(tool, args)
-        except TapwrightError as exc:
-            if any(code in str(exc) for code in ("not_found", "ambiguous", "not_actionable", "stale", "expect_failed")):
-                raise AssertionError(str(exc)) from exc
-            raise
-        self.last_response = response
-        if response.get("isError") or response_text(response).startswith("Error "):
-            error = response_text(response)[:500]
-            if tool == "type_text":
-                self.last_response = {"text": "[redacted]"}
-                error = "type_text failed"
-            if any(code in error for code in ("not_connected", "reconnecting", "locked:", "not_answering")):
-                raise TapwrightError(error)
-            raise AssertionError(error)
+        response = self.client.call(tool, args)
+        self._check_cancelled()
+        if not isinstance(response, dict):
+            raise TapwrightError(f"invalid Tapwright response for {tool!r}")
+        if response.get("isError") or response.get("is_error") or response_text(response).startswith("Error "):
+            raise TapwrightError(response_text(response)[:500] or f"{tool} failed")
+        self.last_response = {"text": "[redacted]"} if tool == "type_text" else response
         return response
 
+    def _observe(self, expected=(), mode="normalized", args=None, *, frame_ocr=None) -> dict:
+        return self.visual.read(lambda params: self._call("look", params),
+                                {"screenshot": False} if args is None else args, expected, mode,
+                                frame_ocr=frame_ocr)
+
     def _look(self) -> dict:
-        return self._call("look", {"screenshot": False})
+        return self._observe()
+
+    def _initialize_app(self, first: CaseStep) -> dict:
+        """Restart once per run, consuming a leading open_app without replaying it."""
+        declared = first.tool == "open_app"
+        args = {"app": self.case.app, **(first.args if declared else {})}
+        if args["app"] != self.case.app:
+            raise TapwrightError("首步 open_app 与用例的目标 App 不一致")
+        self.events.append("app_restart_started", app=self.case.app, step_id=first.id)
+        closed = self._call("close_app", {"app": self.case.app})
+        self._save_response("startup", "close", closed)
+        self.events.append("app_closed", app=self.case.app)
+        opened = self._call("open_app", args)
+        self._save_response(first.id if declared else "startup", "action", opened)
+        if declared:
+            self.events.append("action_returned", step_id=first.id, tool=first.tool,
+                               arguments=sanitize(args))
+
+        # Always read a fresh screen, even if the launch receipt mentions the app.
+        response, reason = poll_look(
+            (lambda: self._observe(first.expect_text, first.match_mode)) if declared else self._look,
+            first.expect_text if declared else (),
+            mode=first.match_mode if declared else "normalized",
+            timeout=first.timeout if declared and first.timeout is not None else _HOME_TIMEOUT,
+            pause=self._pause, page_check=_home_reason,
+            on_retry=lambda attempt, why, _: self.events.append(
+                "home_wait", step_id=first.id, attempt=attempt, reason=why),
+        )
+        self._save_response(first.id if declared else "startup", "response", response)
+        if declared and first.screen_size and f"Screen {first.screen_size} pt" not in response_text(response):
+            reason = f"requires screen {first.screen_size}"
+        if reason:
+            raise AssertionError(f"step {first.id} 首页初始化失败：{reason}")
+        self.events.append("home_ready", app=self.case.app, step_id=first.id)
+        return response
 
     def _search(self, step: CaseStep, expected, mode: str, initial: dict,
-                deadline: float, *, partial: bool = False) -> dict:
+                deadline: float, *, partial: bool = False, ocr: bool | None = None) -> dict:
         """Confirm a settled viewport before scrolling and after each declared gesture."""
         step_id = self.state.current_step
         # A late rebound in the following look must not reset the gesture budget.
@@ -225,6 +300,11 @@ class TestRun:
             deadline = min(deadline, progress.deadline)
         context = {"step_id": step_id, "gesture_id": step.id}
         self.events.append("search_started", **context)
+        # A list may expose no native rows after scrolling. Use the same
+        # observation mode as the paired look, including during stabilization.
+        frame_args = {"screenshot": True}
+        if ocr is not None:
+            frame_args["ocr"] = ocr
         args = dict(step.args)
         if step.tool == "scroll" and args.get("direction") and args.get("to") == "target":
             args.pop("to")
@@ -248,13 +328,24 @@ class TestRun:
         def settled_page(first=None, *, baseline=None, receipt=None):
             previous = None
             moved_at = None
+            # One observation per frame. A second look in the same iteration
+            # could hide a target that flashed briefly or a list that bounced.
+            use_ocr = False
+
+            def choose_next(page):
+                nonlocal use_ocr
+                if ocr is None and not use_ocr:
+                    use_ocr = bool(re.search(r"^o\d+\s", response_text(page), re.M)
+                                   or needs_ocr(page, expected, mode))
+
             # A gesture receipt can show a transient target. Never use it as proof of success.
             if receipt and elements(response_text(receipt)):
                 ref = capture(receipt, "gesture")
                 if not missing_text(response_text(receipt), expected, mode):
                     progress.visible_at = ref
             while True:
-                page, reason = poll_look(lambda: self._call("look", {"screenshot": True}), (),
+                page, reason = poll_look(lambda: self._observe(expected, mode, frame_args, frame_ocr=use_ocr), (),
+                                         on_retry=lambda _, why, page: choose_next(page),
                                          initial=first, mode=mode, search_target=expected,
                                          timeout=max(0, deadline - time.monotonic()), pause=self._pause)
                 first = None
@@ -281,6 +372,7 @@ class TestRun:
                 if remaining <= 0:
                     raise AssertionError(f"step {step.id} timed out waiting for stable viewport")
                 previous = text
+                choose_next(page)
                 self._pause(min(_SEARCH_SETTLE_SECONDS, remaining))
 
         observed = settled_page(first=initial)
@@ -312,6 +404,13 @@ class TestRun:
         return observed
 
     def _call_step_until_ready(self, step: CaseStep, index: int) -> dict:
+        argument_error = step.argument_error()
+        if argument_error:
+            raise ValueError(argument_error)
+        if index == 0 and self.case.app == _LEARNWHAT:
+            home = self._initialize_app(step)
+            if step.tool == "open_app":
+                return home
         budget = 1.0 + 4.0 * step.max_scrolls if step.tool in {"scroll", "swipe"} else 3.0
         deadline = time.monotonic() + (step.timeout or budget)
         upcoming = self.case.steps[index + 1:index + 4]
@@ -321,21 +420,23 @@ class TestRun:
             target = upcoming[0]
             observed = self._search(step, target.expect_text, target.match_mode,
                                     self.last_response if self.last_action and self.last_action["tool"] == "look"
-                                    else self._look(), deadline)
+                                    else self._look(), deadline, ocr=target.args.get("ocr"))
             initial = observed
         elif step.tool == "look":
-            initial = self._call("look", step.args)
+            initial = self._observe(step.expect_text, step.match_mode, step.args)
             if loading(response_text(initial), step.expect_text):
                 self.events.append("step_retry", step_id=step.id, tool=step.tool, attempt=1, reason="page loading")
                 self._save_response(step.id, "loading", initial)
-                initial, _ = poll_look(lambda: self._call("look", step.args), (), initial=initial,
+                initial, _ = poll_look(lambda: self._observe(step.expect_text, step.match_mode, step.args),
+                                       (), initial=initial,
                                        timeout=max(0, deadline - time.monotonic()), pause=self._pause)
             # The list may reset after the gesture step passed but before this fresh look.
             previous = self.case.steps[index - 1] if index else None
             progress = self._searches.get(previous.id) if previous else None
             if (progress and progress.visible_at and step.expect_text
                     and missing_text(response_text(initial), step.expect_text, step.match_mode)):
-                initial = self._search(previous, step.expect_text, step.match_mode, initial, deadline)
+                initial = self._search(previous, step.expect_text, step.match_mode, initial, deadline,
+                                       ocr=step.args.get("ocr"))
         else:
             if step.expect_change and not before:
                 before = response_text(self._look())
@@ -347,10 +448,11 @@ class TestRun:
             if step.tool == "tap":
                 target = step.args.get("target")
                 name = (target.get("text") or target.get("label")) if isinstance(target, dict) else None
-                if (isinstance(name, str) and name and elements(before)
+                if (isinstance(name, str) and name and (elements(before) or before.startswith("Screen "))
                         and missing_text(before, [name], step.match_mode)):
                     # A WebView may expose its title before the actionable children.
-                    ready, reason = poll_look(self._look, [name], mode=step.match_mode,
+                    ready, reason = poll_look(lambda: self._observe([name], step.match_mode),
+                                              [name], mode=step.match_mode,
                                               timeout=max(0, deadline - time.monotonic()), pause=self._pause)
                     self._save_response(step.id, "before", ready)
                     if reason:
@@ -383,12 +485,14 @@ class TestRun:
                 missing = missing_text(text, step.expect_text, step.match_mode)
                 if (0 < len(missing) < len(step.expect_text) and not loading(text)
                         and re.search(r"\+\d+ below", text.split("\n", 1)[0]) and gesture.args.get("direction") == "down"):
-                    initial = self._search(gesture, step.expect_text, step.match_mode, initial, deadline, partial=True)
+                    initial = self._search(gesture, step.expect_text, step.match_mode, initial, deadline,
+                                           partial=True, ocr=step.args.get("ocr"))
 
         require_change = transition_needed(before, step.tool, step.args, step.expect_text, step.expect_change)
         if step.expect_text or require_change or step.tool == "look":
             # A delivered tap may echo the expected label while still on the source screen.
-            read = (lambda: self._call("look", step.args)) if step.tool == "look" else self._look
+            def read():
+                return self._observe(step.expect_text, step.match_mode, step.args if step.tool == "look" else None)
             response, reason = poll_look(read, step.expect_text, mode=step.match_mode, initial=initial,
                                          before=before if require_change else "", pause=self._pause,
                                          timeout=max(0, deadline - time.monotonic()), on_retry=retry)

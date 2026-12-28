@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .change_reader import GitChangeReader
+from .history import DEFAULT_APP, search_history
 from .prd_reader import (
     DEFAULT_CACHE_DIR,
     DEFAULT_DOMAIN,
@@ -36,6 +37,7 @@ class AnalysisContext:
     prd: dict[str, Any]
     git: dict[str, Any]
     analysis_contract: dict[str, Any] = field(default_factory=dict)
+    history: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -92,16 +94,26 @@ def _git_summary(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_context(*, prd_data: dict[str, Any], git_data: dict[str, Any]) -> AnalysisContext:
+def build_context(*, prd_data: dict[str, Any], git_data: dict[str, Any],
+                  app: str = DEFAULT_APP, history_options=None) -> AnalysisContext:
+    documents = prd_data.get("documents", [])
+    titles = " ".join(str(d.get("title", "")) for d in documents)
+    details = " ".join(str(d.get("content", ""))[:8000] for d in documents)
+    files = " ".join(str(f.get("path", "")) for f in git_data.get("changed_files", [])[:50])
+    history = search_history(titles, app=app, context=files + " " + details, **(history_options or {}))
     return AnalysisContext(
         schema_version="phase5.analysis-context.v1",
         generated_at=datetime.now(timezone.utc).isoformat(),
         prd=_prd_summary(prd_data),
         git=_git_summary(git_data),
+        history=history,
         analysis_contract={
             "purpose": "为 Codex 评估需求变更、生成候选测试用例提供本地资料",
             "rules": [
                 "区分 PRD 明确要求、源码现状、历史事实和推测",
+                "编写前核对 history.common_behaviors 和 history.matches，按当前 PRD 与源码适配查找步骤及断言，在审核表注明采纳来源、版本和差异",
+                "历史动作仅供参考，禁止照搬课程数据、账号、坐标和临时定位。历史执行结论不能替代本次验证",
+                "用例默认省略 look.args.ocr，由执行器按需识别。保留明确的业务文案、滑动步骤和落地页断言，不把 o1 等临时 OCR 引用写入定位参数。",
                 "推测不得直接成为验收标准",
                 "每条候选用例应能追溯到 PRD 文档或代码变更依据",
                 "每个需求必须生成一个候选目录，目录名称根据需求文档标题设置，清单设置 layout_version=2，按英文 id 保留固定 case_number，在 cases/ 内按 TC001_标题.json 命名。agent_cases/ 单独保存探索结果，不写入清单",
@@ -123,6 +135,7 @@ def build_context(*, prd_data: dict[str, Any], git_data: dict[str, Any]) -> Anal
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="合并 PRD 和 Git 变更为 Codex 分析上下文")
     parser.add_argument("--prd-json", help="已有 PRD 读取 JSON。提供后不访问飞书")
+    parser.add_argument("--app", default=DEFAULT_APP, help="限定历史检索的 App bundle ID")
     parser.add_argument("--git-json", help="已有 Git 读取 JSON。提供后不读取 Git")
     parser.add_argument("--space", default=DEFAULT_SPACE_NAME)
     parser.add_argument("--prd-path", default=DEFAULT_PATH)
@@ -162,7 +175,7 @@ def _read_git(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        context = build_context(prd_data=_read_prd(args), git_data=_read_git(args))
+        context = build_context(prd_data=_read_prd(args), git_data=_read_git(args), app=args.app)
     except (ContextBuildError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 2

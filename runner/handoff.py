@@ -8,11 +8,21 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from knowledge.history import search_history
 from .goal_evidence import case_goals
+from .observation import labels, response_text
 from .model import CaseStep, TestCase, utc_now
 
 
 _SENSITIVE = re.compile(r"password|^pass$|token|secret|authorization|cookie|api[_-]?key|credential|account", re.I)
+
+RECOVERY_GUIDANCE = (
+    "先用普通 look 观察当前页面。OCR 不可用时省略 ocr 或设为 false，结合原生元素和截图定位。"
+    "工具参数错误时按官方工具定义和最新页面自行修正。设备连接异常时先诊断，短暂等待后用只读 look 有限重试，"
+    "恢复后重新确认页面。启动中断时先确认目标 App 和初始页面。未知异常结合中断原因、历史步骤和现场自行选择路径。"
+    "提交、拍照、上传等动作可能已生效时，先查证结果，避免重复执行。"
+    "确认环境仍不可用才返回 BLOCKED，记录尝试及原因。证据不足时返回 UNKNOWN。用户停止时立即停止操作。"
+)
 
 
 def sanitize(value: Any, key: str | None = None) -> Any:
@@ -56,42 +66,49 @@ def source_paths(case: TestCase) -> dict[str, Any]:
     return result
 
 
+def _target(step):
+    target = step.args.get("target")
+    if not isinstance(target, dict):
+        return ""
+    return str(target.get("text") or target.get("label") or "")
+
+
+def _history(case, root, candidates, run_dir, current, done, last_response, reason, goal_results):
+    if root is None:
+        return {"matches": [], "common_behaviors": []}
+    pending = [s for s in case.steps if s.id not in done]
+    focus = [_target(current), *current.expect_text] if current and pending else list(case.final_expect_text)
+    if not any(focus):
+        focus.extend(_target(s) for s in pending[:3])
+    query = [case.title, *case.final_expect_text, *(_target(s) for s in pending)]
+    passed = {g["id"] for g in goal_results or [] if g.get("result") == "PASS"}
+    for goal in case_goals(case):
+        if isinstance(goal, dict) and goal.get("id") not in passed:
+            query.extend(str(goal.get(k, "")) for k in ("via", "header", "button", "group", "expect_text"))
+    visible = labels(response_text(last_response or {}))
+    return search_history(" ".join(query), app=case.app, flows=root, candidates=candidates,
+                          reports=run_dir.parent, focus=" ".join(focus),
+                          context=" ".join([reason, *visible]), case_id=case.id,
+                          suite=case.origin.get("suite", ""), exclude_run=run_dir.name,
+                          exclude_revision=case.origin.get("case_revision", ""), limit=3)
+
+
+def _formal_references(history, case):
+    # Keep the old handoff field for clients that have not switched to history yet.
+    targets = {_target(s) for s in case.steps}
+    return [{"id": m["id"], "title": m["title"], "suite": m["suite"],
+             "shared_targets": sorted(targets.intersection(m["route"])),
+             "case_revision": m["case_revision"], "steps": m["steps"], **source}
+            for m in history["matches"] for source in m["sources"] if source["source"] == "formal"]
+
+
 def related_cases(case: TestCase, root: Path | None) -> list[dict[str, Any]]:
-    """Find a few same-app examples without making unavailable history a blocker."""
-    from .cases import CaseCatalog
-
-    if not root or not root.is_dir():
+    if not root:
         return []
-
-    def targets(item):
-        return {str(t.get("label") or t.get("text")) for step in item.steps
-                for t in [step.args.get("target")] if isinstance(t, dict) and (t.get("label") or t.get("text"))}
-
-    current = targets(case)
-    matches = []
-    catalog = CaseCatalog(root)
-    try:
-        dirs = [catalog.root] + sorted(p for p in catalog.root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))
-    except OSError:
-        return []
-    for directory in dirs:
-        try:
-            examples = catalog._load_suite(directory, recursive=directory != catalog.root)
-        except (OSError, ValueError, TypeError, KeyError):
-            continue
-        for item in examples:
-            if item.app != case.app or item.origin.get("case_revision") == case.origin.get("case_revision"):
-                continue
-            overlap = current & targets(item)
-            score = 10 * (item.id == case.id) + 3 * (item.origin["suite"] == case.origin.get("suite")) + len(overlap)
-            if score:
-                matches.append((score, {"id": item.id, "title": item.title, **item.origin,
-                                        "shared_targets": sorted(overlap),
-                                        "path": str(root / item.origin["suite"] / item.origin["case_file"]),
-                                        "steps": [{"id": s.id, "tool": s.tool, "args": s.args,
-                                                   "expect_text": list(s.expect_text)} for s in item.steps
-                                                  if s.tool in {"tap", "back", "scroll", "swipe"}][:12]}))
-    return sanitize([v for _, v in sorted(matches, key=lambda pair: -pair[0])[:3]])
+    return _formal_references(search_history(
+        " ".join([case.title, *(_target(s) for s in case.steps)]), app=case.app, flows=root,
+        suite=case.origin.get("suite", ""), case_id=case.id,
+        exclude_revision=case.origin.get("case_revision", ""), limit=3), case)
 
 
 def build_handoff(
@@ -107,11 +124,16 @@ def build_handoff(
     completed_steps: list[str] | None = None,
     history_root: Path | None = None,
     goal_results: list | None = None,
+    candidate_root: Path | None = None,
+    error_type: str | None = None,
+    ocr_fallback: dict | None = None,
 ) -> dict[str, Any]:
     snapshot = case.snapshot or {"id": case.id, "title": case.title, "app": case.app,
                                  "steps": [asdict(s) for s in case.steps],
                                  "final_expect_text": list(case.final_expect_text)}
     done = completed_steps or []
+    history = _history(case, history_root, candidate_root, run_dir, current_step, set(done),
+                       last_response, reason, goal_results)
     handoff = {
         "case_json": sanitize(snapshot),
         "source_paths": source_paths(case),
@@ -122,12 +144,16 @@ def build_handoff(
                                    "final": list(case.final_expect_text)}),
         "goal_results": goal_results or [],
         "completed_steps": done,
-        "interruption": "final_assertion" if len(done) == len(case.steps) else "step",
+        "interruption": ("final_assertion" if len(done) == len(case.steps) else
+                         "startup" if current_step is None else "step"),
+        "error_type": error_type,
+        "ocr_fallback": ocr_fallback,
         "action_receipt": (f"{current_step.id}.action.json" if current_step
                            and (run_dir / f"{current_step.id}.action.json").exists() else None),
         "remaining_steps": [s.id for s in case.steps if s.id not in done],
         "interrupted_step": sanitize(asdict(current_step)) if current_step else None,
-        "related_formal_cases": related_cases(case, history_root),
+        "history": history,
+        "related_formal_cases": _formal_references(history, case),
         "trace_file": "agent-trace.jsonl",
         "handoff_id": f"handoff_{uuid.uuid4().hex[:12]}",
         "created_at": utc_now(),
@@ -149,6 +175,7 @@ def build_handoff(
         "next_goal": f"继续完成用例“{case.title}”，并独立核对最终结果。",
         "ownership": {"owner": owner, "lease": sanitize(lease or {})},
         "instructions": [
+            RECOVERY_GUIDANCE,
             "历史用例和脚本仅供参考，可以按业务目标纠正错误步骤，自主选择定位、等待、滚动和返回方式",
             "可只读查询源码和历史用例。设备操作使用官方 Tapwright，写入结果不明时先核查现场",
             "以实际详情页和控件验证跳转，入口同名文字不足以证明跳转成功。关键页面保留截图",

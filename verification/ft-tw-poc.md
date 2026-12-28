@@ -4,7 +4,7 @@
 
 ## 运行
 
-从工程根目录执行。使用本机已准备的 Python 3.12 虚拟环境。换电脑时可用 Python 3.12 创建相同路径的 venv，再用该环境的 pip 安装 fusiontest==0.2.79 tapwright==2.2.0。
+从工程根目录执行。使用本机已准备的 Python 3.12 虚拟环境。换电脑时可用 Python 3.12 创建相同路径的 venv，再用该环境的 Python 执行 `python -m pip install fusiontest==0.2.79 "tapwright[ocr]==2.2.0"`。
 
 1. 退出原测试菜单，关闭其他设备控制程序。只连接一台已解锁、已信任 Mac 的 USB iPhone。
 2. 手机上需已安装学什么和有效签名的 com.student.learnwhat.wda.xctrunner。使用已登录、选课首页可见「美育」和「科学思维」的账号，停在选课首页。

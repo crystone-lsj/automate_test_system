@@ -49,7 +49,8 @@ def _stable_target(args, before, original):
                     and sum(normalize(value) in normalize(v) for v in labels(before)) == 1):
                 return {**args, "target": {"text": value}}
         return args
-    match = re.search(r"^" + re.escape(str(ref)) + r'\s+\S+ "([^"]+)"', before, re.M)
+    # Tapwright emits o1 "text" for OCR and e1 button "text" for native rows.
+    match = re.search(r"^" + re.escape(str(ref)) + r'[ \t]+(?:\S+ )?"([^"]+)"', before, re.M)
     if not match:
         raise ValueError("无法从点击前的观察还原临时定位")
     label = match[1]
@@ -147,6 +148,8 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
     original = deepcopy(case.snapshot)
     marker = handoff.get("current_step")
     split = next((i for i, s in enumerate(case.steps) if s.id == marker), None)
+    if handoff.get("interruption") == "startup" and marker is None:
+        split = 0
     if split is None:
         raise ValueError("无法定位脚本接管位置")
     if handoff.get("interruption") == "final_assertion":

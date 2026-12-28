@@ -7,6 +7,7 @@ from pathlib import Path
 
 from runner.cases import CaseCatalog
 from runner.engine import TestRun
+from runner.model import TestCase
 
 
 class FakeTapwright:
@@ -21,6 +22,8 @@ class FakeTapwright:
         self.calls.append((tool, arguments))
         if tool == "open_app":
             return {"text": "学什么 秋季课 科学思维"}
+        if tool == "look" and len(self.calls) > 1 and self.calls[-2][0] == "open_app":
+            return {"text": 'App: 学什么 (com.student.learnwhat)\ne1 tab "选课" selected\ne2 tab "学习"\ne3 tab "我的"'}
         if tool == "look":
             return {"text": "学什么 秋季课 【科学思维】三年级-秋季 三年级秋季科学思维 秋季S 班级详情 【线下】三年级秋季S 科学思维 添加选课单 已添加选课单 选课单 合计"}
         target = arguments.get("target", {})
@@ -60,6 +63,53 @@ class LoadingThenReadyTapwright(FakeTapwright):
 
 
 class PhaseOneRunnerTests(unittest.TestCase):
+    def test_initialization_without_open_step_waits_for_real_tabs_only_once(self):
+        class Device(FakeTapwright):
+            frames = iter([
+                'e1 text "选课 学习 我的"',
+                'e1 tab "选课"\ne2 tab "学习" selected\ne3 tab "我的"',
+                'e1 tab "选课" selected\ne2 tab "学习"\ne3 tab "我的" @0,950 40x30',
+                'e1 tab "选课" selected\ne2 tab "学习"\ne3 tab "我的"\ne4 alert "弹窗"',
+            ])
+
+            def call(self, tool, arguments):
+                self.calls.append((tool, arguments))
+                if tool == "look":
+                    rows = next(self.frames, 'e1 tab "选课" selected\ne2 tab "学习"\ne3 tab "我的"')
+                    return {"text": "Screen 414x896 pt\nApp: 学什么 (com.student.learnwhat)\n" + rows}
+                return {"text": "OK"}
+
+        app = "com.student.learnwhat"
+        case = TestCase.from_mapping({"id": "home", "app": app, "steps": [
+            {"id": "check", "tool": "look", "expect_text": ["学习"]},
+            {"id": "open-again", "tool": "open_app", "args": {"app": app}},
+        ]})
+        device = Device()
+        with tempfile.TemporaryDirectory() as directory:
+            run = TestRun(case, Path(directory), Path(directory), device)
+            run._pause = lambda _: None
+            self.assertEqual(run.run(manage_daemon=False).result, "PASS")
+            self.assertEqual(device.calls[:2], [("close_app", {"app": app}), ("open_app", {"app": app})])
+            self.assertEqual([tool for tool, _ in device.calls],
+                             ["close_app", "open_app"] + ["look"] * 6 + ["open_app", "look"])
+            self.assertEqual(run.completed_steps, ["check", "open-again"])
+
+    def test_close_failure_does_not_continue_on_stale_screen(self):
+        class RefusingDevice(FakeTapwright):
+            def call(self, tool, arguments):
+                self.calls.append((tool, arguments))
+                return {"isError": True, "text": "Error busy: cannot close"}
+
+        case = TestCase.from_mapping({"id": "blocked", "app": "com.student.learnwhat",
+                                      "steps": [{"id": "open", "tool": "open_app"}]})
+        device = RefusingDevice()
+        with tempfile.TemporaryDirectory() as directory:
+            run = TestRun(case, Path(directory), Path(directory), device)
+            self.assertEqual(run.run(manage_daemon=False).status, "handoff_required")
+            self.assertEqual(device.calls, [("close_app", {"app": case.app})])
+            self.assertEqual(run.handoff["last_action"]["tool"], "close_app")
+            self.assertIn("cannot close", run.handoff["reason"])
+
     def test_catalog_loads_declarative_case(self):
         root = Path(__file__).resolve().parents[2] / "学什么测试用例仓库" / "flows"
         case = CaseCatalog(root).find("course-cart-add")

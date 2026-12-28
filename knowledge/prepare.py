@@ -19,6 +19,7 @@ from typing import Any, Sequence
 
 from .change_reader import GitChangeError, GitChangeReader
 from .context_builder import build_context
+from .history import DEFAULT_APP
 from .feishu_cli import FeishuCliError
 from .prd_reader import (
     DEFAULT_CACHE_DIR,
@@ -204,6 +205,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="根据 PRD 标题和 Git 分支准备 Codex 候选用例分析上下文"
     )
     parser.add_argument("--prd-title", required=True, help="PRD 标题或标题中的关键词")
+    parser.add_argument("--app", default=DEFAULT_APP, help="限定历史检索的 App bundle ID")
     parser.add_argument("--prd-node-token", help="已确认的飞书 PRD node_token")
     parser.add_argument("--prd-index", type=int, help="候选列表中的序号，从 1 开始")
     parser.add_argument("--repo", required=True, help="Git 仓库目录")
@@ -297,7 +299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "documents": [asdict(selected_document)],
             "skipped": [],
         }
-        context = build_context(prd_data=prd_data, git_data=git_data).to_dict()
+        context = build_context(prd_data=prd_data, git_data=git_data, app=args.app).to_dict()
         output = Path(args.output).expanduser()
         output.parent.mkdir(parents=True, exist_ok=True)
         context_payload = {

@@ -9,14 +9,25 @@ from pathlib import Path
 from runner.orchestrator import OrchestratorService
 
 
+HOME = ('Screen 414x896 pt\nApp: 学什么 (com.student.learnwhat)\n'
+        'e1 tab "选课" value="1" selected @2,814 134x48\n'
+        'e2 tab "学习" @140,814 134x48\ne3 tab "我的" @278,814 134x48')
+
+
 class FakeTapwright:
+    just_opened = False
+
     def start(self, keep_alive: bool = False):
         return None
 
     def call(self, tool: str, arguments=None):
         arguments = arguments or {}
         if tool == "open_app":
+            self.just_opened = True
             return {"text": "学什么 秋季课 科学思维"}
+        if tool == "look" and self.just_opened:
+            self.just_opened = False
+            return {"text": HOME}
         if tool == "look":
             return {"text": "学什么 秋季课 【科学思维】三年级-秋季 三年级秋季科学思维 秋季S 班级详情 【线下】三年级秋季S 科学思维 添加选课单 选课单 合计"}
         target = arguments.get("target", {})
@@ -49,6 +60,8 @@ class HandoffFakeTapwright(FakeTapwright):
     def call(self, tool: str, arguments=None):
         arguments = arguments or {}
         self.calls.append((tool, arguments))
+        if tool == "look" and self.calls[-2][0] == "open_app":
+            return {"text": HOME}
         if self.allow_host_assertion and tool == "look":
             return {"text": "选课单 科学思维 合计"}
         if tool == "open_app":
@@ -81,6 +94,50 @@ class FakeAgentDriver:
 
 
 class OrchestratorServiceTests(unittest.TestCase):
+    def test_suite_restarts_after_handoff_even_when_reusing_daemon(self):
+        class Device:
+            def __init__(self):
+                self.calls = []
+                self.launches = 0
+
+            def call(self, tool, arguments):
+                self.calls.append(tool)
+                if tool == "open_app":
+                    self.launches += 1
+                    return {"text": HOME}
+                if tool == "look" and self.launches == 1:
+                    return {"text": 'App: 学什么 (com.student.learnwhat)\ne1 text "完成这节课的学习任务"'}
+                return {"text": HOME}
+
+            def stop(self):
+                pass
+
+        device = Device()
+        driver = FakeAgentDriver({"outcome": "BLOCKED", "summary": "首页未恢复"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            suite = root / "flows" / "启动"
+            suite.mkdir(parents=True)
+            for name in ("first", "second"):
+                (suite / f"{name}.json").write_text(json.dumps({
+                    "id": name, "title": name, "app": "com.student.learnwhat",
+                    "steps": [{"id": "open", "tool": "open_app", "timeout": 0.01},
+                              {"id": "study", "tool": "tap", "args": {"target": {"text": "学习"}}}],
+                    "final_expect_text": ["学习"],
+                }), encoding="utf-8")
+            service = OrchestratorService(root, case_root=suite.parent, client_factory=lambda _: device,
+                                          agent_driver=driver)
+            result = service.run_suite("启动", reuse_daemon=True, timeout_seconds=10)
+            first, second = [case["run"] for case in result["cases"]]
+            self.assertEqual((first["result"], second["result"]), ("BLOCKED", "PASS"))
+            self.assertEqual(len(driver.calls), 1)
+            self.assertEqual(first["current_step"], "open")
+            self.assertEqual(second["owner"], "runner")
+            self.assertIsNone(second["handoff_id"])
+            self.assertIsNone(service.ownership.read())
+            self.assertEqual([t for t in device.calls if t != "look"],
+                             ["close_app", "open_app", "close_app", "open_app", "tap"])
+
     def test_mcp_lifecycle_tools_read_and_verify_a_run(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as directory:

@@ -5,6 +5,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from .handoff import RECOVERY_GUIDANCE
+
 
 AGENT_OUTCOMES = {"PASS", "FAIL", "BLOCKED", "UNKNOWN"}
 
@@ -93,7 +95,10 @@ class AgentSessionManager:
             f"目标：{handoff.get('next_goal', '')}\n"
             f"当前步骤：{handoff.get('current_step')}\n"
             f"接管原因：{handoff.get('reason')}\n"
-            "请阅读 handoff 的 case_json、business_goal、completed_steps、source_paths 和 related_formal_cases。"
+            f"{RECOVERY_GUIDANCE}\n"
+            "请阅读 handoff 的 case_json、business_goal、completed_steps、source_paths 和 history。"
+            "history.common_behaviors 提供公共步骤，history.matches 按现场相关性及同版本独立通过率排序。"
+            "如有 current_version，可查看当前脚本的过往表现。参考前核对适用条件，不照搬历史数据和坐标。采纳时在 evidence 说明来源和调整。"
             "脚本可能有误，可根据现场纠正步骤，自主选择路径。关键页面请用带截图的 look 取证。"
             "可只读查看源码及历史用例。结合 goal_results 自主决定顺序，记录各目标对应的观察、实际路径及脚本偏差。缺少跳转证据时说明缺口。"
             "规则：先 look，使用最新观察结果选择目标，每次动作后再次 look。不要依赖瞬时 Toast，必须确认业务最终状态。"

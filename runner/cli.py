@@ -103,6 +103,7 @@ def execute(args: argparse.Namespace) -> int:
         case = service.resolve_case(args.case_id, source=source, suite=suite)
         run = TestRun(case, root / args.reports_root, root)
         run.history_root = service.case_root
+        run.candidate_root = service.candidates.root
         result = run.run(manage_daemon=not args.reuse_daemon)
         print(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
         return 0 if result.result == "PASS" else 1

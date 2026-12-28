@@ -20,10 +20,15 @@ class TapwrightConfig:
     call_timeout: float = 120.0
     accounts_file: Path | None = None
 
+    @staticmethod
+    def executable_path(project_root: Path) -> Path:
+        default = project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
+        executable = Path(os.environ.get("TAPWRIGHT_BIN") or default).expanduser()
+        return executable if executable.is_absolute() else project_root / executable
+
     @classmethod
     def from_environment(cls, project_root: Path, app: str) -> "TapwrightConfig":
-        default = project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
-        executable = Path(os.environ.get("TAPWRIGHT_BIN", str(default)))
+        executable = cls.executable_path(project_root)
         timeout = float(os.environ.get("TAPWRIGHT_CALL_TIMEOUT", "120"))
         configured_accounts = os.environ.get("TAPWRIGHT_ACCOUNTS_FILE")
         accounts = Path(configured_accounts).expanduser() if configured_accounts else project_root / ".tapwright-accounts.local.json"

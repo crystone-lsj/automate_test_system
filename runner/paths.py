@@ -13,8 +13,10 @@ from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
 from .handoff import sanitize
 from .goal_evidence import case_goals, evaluate, incomplete
 from .agent_trace import as_actions, collect
-from .observation import poll_look, response_text as _text, target_arguments, transition_needed
-from .model import TestCase, utc_now
+from .events import EventLog
+from .ocr import VisualReader
+from .observation import missing_text, poll_look, response_text as _text, target_arguments, transition_needed
+from .model import RunState, TestCase, utc_now
 
 
 PATH_SCHEMA_VERSION = 1
@@ -199,11 +201,15 @@ class PathStore:
             response_file = run_dir / f"{step.id}.response.json"
             response = _safe_json(response_file) or {}
             response_text = _text(response)
+            arguments = receipts.get(step.id, sanitize({"tool": step.tool, "args": step.args})["args"])
+            if step.tool == "tap" and isinstance(arguments.get("target"), dict) and "ref" in arguments["target"]:
+                # A screen reference expires on the next look. Re-resolve the
+                # original business locator on replay, even if OCR succeeded.
+                arguments = sanitize({"tool": step.tool, "args": step.args})["args"]
             actions.append({
                 "source": "runner",
                 "tool": "look" if step.id in searches else step.tool,
-                "arguments": {} if step.id in searches else receipts.get(
-                    step.id, sanitize({"tool": step.tool, "args": step.args})["args"]),
+                "arguments": {} if step.id in searches and step.tool != "look" else arguments,
                 "screen_size": step.screen_size,
                 "match_mode": step.match_mode, "expect_change": step.expect_change, "timeout": step.timeout,
                 "step_id": step.id,
@@ -262,29 +268,45 @@ class PathStore:
                 raise AssertionError(f"app version mismatch: expected {expected_version}, got {current_version}")
             last_look = ""
             observations = []
+            state = RunState(replay_id, artifact["case_id"], artifact["title"], origin=result)
+            visual = VisualReader(replay_dir, state, EventLog(replay_dir / "events.jsonl", replay_id))
+
+            def look(args):
+                page = client.call("look", args)
+                if page.get("isError") or page.get("is_error") or _text(page).startswith("Error "):
+                    raise AssertionError(_text(page)[:250] or "replay look failed")
+                return page
+
             for index, action in enumerate(item for item in artifact.get("actions", []) if item.get("replayable", True)):
                 tool = str(action.get("tool", ""))
-                arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
-                if action.get("screen_size"):
-                    last_look = _text(client.call("look", {"screenshot": False}))
-                    if f"Screen {action['screen_size']} pt" not in last_look:
-                        raise AssertionError("坐标操作屏幕尺寸不匹配")
-                if tool == "tap":
-                    arguments = target_arguments(arguments, last_look, action.get("match_mode", "normalized"))
-                response = client.call(tool, arguments)
-                if response.get("isError") or _text(response).startswith("Error "):
-                    raise AssertionError(f"replay action {index} {tool} failed: {_text(response)[:250]}")
-                (replay_dir / f"{index:03d}-{tool}.response.json").write_text(json.dumps(response, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                original = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+                arguments = original
+                state.current_step = action.get("step_id") or str(index)
+                mode = action.get("match_mode", "normalized")
                 required = [str(value) for value in action.get("expect_text", [])]
                 if index == 0:
                     required = [*map(str, artifact.get("preconditions", [])), *required]
-                need_change = transition_needed(last_look, tool, arguments, required, action.get("expect_change"))
+                if action.get("screen_size"):
+                    last_look = _text(visual.read(look, {"screenshot": False}))
+                    if f"Screen {action['screen_size']} pt" not in last_look:
+                        raise AssertionError("坐标操作屏幕尺寸不匹配")
+                if tool == "tap":
+                    target = arguments.get("target")
+                    name = (target.get("text") or target.get("label")) if isinstance(target, dict) else None
+                    if name and missing_text(last_look, [name], mode):
+                        last_look = _text(visual.read(look, {}, [name], mode))
+                    arguments = target_arguments(arguments, last_look, mode)
+                response = visual.read(look, arguments, required, mode) if tool == "look" else client.call(tool, arguments)
+                if response.get("isError") or _text(response).startswith("Error "):
+                    raise AssertionError(f"replay action {index} {tool} failed: {_text(response)[:250]}")
+                (replay_dir / f"{index:03d}-{tool}.response.json").write_text(json.dumps(response, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                need_change = transition_needed(last_look, tool, original, required, action.get("expect_change"))
                 reference = f"{index:03d}-{tool}"
-                observations.append((reference + ".response.json", tool, arguments, ""))
+                observations.append((reference + ".response.json", tool, original, ""))
                 if required or need_change or tool == "look":
                     observed, reason = poll_look(
-                        lambda: client.call("look", {"screenshot": False}), required,
-                        mode=action.get("match_mode", "normalized"), timeout=action.get("timeout") or 3,
+                        lambda: visual.read(look, arguments if tool == "look" else {"screenshot": False}, required, mode),
+                        required, mode=mode, timeout=action.get("timeout") or 3,
                         before=last_look if need_change else "",
                         initial=None if tool in {"tap", "back", "open_url"} else response)
                     if reason:
@@ -301,7 +323,12 @@ class PathStore:
                         if expected_app and screen.get("app_identity") and str(expected_app) not in str(screen["app_identity"]):
                             raise AssertionError(f"app identity mismatch: expected {expected_app}, got {screen['app_identity']}")
                         result["checks"].append({"index": index, "tool": tool, "passed": True, "snapshot": screen})
-            final, reason = poll_look(lambda: client.call("look", {}), artifact.get("postconditions", []))
+                else:
+                    # No observation after a gesture or tap. Never reuse its previous OCR refs.
+                    last_look = ""
+            state.current_step = "final"
+            expected = artifact.get("postconditions", [])
+            final, reason = poll_look(lambda: visual.read(look, {}, expected), expected)
             final_text = _text(final)
             if reason:
                 raise AssertionError(f"replay final assertion {reason}")
