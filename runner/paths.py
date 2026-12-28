@@ -11,28 +11,14 @@ from typing import Any, Callable
 from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
 
 from .handoff import sanitize
+from .agent_trace import as_actions, collect
+from .observation import poll_look, response_text as _text, target_arguments, transition_needed
 from .model import TestCase, utc_now
 
 
 PATH_SCHEMA_VERSION = 1
 PATH_ID_PATTERN = re.compile(r"^path_[A-Za-z0-9T_.-]+$")
 REPLAY_ID_PATTERN = re.compile(r"^replay_[A-Za-z0-9T_.-]+$")
-
-
-def _text(value: Any) -> str:
-    if isinstance(value, dict):
-        if isinstance(value.get("text"), str):
-            return value["text"]
-        content = value.get("content")
-        if isinstance(content, list):
-            parts = []
-            for item in content:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-            if parts:
-                return "\n".join(parts)
-        value = value.get("structured_content", value.get("structuredContent", ""))
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
 def _hash_text(value: str) -> str:
@@ -161,6 +147,8 @@ class PathStore:
             "postconditions": list(case.final_expect_text),
             "assertions": sorted({text for step in case.steps for text in step.expect_text} | set(case.final_expect_text)),
             "actions": actions,
+            "agent_trace": "agent-trace.jsonl" if (run_dir / "agent-trace.jsonl").exists() else None,
+            "handoff_step": handoff.get("current_step"),
             "snapshots": snapshots,
             "evidence_dir": str(run_dir),
             "replay": {
@@ -178,18 +166,45 @@ class PathStore:
         handoff_step = run_state.get("current_step") if (run_state.get("status") == "handoff_required" or run_state.get("handoff_id")) else None
         actions: list[dict[str, Any]] = []
         snapshots: list[dict[str, Any]] = []
+        searches = {}
+        receipts = {}
+        events = run_dir / "events.jsonl"
+        if events.exists():
+            for line in events.read_text(encoding="utf-8").splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("event") == "action_returned":
+                    receipts[event["step_id"]] = event["arguments"]
+                elif event.get("event") == "search_started":
+                    searches[event["step_id"]] = []
+                elif event.get("event") == "search_scroll":
+                    searches.setdefault(event["step_id"], []).append(event)
         for step in case.steps:
-            if handoff_step and step.id == handoff_step:
+            for gesture in searches.get(step.id, []):
+                actions.append({"source": "runner", "tool": gesture["tool"], "arguments": gesture["arguments"],
+                                "step_id": gesture["gesture_id"], "replayable": True,
+                                "expect_text": [], "response_text": ""})
+            if handoff_step and step.id == handoff_step and not (run_dir / "final.look.json").exists():
+                if step.id in receipts:
+                    actions.append({"source": "runner", "tool": step.tool, "arguments": receipts[step.id],
+                                    "step_id": step.id, "status": "unverified", "replayable": False,
+                                    "response_text": _text(_safe_json(run_dir / f"{step.id}.action.json") or {})})
                 break
+            if step.tool in {"scroll", "swipe"} and step.id in searches and not step.expect_text:
+                continue
             response_file = run_dir / f"{step.id}.response.json"
             response = _safe_json(response_file) or {}
             response_text = _text(response)
             actions.append({
                 "source": "runner",
-                "tool": step.tool,
-                "arguments": sanitize(step.args),
+                "tool": "look" if step.id in searches else step.tool,
+                "arguments": {} if step.id in searches else receipts.get(
+                    step.id, sanitize({"tool": step.tool, "args": step.args})["args"]),
+                "match_mode": step.match_mode, "expect_change": step.expect_change, "timeout": step.timeout,
                 "step_id": step.id,
-                "replayable": True,
+                "replayable": step.tool != "type_text",
                 "expect_text": list(step.expect_text),
                 "response_text": response_text,
             })
@@ -202,42 +217,11 @@ class PathStore:
         return actions, snapshots
 
     def _collect_agent_trace(self, run_dir: Path, agent_result: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        events_file = run_dir / "agent-codex-events.jsonl"
-        actions: list[dict[str, Any]] = []
-        snapshots: list[dict[str, Any]] = []
-        if events_file.exists():
-            for line in events_file.read_text(encoding="utf-8").splitlines():
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("type") != "item.completed":
-                    continue
-                item = event.get("item") or {}
-                if item.get("type") != "mcp_tool_call" or str(item.get("server", "")).lower() != "tapwright":
-                    continue
-                tool = str(item.get("tool", ""))
-                arguments = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
-                result = item.get("result") or {}
-                result_text = _text(result)
-                status = str(item.get("status", "completed"))
-                actions.append({
-                    "source": "agent",
-                    "tool": tool,
-                    "arguments": sanitize(arguments),
-                    "replayable": status == "completed" and not (tool == "wait_for" and status != "completed"),
-                    "status": status,
-                    "response_text": result_text,
-                })
-                if tool == "look" and result_text:
-                    snapshots.append(_snapshot(result_text, "agent:look"))
-        if not actions:
-            for item in agent_result.get("actions", []) if isinstance(agent_result.get("actions"), list) else []:
-                description = item.get("description", "") if isinstance(item, dict) else str(item)
-                match = re.match(r"\s*(look|tap|type_text|wait|wait_for|scroll|back|open_app)\b", description, re.I)
-                if match:
-                    actions.append({"source": "agent", "tool": match.group(1), "arguments": {}, "replayable": True, "response_text": ""})
-        return actions, snapshots
+        rows = collect(run_dir, agent_result)
+        snapshots = [{**_snapshot(row["text"], "agent:look", row["at"]),
+                      "trace_sequence": row["sequence"], "screenshot": row["screenshot"]}
+                     for row in rows if row["tool"] == "look" and row["text"]]
+        return as_actions(rows), snapshots
 
     def replay(self, path_id: str, *, project_root: Path, client_factory: Callable[[str], Any] | None = None) -> dict[str, Any]:
         artifact = self.load(path_id)
@@ -260,6 +244,12 @@ class PathStore:
         replay_file.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         client = client_factory(artifact["app"]) if client_factory else OfficialTapwrightClient(TapwrightConfig.from_environment(project_root, artifact["app"]))
         try:
+            if (artifact.get("source_agent_session_id") and
+                    not any(a.get("source") == "agent" for a in artifact.get("actions", []))):
+                raise ValueError("缺少 Agent 操作轨迹，无法完整回放")
+            if any(not a.get("replayable", True) and a.get("status") != "failed"
+                   for a in artifact.get("actions", [])):
+                raise ValueError("路径含有临时定位、脱敏或未验证的动作，无法完整回放")
             client.start(keep_alive=False)
             expected_layout = artifact.get("device_layout")
             expected_app = artifact.get("app") or artifact.get("app_identity")
@@ -271,24 +261,25 @@ class PathStore:
             for index, action in enumerate(item for item in artifact.get("actions", []) if item.get("replayable", True)):
                 tool = str(action.get("tool", ""))
                 arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+                if tool == "tap":
+                    arguments = target_arguments(arguments, last_look, action.get("match_mode", "normalized"))
                 response = client.call(tool, arguments)
-                response_text = _text(response)
+                if response.get("isError") or _text(response).startswith("Error "):
+                    raise AssertionError(f"replay action {index} {tool} failed: {_text(response)[:250]}")
                 (replay_dir / f"{index:03d}-{tool}.response.json").write_text(json.dumps(response, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 required = [str(value) for value in action.get("expect_text", [])]
                 if index == 0:
                     required = [*map(str, artifact.get("preconditions", [])), *required]
-                missing = [value for value in required if value not in response_text]
-                if missing:
-                    # Tapwright action responses can acknowledge a tap without
-                    # returning the new page. Use a fresh look before failing.
-                    observed = client.call("look", {})
-                    observed_text = _text(observed)
-                    last_look = observed_text
-                    missing = [value for value in required if value not in observed_text]
-                if missing:
-                    raise AssertionError(f"replay action {index} {tool} missing expected text: {missing}")
-                if tool == "look" or last_look:
-                    observed_text = response_text if tool == "look" else last_look
+                need_change = transition_needed(last_look, tool, arguments, required, action.get("expect_change"))
+                if required or need_change or tool == "look":
+                    observed, reason = poll_look(
+                        lambda: client.call("look", {"screenshot": False}), required,
+                        mode=action.get("match_mode", "normalized"), timeout=action.get("timeout") or 3,
+                        before=last_look if need_change else "",
+                        initial=None if tool in {"tap", "back", "open_url"} else response)
+                    if reason:
+                        raise AssertionError(f"replay action {index} {tool} {reason}")
+                    observed_text = last_look = _text(observed)
                     if observed_text:
                         screen = _snapshot(observed_text, f"replay:{index}:{tool}")
                         if expected_layout and expected_layout != "unknown" and screen.get("device_layout") and screen["device_layout"] != expected_layout:
@@ -296,11 +287,10 @@ class PathStore:
                         if expected_app and screen.get("app_identity") and str(expected_app) not in str(screen["app_identity"]):
                             raise AssertionError(f"app identity mismatch: expected {expected_app}, got {screen['app_identity']}")
                         result["checks"].append({"index": index, "tool": tool, "passed": True, "snapshot": screen})
-            final = client.call("look", {})
+            final, reason = poll_look(lambda: client.call("look", {}), artifact.get("postconditions", []))
             final_text = _text(final)
-            final_missing = [str(value) for value in artifact.get("postconditions", []) if str(value) not in final_text]
-            if final_missing:
-                raise AssertionError(f"replay final assertion missing expected text: {final_missing}")
+            if reason:
+                raise AssertionError(f"replay final assertion {reason}")
             result["checks"].append({"final": True, "passed": True, "snapshot": _snapshot(final_text, "replay:final")})
             result["status"] = "completed"
             result["result"] = "PASS"

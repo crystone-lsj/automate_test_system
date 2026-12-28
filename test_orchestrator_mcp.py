@@ -91,8 +91,16 @@ TOOLS = [
     },
     {
         "name": "takeover_run",
-        "description": "让 Codex 获得设备独占租约并创建新的 Agent 接管会话。Agent 只能使用官方 Tapwright MCP。",
+        "description": "让 Codex 获得设备独占租约并创建新的 Agent 接管会话。交互接管时请通过 agent_call 使用官方 Tapwright 并自动留存记录。",
         "inputSchema": {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}, "owner": {"type": "string", "minLength": 1}}, "required": ["run_id"], "additionalProperties": False},
+    },
+    {
+        "name": "agent_call",
+        "description": "交互接管时通过当前租约调用官方 Tapwright，逐条记录参数、结果和截图。每次仅转发一次。",
+        "inputSchema": {"type": "object", "properties": {
+            "run_id": {"type": "string", "minLength": 1}, "lease_id": {"type": "string", "minLength": 1},
+            "tool": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}, "arguments": {"type": "object"}},
+            "required": ["run_id", "lease_id", "tool"], "additionalProperties": False},
     },
     {
         "name": "submit_agent_result",
@@ -186,6 +194,8 @@ def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any])
         return service.get_handoff(arguments["run_id"])
     if name == "takeover_run":
         return service.takeover_run(arguments["run_id"], str(arguments.get("owner", "codex")))
+    if name == "agent_call":
+        return service.agent_call(arguments["run_id"], arguments["lease_id"], arguments["tool"], arguments.get("arguments", {}))
     if name == "submit_agent_result":
         return service.submit_agent_result(arguments["run_id"], arguments["result"], arguments.get("lease_id"))
     if name == "release_run":

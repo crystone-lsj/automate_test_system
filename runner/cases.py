@@ -47,8 +47,10 @@ class CaseCatalog:
     def _load_suite(self, directory: Path, *, recursive: bool = True) -> list[TestCase]:
         suite = str(directory.relative_to(self.root))
         review_status = None
+        requirement = {}
         if self.source == "candidate":
             candidate = read_suite(directory)
+            requirement = candidate.manifest.get("requirement") or {}
             revision = candidate.revision
             review_status = candidate.status
             values = [(item["file"], candidate.files[item["file"]]) for item in candidate.manifest["cases"]]
@@ -72,7 +74,7 @@ class CaseCatalog:
                       "case_revision": content_digest(value), "suite_revision": revision}
             if review_status:
                 origin["review_status"] = review_status
-            cases.append(replace(case, origin=origin, snapshot=value))
+            cases.append(replace(case, origin=origin, snapshot=value, requirement=requirement))
         return cases
 
     def list_cases(self, suite: str | None = None) -> list[TestCase]:

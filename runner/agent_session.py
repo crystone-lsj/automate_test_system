@@ -89,10 +89,13 @@ class AgentSessionManager:
     def create(self, handoff: dict[str, Any], owner: str, lease: dict[str, Any]) -> dict[str, Any]:
         session_id = f"agent_{uuid.uuid4().hex[:12]}"
         prompt = (
-            "你接管了一条移动端测试用例。只能使用已注册的官方 tapwright MCP 操作当前 App。\n"
+            "你接管了一条移动端测试用例。设备操作使用官方 Tapwright。\n"
             f"目标：{handoff.get('next_goal', '')}\n"
             f"当前步骤：{handoff.get('current_step')}\n"
             f"接管原因：{handoff.get('reason')}\n"
+            "请阅读 handoff 的 case_json、business_goal、completed_steps、source_paths 和 related_formal_cases。"
+            "脚本可能有误，可根据现场纠正步骤，自主选择路径。关键页面请用带截图的 look 取证。"
+            "可只读查看源码及历史用例。请核实跳转后页面，无法确认时说明缺口。"
             "规则：先 look，使用最新观察结果选择目标，每次动作后再次 look。不要依赖瞬时 Toast，必须确认业务最终状态。"
             "结束时返回 JSON：{outcome, protocol, confidence, summary, observed_goal, actions, evidence, blocked_reason}，其中 protocol 必须是 official-tapwright-mcp。"
         )
@@ -107,8 +110,9 @@ class AgentSessionManager:
             "mcp_server": "tapwright",
             "session_binding": "shared-daemon",
             "prompt": prompt,
-            "allowed_tools": ["look", "tap", "type_text", "wait", "wait_for", "scroll", "back", "open_app"],
-            "forbidden_servers": ["ios_test", "test_orchestrator"],
+            "trace_file": "agent-trace.jsonl",
+            "device_channel": "tapwright",
+            "context_file": "handoff.json",
             "result_schema": {
                 "outcome": sorted(AGENT_OUTCOMES),
                 "protocol": "official-tapwright-mcp",

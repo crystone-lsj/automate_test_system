@@ -63,6 +63,18 @@ def _review_errors(value: dict[str, Any]) -> list[str]:
     return []
 
 
+def step_option_errors(step: dict[str, Any], label: str) -> list[str]:
+    errors = []
+    if step.get("match_mode", "normalized") not in ("normalized", "exact"):
+        errors.append(f"{label}.match_mode 必须是 normalized 或 exact")
+    if step.get("expect_change") is not None and type(step["expect_change"]) is not bool:
+        errors.append(f"{label}.expect_change 必须是布尔值")
+    count = step.get("max_scrolls", 4)
+    if type(count) is not int or not 1 <= count <= 20:
+        errors.append(f"{label}.max_scrolls 必须是 1 至 20 的整数")
+    return errors
+
+
 def _flow_case_errors(case: Any, label: str) -> list[str]:
     errors: list[str] = []
     if not isinstance(case, dict):
@@ -83,6 +95,7 @@ def _flow_case_errors(case: Any, label: str) -> list[str]:
             if not isinstance(step, dict):
                 errors.append(f"{label_step} 必须是对象")
                 continue
+            errors.extend(step_option_errors(step, label_step))
             step_id = step.get("id")
             if not isinstance(step_id, str) or not step_id.strip():
                 errors.append(f"{label_step}.id 不能为空")
@@ -328,7 +341,7 @@ def validate_command(path: str | Path) -> tuple[bool, list[str]]:
 
 
 def _formal_case(case: dict[str, Any]) -> dict[str, Any]:
-    allowed = ("id", "title", "app", "steps", "final_expect_text")
+    allowed = ("id", "title", "app", "steps", "final_expect_text", "goals", "guidance")
     return {key: case[key] for key in allowed if key in case}
 
 

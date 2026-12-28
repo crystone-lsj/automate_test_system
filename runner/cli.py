@@ -80,7 +80,9 @@ def execute(args: argparse.Namespace) -> int:
         return 0 if value.get("valid") else 1
     if args.command == "start":
         case = service.resolve_case(args.case_id, source=source, suite=suite)
-        result = TestRun(case, root / args.reports_root, root).run(manage_daemon=not args.reuse_daemon)
+        run = TestRun(case, root / args.reports_root, root)
+        run.history_root = service.case_root
+        result = run.run(manage_daemon=not args.reuse_daemon)
         print(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
         return 0 if result.result == "PASS" else 1
     if args.command == "run":

@@ -16,6 +16,9 @@ class CaseStep:
     args: dict[str, Any] = field(default_factory=dict)
     expect_text: tuple[str, ...] = ()
     timeout: float | None = None
+    match_mode: str = "normalized"
+    expect_change: bool | None = None
+    max_scrolls: int = 4
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "CaseStep":
@@ -27,6 +30,9 @@ class CaseStep:
             tool=str(value["tool"]),
             args=dict(value.get("args", {})),
             expect_text=tuple(str(item) for item in expected),
+            match_mode=value.get("match_mode", "normalized"),
+            expect_change=value.get("expect_change"),
+            max_scrolls=value.get("max_scrolls", 4),
             timeout=float(value["timeout"]) if value.get("timeout") is not None else None,
         )
 
@@ -40,6 +46,7 @@ class TestCase:
     final_expect_text: tuple[str, ...] = ()
     origin: dict[str, str] = field(default_factory=dict)
     snapshot: dict[str, Any] = field(default_factory=dict, repr=False)
+    requirement: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "TestCase":
@@ -51,6 +58,7 @@ class TestCase:
             title=str(value.get("title", value["id"])),
             app=str(value["app"]),
             steps=tuple(CaseStep.from_mapping(step) for step in value.get("steps", [])),
+            snapshot=value,
             final_expect_text=tuple(str(item) for item in expected),
         )
 

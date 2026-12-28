@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import threading
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
 from device.tapwright_mcp import OfficialTapwrightClient
 from device.tapwright_mcp import TapwrightError
 
+from knowledge.candidate_cases import step_option_errors
+
 from .cases import CaseCatalog
+from .agent_trace import TRACE, collect, record
+from .handoff import sanitize
+from .observation import ENTRY_ONLY, missing_text, poll_look, response_text
 from .engine import TestRun
 from .agent_session import AgentResultError, AgentSessionManager, parse_agent_result
 from .auto_agent import AgentDriver, AgentDriverError, CodexCliAgentDriver
@@ -148,6 +155,7 @@ class OrchestratorService:
                     raise OrchestratorError(f"已有运行正在执行: {run_id}")
             client = self.client_factory(case.app) if self.client_factory else None
             test_run = TestRun(case, self.reports_root, self.project_root, client)
+            test_run.history_root = self.case_root
             try:
                 lease = self.ownership.acquire(test_run.state.run_id, "runner")
             except OwnershipError as exc:
@@ -219,7 +227,7 @@ class OrchestratorService:
                     handoff=handoff_result["handoff"],
                     timeout_seconds=min(float(agent_timeout_seconds), max(30.0, deadline - time.monotonic())),
                 )
-            except AgentDriverError as exc:
+            except (AgentDriverError, OSError) as exc:
                 agent_result = {"outcome": "BLOCKED", "protocol": "", "confidence": "unknown", "summary": str(exc), "observed_goal": "", "actions": [], "evidence": [], "blocked_reason": str(exc)}
             if test_run is not None:
                 test_run.events.append("auto_agent_finished", outcome=agent_result.get("outcome"), protocol=agent_result.get("protocol", ""))
@@ -415,7 +423,10 @@ class OrchestratorService:
             seen.add(step.id)
             if step.tool not in SUPPORTED_TOOLS:
                 errors.append(f"unsupported tool {step.tool!r} at step {step.id}")
-            if step.timeout is not None and step.timeout <= 0:
+            errors.extend(step_option_errors(asdict(step), step.id))
+            if step.tool == "scroll" and step.args.get("direction") and step.args.get("to") == "target":
+                warnings.append(f"{step.id} 同时指定 direction 和 to: target，条件查找时使用 direction")
+            if step.timeout is not None and (not math.isfinite(step.timeout) or step.timeout <= 0):
                 errors.append(f"timeout must be positive at step {step.id}")
             if step.tool == "tap" and not step.args.get("target"):
                 errors.append(f"tap step has no target: {step.id}")
@@ -501,6 +512,10 @@ class OrchestratorService:
         except OwnershipError as exc:
             raise OrchestratorError(str(exc)) from exc
         session = self.agent_sessions.create(self._read_json(handoff), owner, lease.as_dict())
+        if owner != "codex-auto":
+            session["prompt"] += ("\n交互接管使用 test_orchestrator.agent_call 转发官方 Tapwright 调用，"
+                                  "传入 run_id、lease_id、tool、arguments，自动保存观察记录。")
+        self._capture_boundary(test_run, "handoff")
         (run_dir / "agent-session.json").write_text(json.dumps(session, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         state["owner"] = owner
         state["lease_id"] = lease.lease_id
@@ -519,6 +534,43 @@ class OrchestratorService:
         (run_dir / "takeover.request.json").write_text(json.dumps(request, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return {"accepted": True, "run_id": run_id, "owner": owner, "status": "agent_owned", "handoff": self._read_json(handoff), "agent_session": session}
 
+    @staticmethod
+    def _capture_boundary(test_run: TestRun, source: str) -> dict:
+        args = {"screenshot": True}
+        try:
+            response = test_run.client.call("look", args)
+        except Exception as exc:
+            record(test_run.run_dir, "look", args, {"text": str(exc)}, source=source, status="failed")
+            return {}
+        row = record(test_run.run_dir, "look", args, response, source=source, local=True)
+        test_run.events.append("agent_observation", source=source, sequence=row["sequence"],
+                               screenshot=row["screenshot"], step_id=test_run.state.current_step)
+        return response
+
+    def agent_call(self, run_id: str, lease_id: str, tool: str, arguments: dict) -> dict:
+        """Forward an interactive call through the retained official client and journal it."""
+        with self._lock:
+            state = self._load_state(run_id)
+            run = self._runs.get(run_id)
+            if (run is None or state.get("status") != "agent_owned" or not lease_id
+                    or state.get("lease_id") != lease_id or not self.ownership.check(run_id, lease_id)["valid"]):
+                raise OrchestratorError("当前接管会话或设备租约无效")
+            if state.get("owner") == "codex-auto":
+                raise OrchestratorError("自动接管正在使用设备")
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", tool) or not isinstance(arguments, dict):
+                raise OrchestratorError("Tapwright 参数格式无效")
+            args = dict(arguments)
+            if tool == "look":
+                args.setdefault("screenshot", True)
+            try:
+                observed = run.client.call(tool, args)
+            except Exception as exc:
+                record(run.run_dir, tool, args, {"text": str(exc)}, status="failed")
+                raise
+            row = record(run.run_dir, tool, args, observed, local=True)
+            return {"sequence": row["sequence"], "status": row["status"], "text": row["text"],
+                    "screenshot": str(run.run_dir / row["screenshot"]) if row["screenshot"] else None}
+
     def submit_agent_result(self, run_id: str, result: Any, lease_id: str | None = None) -> dict[str, Any]:
         state = self._load_state(run_id)
         if state.get("status") != "agent_owned":
@@ -530,17 +582,30 @@ class OrchestratorService:
         except AgentResultError as exc:
             agent = parse_agent_result({"outcome": "UNKNOWN", "summary": str(exc)})
         run_dir = self._run_dir(run_id)
-        (run_dir / "agent-result.json").write_text(json.dumps(agent.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        rows = collect(run_dir, agent.as_dict())
+        state["agent_trace"] = TRACE
+        state["agent_action_count"] = len(rows)
+        (run_dir / "agent-result.json").write_text(json.dumps(sanitize(agent.as_dict()), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         test_run = self._runs.get(run_id)
         host: dict[str, Any] = {"passed": None, "reason": "官方 Tapwright Session 不在当前 MCP 进程中"}
         host_text = ""
         if test_run is not None:
             try:
-                observed = test_run.client.call("look", {})
+                expected = test_run.case.final_expect_text
+
+                def read_host():
+                    response = self._capture_boundary(test_run, "host")
+                    if not response:
+                        raise TapwrightError("宿主观察失败")
+                    return response
+
+                observed, reason = poll_look(read_host, expected, timeout=3 if agent.outcome == "PASS" else 0,
+                                             final_steps=test_run.case.steps)
                 test_run._save_response("agent-host", "look", observed)
-                host_text = test_run._text(observed)
-                missing = [item for item in test_run.case.final_expect_text if item not in host_text]
-                host = {"passed": not missing, "expected_text": list(test_run.case.final_expect_text), "observed_text": host_text, "missing": missing, "reason": "宿主重新 look 后核对最终业务状态"}
+                host_text = response_text(observed)
+                missing = missing_text(host_text, expected)
+                host = {"passed": not reason, "expected_text": list(expected), "observed_text": host_text,
+                        "missing": missing, "reason": reason or "宿主重新 look 后核对最终业务状态"}
             except Exception as exc:
                 host = {"passed": None, "reason": f"宿主无法重新观察设备: {exc}"}
         if agent.outcome == "PASS" and agent.protocol != "official-tapwright-mcp":
@@ -548,6 +613,8 @@ class OrchestratorService:
             host = {**host, "passed": False, "reason": "Agent 结果未声明 official-tapwright-mcp，拒绝把旧设备链路当作成功"}
         elif agent.outcome == "PASS":
             final = "PASS" if host.get("passed") is True else "FAIL" if host.get("passed") is False else "BLOCKED"
+            if host.get("reason") in {ENTRY_ONLY, "page loading"}:
+                final = "UNKNOWN"
         elif agent.outcome in {"FAIL", "BLOCKED", "UNKNOWN"}:
             final = agent.outcome
         else:
@@ -556,7 +623,8 @@ class OrchestratorService:
         state["result"] = final
         state["finished_at"] = utc_now()
         state["host_assertion"] = host
-        state["error"] = None if final == "PASS" else (agent.summary or agent.blocked_reason or host.get("reason"))
+        state["error"] = None if final == "PASS" else (
+            host.get("reason") if agent.outcome == "PASS" else agent.summary or agent.blocked_reason or host.get("reason"))
         candidate_path = None
         if final == "PASS" and test_run is not None:
             candidate_path = self.path_store.find_by_source_run(run_id)
@@ -592,6 +660,8 @@ class OrchestratorService:
         if test_run is not None:
             test_run.client.stop()
         if state.get("status") == "agent_owned":
+            state["agent_action_count"] = len(collect(self._run_dir(run_id)))
+            state["agent_trace"] = TRACE
             state["status"] = "unknown"
             state["result"] = "UNKNOWN"
             state["finished_at"] = utc_now()

@@ -6,9 +6,13 @@ import re
 import signal
 import shutil
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
+from .agent_trace import codex_call, collect, record
+from .handoff import sanitize
 from .agent_session import AgentResultError, parse_agent_result
 
 
@@ -56,11 +60,11 @@ class CodexCliAgentDriver:
         }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         prompt = f"""你是移动端测试接管 Agent。你拥有当前用例的设备控制权，必须完成 handoff 中的目标。
 
-只允许使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用其他设备工具、`test_orchestrator` 或 shell 操作设备。
+可只读检索 handoff 指定的 iOS、H5 源码和历史用例。脚本是参考，按实际业务目标自主修正错误步骤。使用带截图的 look 保存关键页面。设备操作只使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用其他设备工具、`test_orchestrator` 或 shell 操作设备。
 先观察当前页面，再使用最新观察结果选择动作。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。如果官方 Tapwright 返回 phone、WebDriverAgent、usbmuxd、connection refused 或 not connected to the phone 等设备连接错误，立即返回 BLOCKED，不要无限重试。
 
 接管上下文：
-{json.dumps(handoff, ensure_ascii=False, indent=2)}
+请读取完整接管文件 {run_dir / "handoff.json"}。其中包含完整测试 JSON、源码路径、已完成步骤、目标及相关历史用例。\n{json.dumps({key: handoff.get(key) for key in ("title", "current_step", "reason", "next_goal", "completed_steps", "source_paths")}, ensure_ascii=False)}
 
 Session：
 {json.dumps(session, ensure_ascii=False, indent=2)}
@@ -93,33 +97,40 @@ Session：
         # Use a process group so a timed-out Codex process cannot leave its
         # MCP child process and device overlay behind. ``subprocess.run`` only
         # terminates the direct child, which is insufficient for this flow.
-        process = subprocess.Popen(
-            command,
-            cwd=project_root,
-            # ``codex exec`` reads its prompt source from stdin when no EOF is
-            # present.  The orchestrator is itself running behind a long-lived
-            # MCP connection, so inheriting that stdin leaves the nested Agent
-            # blocked in ``stdin.read_to_end`` before it can initialize MCP or
-            # call Tapwright.  The prompt is already passed as the final CLI
-            # argument, therefore this child must receive an explicit EOF.
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=(os.name != "nt"),
-        )
-        try:
-            stdout, stderr = process.communicate(timeout=max(30.0, float(timeout_seconds)))
-        except subprocess.TimeoutExpired as exc:
-            self._terminate_process_group(process)
-            stdout = self._coerce_output(exc.stdout)
-            stderr = self._coerce_output(exc.stderr)
-            stdout_path.write_text(stdout + ("\n" + stderr if stderr else ""), encoding="utf-8")
-            raise AgentDriverError(f"Codex Agent 超时（{timeout_seconds:.0f} 秒），已终止 Agent 进程和 MCP 子进程") from exc
-        stdout_path.write_text(stdout + ("\n" + stderr if stderr else ""), encoding="utf-8")
-        completed = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-        if completed.returncode:
-            raise AgentDriverError(f"Codex Agent 退出码 {completed.returncode}: {(completed.stderr or completed.stdout)[-1000:]}")
+        # Drain stdout as events arrive, including a partial run that times out.
+        # Keep stderr off the JSONL stream. No parent MCP stdin is inherited.
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as errors:
+            process = subprocess.Popen(command, cwd=project_root, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=errors, text=True, errors="replace",
+                                       start_new_session=(os.name != "nt"))
+            capture_errors = []
+
+            def capture():
+                try:
+                    with process.stdout as stream, stdout_path.open("w", encoding="utf-8") as log:
+                        pending = {}
+                        for line in stream:
+                            self._store_event(run_dir, log, line, pending)
+                        for call in pending.values():
+                            record(run_dir, **{**call, "status": "interrupted", "result": {}})
+                except Exception as exc:
+                    capture_errors.append(str(exc))
+
+            reader = threading.Thread(target=capture, daemon=True)
+            reader.start()
+            try:
+                process.wait(timeout=max(30.0, float(timeout_seconds)))
+            except subprocess.TimeoutExpired as exc:
+                self._terminate_process_group(process)
+                raise AgentDriverError(f"Codex Agent 超时（{timeout_seconds:.0f} 秒），已终止 Agent 进程和 MCP 子进程") from exc
+            finally:
+                reader.join(timeout=5)
+            if reader.is_alive() or capture_errors:
+                raise AgentDriverError(f"Agent 事件流未完整写入: {capture_errors}")
+            if process.returncode:
+                errors.seek(0)
+                raise AgentDriverError(f"Codex Agent 退出码 {process.returncode}: {errors.read()[-1000:]}")
+
         raw = output_path.read_text(encoding="utf-8").strip() if output_path.exists() else ""
         if not raw:
             raise AgentDriverError("Codex Agent 没有返回结构化结果")
@@ -131,9 +142,34 @@ Session：
         # A model can accidentally claim success without invoking any tool.
         # Accept PASS only when the Codex event stream proves that the
         # registered official Tapwright MCP was actually called.
-        if parsed.outcome == "PASS" and not self._has_tapwright_call(stdout):
+        if parsed.outcome == "PASS" and not any(row["source"] == "codex" and row["status"] == "completed"
+                                                for row in collect(run_dir)):
             raise AgentDriverError("Agent 返回 PASS，但事件流中没有检测到官方 Tapwright MCP 调用")
         return parsed.as_dict()
+
+    @staticmethod
+    def _store_event(run_dir: Path, log, line: str, pending=None) -> None:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        if pending is not None and event.get("type") == "item.started":
+            started = codex_call({**event, "type": "item.completed"})
+            if started and started["call_id"]:
+                pending[started["call_id"]] = started
+        call = codex_call(event)
+        if call:
+            if pending is not None:
+                pending.pop(call["call_id"], None)
+            row = record(run_dir, **call)
+            # Keep the native event envelope but store image bytes only once.
+            item = event.get("item", event)
+            item["arguments"] = row["arguments"]
+            item["result"] = {"text": row["text"], "screenshot": row["screenshot"]}
+        log.write(json.dumps(sanitize(event), ensure_ascii=False) + "\n")
+        log.flush()
 
     @staticmethod
     def _coerce_output(value: str | bytes | None) -> str:
