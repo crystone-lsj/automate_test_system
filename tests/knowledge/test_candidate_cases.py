@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from knowledge.candidate_cases import main, promote_draft, validate_command, validate_draft
+from knowledge.candidate_cases import CandidateCaseError, main, promote_draft, review_suite, validate_command, validate_draft
 
 
 def draft(status="pending"):
@@ -122,6 +122,10 @@ class CandidateCaseTests(unittest.TestCase):
             valid, errors = validate_command(suite)
             self.assertTrue(valid, errors)
             flows = root / "flows"
+            with self.assertRaises(CandidateCaseError):
+                promote_draft(suite, flows)
+            review_suite(suite, "approved")
+            self.assertFalse(flows.exists())
             promoted = promote_draft(suite, flows)
             self.assertEqual(len(promoted), 3)
             self.assertTrue((flows / "家长端购课需求" / "01-course-list.json").exists())

@@ -98,6 +98,8 @@ class AgentSessionManager:
         )
         return {
             "session_id": session_id,
+            "case_origin": {key: handoff[key] for key in ("source", "suite", "case_id", "case_revision",
+                                                         "suite_revision", "case_snapshot") if key in handoff},
             "owner": owner,
             "lease_id": lease.get("lease_id"),
             "app": handoff.get("app"),

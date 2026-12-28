@@ -40,6 +40,8 @@ def build_handoff(
         "created_at": utc_now(),
         "run_id": run_dir.name,
         "case_id": case.id,
+        **case.origin,
+        "case_snapshot": "case.snapshot.json" if case.snapshot else None,
         "title": case.title,
         "app": case.app,
         "failed_step": current_step.id if current_step else None,

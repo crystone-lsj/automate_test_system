@@ -146,6 +146,7 @@ class PathStore:
             "path_id": path_id,
             "status": "candidate",
             "created_at": utc_now(),
+            "case_origin": case.origin,
             "source_run_id": run_state.get("run_id", run_dir.name),
             "source_agent_session_id": run_state.get("agent_session_id"),
             "case_id": case.id,

@@ -19,7 +19,7 @@ from .agent_session import AgentResultError, AgentSessionManager, parse_agent_re
 from .auto_agent import AgentDriver, AgentDriverError, CodexCliAgentDriver
 from .ownership import DeviceOwnership, OwnershipError
 from .paths import PathStore
-from .model import RunState, utc_now
+from .model import RunState, TestCase, utc_now
 
 
 TERMINAL_RESULTS = {"PASS", "FAIL", "BLOCKED", "UNKNOWN", "CANCELLED"}
@@ -49,11 +49,13 @@ class OrchestratorService:
         case_root: Path | None = None,
         client_factory: Callable[[str], Any] | None = None,
         agent_driver: AgentDriver | None = None,
+        candidate_root: Path | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.reports_root = (reports_root or self.project_root / "reports" / "orchestrator").resolve()
-        self.case_root = (case_root or self.project_root.parent / "自动化测试方案研究" / "学什么测试用例仓库" / "flows").resolve()
+        self.case_root = (case_root or self.project_root / "学什么测试用例仓库" / "flows").resolve()
         self.catalog = CaseCatalog(self.case_root)
+        self.candidates = CaseCatalog(candidate_root or self.case_root.parent / "candidate_cases", "candidate")
         self.client_factory = client_factory
         self._runs: dict[str, TestRun] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -63,10 +65,19 @@ class OrchestratorService:
         self.agent_driver = agent_driver or CodexCliAgentDriver()
         self.path_store = PathStore(self.project_root, paths_root=self.reports_root / "paths")
 
-    def list_cases(self, include_steps: bool = False) -> dict[str, Any]:
+    def _catalog(self, source: str) -> CaseCatalog:
+        if source == "candidate":
+            return self.candidates
+        if source == "formal":
+            return self.catalog
+        raise ValueError(f"未知用例来源：{source}")
+
+    def list_cases(self, include_steps: bool = False, *, source: str = "formal", suite: str | None = None) -> dict[str, Any]:
+        catalog = self._catalog(source)
         cases = []
-        for case in self.catalog.list_cases():
+        for case in catalog.list_cases(suite):
             item: dict[str, Any] = {
+                **case.origin,
                 "case_id": case.id,
                 "title": case.title,
                 "app": case.app,
@@ -75,7 +86,7 @@ class OrchestratorService:
             if include_steps:
                 item["steps"] = [{"id": step.id, "tool": step.tool} for step in case.steps]
             cases.append(item)
-        return {"cases": cases, "count": len(cases), "case_root": str(self.case_root)}
+        return {"cases": cases, "count": len(cases), "case_root": str(catalog.root), "source": source}
 
     def health_check(self, run_doctor: bool = True) -> dict[str, Any]:
         executable = self.project_root / ".ios-smoke-tools" / "ft-tw-poc" / "bin" / "tapwright"
@@ -120,8 +131,16 @@ class OrchestratorService:
         ready = all(checks.values()) and (doctor is None or doctor["usable"])
         return {"ready": ready, "checks": checks, "doctor": doctor, "project_root": str(self.project_root)}
 
-    def start_run(self, case_id: str, reuse_daemon: bool = False) -> dict[str, Any]:
-        case = self.catalog.find(case_id)
+    def resolve_case(self, case_id: str, *, source: str = "formal", suite: str | None = None) -> TestCase:
+        case = self._catalog(source).find(case_id, suite)
+        self._require_valid(case)
+        return case
+
+    def start_run(self, case_id: str, reuse_daemon: bool = False, *, source: str = "formal",
+                  suite: str | None = None) -> dict[str, Any]:
+        return self._start_case(self.resolve_case(case_id, source=source, suite=suite), reuse_daemon)
+
+    def _start_case(self, case: TestCase, reuse_daemon: bool) -> dict[str, Any]:
         with self._lock:
             for run_id in list(self._runs):
                 current = self._read_state(run_id)
@@ -155,14 +174,15 @@ class OrchestratorService:
         timeout_seconds: float = 1800.0,
         agent_timeout_seconds: float = 900.0,
         reuse_daemon: bool = False,
+        *, source: str = "formal", suite: str | None = None,
     ) -> dict[str, Any]:
-        """Run a case end to end, including automatic Agent takeover.
+        case = self.resolve_case(case_id, source=source, suite=suite)
+        return self._run_case(case, timeout_seconds, agent_timeout_seconds, reuse_daemon)
 
-        This is the phase-four high-level entry point. The caller gets one
-        operation and a final report. The Agent driver is injectable for
-        offline tests and uses Codex CLI with official Tapwright by default.
-        """
-        started = self.start_run(case_id, reuse_daemon=reuse_daemon)
+    def _run_case(self, case: TestCase, timeout_seconds: float, agent_timeout_seconds: float,
+                  reuse_daemon: bool) -> dict[str, Any]:
+        started = self._start_case(case, reuse_daemon)
+        case_id = case.id
         run_id = started["run_id"]
         run_dir = self._run_dir(run_id)
         test_run = self._runs.get(run_id)
@@ -229,32 +249,23 @@ class OrchestratorService:
         agent_timeout_seconds: float = 900.0,
         reuse_daemon: bool = False,
         stop_on_failure: bool = False,
+        *, source: str = "formal",
     ) -> dict[str, Any]:
-        """Run every JSON case in one formal requirement directory in order."""
-
-        suite_path = Path(suite).expanduser()
-        if not suite_path.is_absolute():
-            suite_path = self.case_root / suite_path
-        suite_path = suite_path.resolve()
-        if not suite_path.is_dir():
-            raise OrchestratorError(f"测试用例目录不存在：{suite}")
-        try:
-            suite_path.relative_to(self.case_root)
-        except ValueError as exc:
-            raise OrchestratorError("测试用例目录必须位于正式 flows 目录内") from exc
-
-        case_paths = sorted(suite_path.rglob("*.json"))
-        if not case_paths:
+        catalog = self._catalog(source)
+        suite_path = catalog.suite_path(suite)
+        cases = catalog.list_cases(suite)
+        if not cases:
             raise OrchestratorError(f"测试用例目录中没有 JSON 用例：{suite_path}")
-        cases = [self.catalog.load(path) for path in case_paths]
+        for case in cases:
+            self._require_valid(case)
         suite_id = f"suite_{utc_now().replace(':', '').replace('-', '').replace('.', '')}_{uuid.uuid4().hex[:8]}"
         suite_dir = self.reports_root / suite_id
         suite_dir.mkdir(parents=True, exist_ok=True)
         results: list[dict[str, Any]] = []
         for case in cases:
             try:
-                result = self.run_case(
-                    case.id,
+                result = self._run_case(
+                    case,
                     timeout_seconds=timeout_seconds,
                     agent_timeout_seconds=agent_timeout_seconds,
                     reuse_daemon=reuse_daemon,
@@ -262,6 +273,7 @@ class OrchestratorService:
             except Exception as exc:
                 result = {
                     "run": {
+                        **case.origin,
                         "case_id": case.id,
                         "title": case.title,
                         "status": "blocked",
@@ -271,18 +283,24 @@ class OrchestratorService:
                     "error": str(exc),
                 }
             results.append(result)
-            if stop_on_failure and result.get("run", {}).get("result") != "PASS":
+            if result["run"].get("result") == "CANCELLED" or (stop_on_failure and result["run"].get("result") != "PASS"):
                 break
 
         run_results = [item.get("run", {}).get("result") for item in results]
         if all(result == "PASS" for result in run_results) and len(results) == len(cases):
             suite_result = "PASS"
+        elif "CANCELLED" in run_results:
+            suite_result = "CANCELLED"
         elif any(result == "FAIL" for result in run_results):
             suite_result = "FAIL"
         else:
             suite_result = "BLOCKED"
         report = {
             "suite_id": suite_id,
+            "source": source,
+            "suite_name": cases[0].origin["suite"],
+            "suite_revision": cases[0].origin["suite_revision"],
+            "case_order": [case.id for case in cases],
             "suite": str(suite_path),
             "result": suite_result,
             "case_count": len(cases),
@@ -347,7 +365,8 @@ class OrchestratorService:
     def get_run_status(self, run_id: str) -> dict[str, Any]:
         return self._state_with_runtime(self._load_state(run_id))
 
-    def list_runs(self, case_id: str | None = None, status: str | None = None, limit: int = 20) -> dict[str, Any]:
+    def list_runs(self, case_id: str | None = None, status: str | None = None, limit: int = 20,
+                  *, source: str | None = None, suite: str | None = None) -> dict[str, Any]:
         limit = max(1, min(int(limit), 100))
         runs: list[dict[str, Any]] = []
         if self.reports_root.exists():
@@ -359,6 +378,10 @@ class OrchestratorService:
                     continue
                 if case_id and state.get("case_id") != case_id:
                     continue
+                if source and state.get("source") != source:
+                    continue
+                if suite and state.get("suite") != suite:
+                    continue
                 if status and state.get("status") != status:
                     continue
                 runs.append(self._state_with_runtime(state))
@@ -366,15 +389,27 @@ class OrchestratorService:
                     break
         return {"runs": runs, "count": len(runs), "reports_root": str(self.reports_root)}
 
-    def validate_case(self, case_id: str) -> dict[str, Any]:
+    def validate_case(self, case_id: str, *, source: str = "formal", suite: str | None = None) -> dict[str, Any]:
+        try:
+            case = self._catalog(source).find(case_id, suite)
+        except (KeyError, OSError, ValueError, TypeError, RuntimeError) as error:
+            return {"valid": False, "case_id": case_id, "source": source, "suite": suite,
+                    "errors": [str(error)], "warnings": []}
+        return self._validation(case)
+
+    def _require_valid(self, case: TestCase) -> None:
+        errors = self._validation(case)["errors"]
+        if errors:
+            raise OrchestratorError(f"{case.id}: " + "；".join(errors))
+
+    @staticmethod
+    def _validation(case: TestCase) -> dict[str, Any]:
         errors: list[str] = []
         warnings: list[str] = []
-        try:
-            case = self.catalog.find(case_id)
-        except (KeyError, OSError, json.JSONDecodeError) as error:
-            return {"valid": False, "case_id": case_id, "errors": [str(error)], "warnings": []}
         seen: set[str] = set()
         for step in case.steps:
+            if not step.id.strip() or Path(step.id).name != step.id or "\x00" in step.id:
+                errors.append(f"invalid step id: {step.id}")
             if step.id in seen:
                 errors.append(f"duplicate step id: {step.id}")
             seen.add(step.id)
@@ -386,12 +421,15 @@ class OrchestratorService:
                 errors.append(f"tap step has no target: {step.id}")
             if step.tool == "open_app" and not step.args.get("app", case.app):
                 errors.append(f"open_app has no app: {step.id}")
+        if not case.id.strip() or not case.app.strip():
+            errors.append("case id and app are required")
         if not case.steps:
             errors.append("case has no steps")
         if not case.final_expect_text:
             warnings.append("case has no final_expect_text")
         return {
             "valid": not errors,
+            **case.origin,
             "case_id": case.id,
             "title": case.title,
             "app": case.app,

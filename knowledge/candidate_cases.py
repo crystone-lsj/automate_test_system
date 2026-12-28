@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import tempfile
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+ORDER_FILE = ".suite-order"
 CASE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 ALLOWED_REVIEW_STATUSES = {"draft", "pending", "approved", "rejected"}
 SUITE_SCHEMA_VERSION = "phase5.candidate-suite.v1"
@@ -53,7 +58,7 @@ def _review_errors(value: dict[str, Any]) -> list[str]:
     review = value.get("review")
     if not isinstance(review, dict):
         return ["review 必须是对象"]
-    if review.get("status") not in ALLOWED_REVIEW_STATUSES:
+    if not isinstance(review.get("status"), str) or review["status"] not in ALLOWED_REVIEW_STATUSES:
         return ["review.status 必须是 draft、pending、approved 或 rejected"]
     return []
 
@@ -81,6 +86,8 @@ def _flow_case_errors(case: Any, label: str) -> list[str]:
             step_id = step.get("id")
             if not isinstance(step_id, str) or not step_id.strip():
                 errors.append(f"{label_step}.id 不能为空")
+            elif Path(step_id).name != step_id or "\x00" in step_id:
+                errors.append(f"{label_step}.id 不可用作证据文件名")
             elif step_id in step_ids:
                 errors.append(f"{label} 存在重复步骤 id：{step_id}")
             else:
@@ -151,7 +158,7 @@ def validate_draft(value: dict[str, Any], draft_path: str | Path | None = None) 
     return errors
 
 
-def _suite_errors(value: dict[str, Any], suite_dir: Path) -> list[str]:
+def _suite_errors(value: dict[str, Any], suite_dir: Path, files: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     if value.get("schema_version") != SUITE_SCHEMA_VERSION:
         errors.append(f"schema_version 必须是 {SUITE_SCHEMA_VERSION}")
@@ -173,6 +180,8 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path) -> list[str]:
     error = _relative_path_error(overview_file, "overview_file", ".md")
     if error:
         errors.append(error)
+    elif ORDER_FILE in Path(overview_file).parts:
+        errors.append("overview_file 不能占用套件顺序文件")
     elif isinstance(overview_file, str):
         overview_path = _inside(suite_dir, overview_file)
         if overview_path is None:
@@ -181,7 +190,8 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path) -> list[str]:
             errors.append(f"overview_file 不存在：{overview_file}")
         else:
             try:
-                if not overview_path.read_text(encoding="utf-8").strip():
+                files[overview_file] = overview_path.read_text(encoding="utf-8")
+                if not files[overview_file].strip():
                     errors.append(f"overview_file 不能为空：{overview_file}")
             except (OSError, UnicodeError):
                 errors.append(f"overview_file 无法读取：{overview_file}")
@@ -202,6 +212,9 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path) -> list[str]:
         if error:
             errors.append(error)
             continue
+        if Path(case_file).name == "candidate.json" or str(Path(case_file)) != case_file or ORDER_FILE in Path(case_file).parts:
+            errors.append(f"{label}.file 必须使用规范路径且不能指向候选清单")
+            continue
         if case_file in case_files:
             errors.append(f"存在重复候选用例文件：{case_file}")
             continue
@@ -218,6 +231,7 @@ def _suite_errors(value: dict[str, Any], suite_dir: Path) -> list[str]:
         except CandidateCaseError as exc:
             errors.append(str(exc))
             continue
+        files[case_file] = case
         errors.extend(_flow_case_errors(case, f"{label}.data"))
         actual_id = case.get("id")
         if item.get("id") != actual_id:
@@ -233,18 +247,81 @@ def _load_input(path: str | Path) -> tuple[dict[str, Any], Path, str]:
     source = Path(path).expanduser()
     if source.is_dir():
         manifest = source / "candidate.json"
-        if not manifest.is_file():
+        if manifest.is_symlink() or not manifest.is_file():
             raise CandidateCaseError(f"候选需求目录缺少 candidate.json：{source}")
         return _load_json(manifest), manifest.resolve(), "suite"
+    if source.is_symlink():
+        raise CandidateCaseError("候选清单不能是符号链接")
     value = _load_json(source)
     mode = "suite" if value.get("schema_version") == SUITE_SCHEMA_VERSION else "legacy"
     return value, source.resolve(), mode
 
 
+def content_digest(value: Any) -> str:
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class CandidateSuite:
+    source: Path
+    manifest: dict[str, Any]
+    files: dict[str, Any]
+    revision: str
+
+    @property
+    def status(self) -> str:
+        review = self.manifest["review"]
+        if review["status"] == "approved" and review.get("reviewed_revision") != self.revision:
+            return "pending"
+        return review["status"]
+
+    def summary(self) -> dict[str, Any]:
+        review = self.manifest["review"]
+        return {"revision": self.revision, "review_status": self.status,
+                "recorded_status": review["status"], "reviewed_revision": review.get("reviewed_revision")}
+
+
+def read_suite(path: str | Path) -> CandidateSuite:
+    value, source, mode = _load_input(path)
+    if mode != "suite" or source.name != "candidate.json":
+        raise CandidateCaseError("需要候选套件目录或 candidate.json")
+    files: dict[str, Any] = {}
+    errors = _suite_errors(value, source.parent, files)
+    if errors:
+        raise CandidateCaseError("候选需求目录校验失败：" + "；".join(errors))
+    # Bind review to the ordered manifest, case contents and the human review plan.
+    business = {k: v for k, v in value.items() if k not in {"review", "execution", "promotion", "updated_at", "generated_at"}}
+    return CandidateSuite(source, value, files, content_digest([business, files]))
+
+
+def review_suite(path: str | Path, status: str, *, revision: str | None = None) -> dict[str, Any]:
+    suite = read_suite(path)
+    if status not in ALLOWED_REVIEW_STATUSES:
+        raise CandidateCaseError("无效审核状态")
+    if revision is not None and revision != suite.revision:
+        raise CandidateCaseError("候选内容已变化，请核对当前版本")
+    review = suite.manifest["review"]
+    review.update(status=status, reviewed_revision=suite.revision if status == "approved" else None,
+                  reviewed_at=datetime.now(timezone.utc).isoformat())
+    with tempfile.TemporaryDirectory(dir=suite.source.parent) as tmp:
+        staged = Path(tmp) / "manifest"
+        staged.write_text(_render(suite.manifest), encoding="utf-8")
+        staged.replace(suite.source)
+    return suite.summary()
+
+
+def _render(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
 def validate_command(path: str | Path) -> tuple[bool, list[str]]:
     try:
         value, source, mode = _load_input(path)
-        errors = _suite_errors(value, source.parent) if mode == "suite" else validate_draft(value, source)
+        if mode == "suite":
+            read_suite(path)
+            return True, []
+        errors = validate_draft(value, source)
     except CandidateCaseError as exc:
         return False, [str(exc)]
     return not errors, errors
@@ -280,39 +357,75 @@ def _promote_legacy(value: dict[str, Any], source: Path, flows_dir: Path, overwr
     return promoted
 
 
-def _promote_suite(value: dict[str, Any], source: Path, flows_dir: Path, overwrite: bool) -> list[str]:
-    suite_dir = source.parent
-    errors = _suite_errors(value, suite_dir)
-    if errors:
-        raise CandidateCaseError("候选需求目录校验失败：" + "；".join(errors))
-    if value["review"]["status"] != "approved":
-        raise CandidateCaseError("只有 review.status=approved 的候选需求目录才能进入 flows")
-    target_dir = flows_dir / suite_dir.name
-    if target_dir.exists() and not overwrite:
-        raise CandidateCaseError(f"正式需求目录已存在，拒绝覆盖：{target_dir}")
-    files: list[tuple[Path, Path]] = []
-    for item in value["cases"]:
-        relative = Path(item["file"])
-        files.append(((suite_dir / relative).resolve(), target_dir / relative))
-    overview_relative = Path(value["overview_file"])
-    files.append(((suite_dir / overview_relative).resolve(), target_dir / overview_relative))
-    target_dir.mkdir(parents=True, exist_ok=True)
-    promoted: list[str] = []
-    for source_file, target in files:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if source_file.suffix.lower() == ".json":
-            case = _load_json(source_file)
-            target.write_text(json.dumps(_formal_case(case), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        else:
-            target.write_text(source_file.read_text(encoding="utf-8"), encoding="utf-8")
-        promoted.append(str(target))
-    return promoted
+def promotion_plan(suite: CandidateSuite, flows_dir: Path) -> tuple[Path, dict[str, str], dict[str, Any]]:
+    root = flows_dir.expanduser().resolve()
+    target = root / suite.source.parent.name
+    if (target.is_symlink() or (target.exists() and not target.is_dir())
+            or suite.source.parent.is_relative_to(target) or target.is_relative_to(suite.source.parent)):
+        raise CandidateCaseError("正式目录必须与候选目录独立，且不能是符号链接")
+    outputs = {name: _render(_formal_case(data)) if name.endswith(".json") else data
+               for name, data in suite.files.items()}
+    outputs[ORDER_FILE] = _render([item["file"] for item in suite.manifest["cases"]])
+    old = {}
+    if target.exists():
+        for path in target.rglob("*"):
+            if path.is_symlink():
+                raise CandidateCaseError(f"正式目录含符号链接，无法安全覆盖：{path}")
+            if path.is_file():
+                old[str(path.relative_to(target))] = path
+    changes = {
+        "target": str(target), **suite.summary(),
+        "added": sorted(outputs.keys() - old.keys()),
+        "changed": sorted(k for k in old.keys() & outputs.keys() if old[k].read_bytes() != outputs[k].encode()),
+        "old_only": sorted(old.keys() - outputs.keys()),
+    }
+    return target, outputs, changes
+
+
+def publish_suite(suite: CandidateSuite, flows_dir: Path, *, overwrite: bool = False,
+                  dry_run: bool = False) -> dict[str, Any]:
+    target, outputs, changes = promotion_plan(suite, flows_dir)
+    if dry_run:
+        return changes
+    if suite.status != "approved":
+        raise CandidateCaseError("当前版本没有有效审核记录，请先审核确认并用 review 记录版本")
+    if target.exists() and not overwrite:
+        raise CandidateCaseError(f"正式需求目录已存在，拒绝覆盖：{target}")
+    # Stage outside flows so discovery never runs unfinished files or backups.
+    parent = target.parent.parent
+    if (parent / ".case-backups").is_symlink():
+        raise CandidateCaseError("备份目录不能是符号链接")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".publish-") as tmp:
+        staged = Path(tmp) / target.name
+        for name, text in outputs.items():
+            output = staged / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text, encoding="utf-8")
+        current = read_suite(suite.source)
+        if current.revision != suite.revision or current.status != "approved":
+            raise CandidateCaseError("候选内容或审核状态在晋级期间发生变化")
+        if target.exists():
+            if not overwrite or target.is_symlink():
+                raise CandidateCaseError("目标在晋级期间发生变化")
+            backup = parent / ".case-backups" / uuid.uuid4().hex / target.name
+            backup.parent.mkdir(parents=True)
+            target.rename(backup)
+        try:
+            staged.rename(target)
+        except OSError:
+            if backup is not None:
+                backup.rename(target)
+            raise
+    return {**changes, "backup": str(backup) if backup else None,
+            "promoted": [str(target / name) for name in outputs if name != ORDER_FILE]}
 
 
 def promote_draft(path: str | Path, flows_dir: str | Path, *, overwrite: bool = False) -> list[str]:
     value, source, mode = _load_input(path)
-    if mode == "suite" or value.get("schema_version") == SUITE_SCHEMA_VERSION:
-        return _promote_suite(value, source, Path(flows_dir).expanduser(), overwrite)
+    if mode == "suite":
+        return publish_suite(read_suite(path), Path(flows_dir), overwrite=overwrite)["promoted"]
     return _promote_legacy(value, source, Path(flows_dir).expanduser(), overwrite)
 
 
@@ -321,28 +434,48 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     validate = sub.add_parser("validate", help="校验候选用例 JSON 或需求目录")
     validate.add_argument("--input", required=True)
+    review = sub.add_parser("review", help="只记录当前版本的人工审核，保留候选")
+    review.add_argument("--input", required=True)
+    review.add_argument("--status", choices=sorted(ALLOWED_REVIEW_STATUSES), required=True)
+    review.add_argument("--revision", help="验证人工审核的版本与当前内容一致")
     promote = sub.add_parser("promote", help="将已审核候选用例或需求目录写入正式 flows")
     promote.add_argument("--input", required=True)
     promote.add_argument("--flows-dir", required=True)
     promote.add_argument("--overwrite", action="store_true")
+    promote.add_argument("--dry-run", action="store_true", help="仅列出套件晋级差异")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.command == "validate":
-        valid, errors = validate_command(args.input)
-        print(json.dumps({"ok": valid, "valid": valid, "errors": errors}, ensure_ascii=False, indent=2))
-        return 0 if valid else 1
     try:
-        promoted = promote_draft(args.input, args.flows_dir, overwrite=args.overwrite)
-    except CandidateCaseError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 2
-    print(json.dumps({"ok": True, "promoted": promoted, "promoted_at": datetime.now(timezone.utc).isoformat()}, ensure_ascii=False, indent=2))
-    return 0
+        if args.command == "review":
+            result = review_suite(args.input, args.status, revision=args.revision)
+        else:
+            value, source, mode = _load_input(args.input)
+            if args.command == "validate":
+                if mode == "suite":
+                    result = {"valid": True, "errors": [], **read_suite(args.input).summary()}
+                else:
+                    errors = validate_draft(value, source)
+                    result = {"valid": not errors, "errors": errors}
+            elif mode == "suite":
+                result = publish_suite(read_suite(args.input), Path(args.flows_dir),
+                                       overwrite=args.overwrite, dry_run=args.dry_run)
+            elif args.dry_run:
+                raise CandidateCaseError("预览仅支持候选套件")
+            else:
+                result = {"promoted": _promote_legacy(value, source, Path(args.flows_dir), args.overwrite)}
+            if args.command == "promote" and not args.dry_run:
+                result["promoted_at"] = datetime.now(timezone.utc).isoformat()
+    except (CandidateCaseError, OSError, UnicodeError) as exc:
+        result = {"error": str(exc)}
+        if args.command == "validate":
+            result.update(valid=False, errors=[str(exc)])
+    ok = result.get("valid", "error" not in result)
+    print(_render({"ok": ok, **result}), end="")
+    return 0 if ok else (1 if args.command == "validate" else 2)
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

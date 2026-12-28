@@ -38,6 +38,8 @@ class TestCase:
     app: str
     steps: tuple[CaseStep, ...]
     final_expect_text: tuple[str, ...] = ()
+    origin: dict[str, str] = field(default_factory=dict)
+    snapshot: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "TestCase":
@@ -73,8 +75,12 @@ class RunState:
     candidate_path_id: str | None = None
     host_assertion: dict[str, Any] | None = None
 
+    origin: dict[str, str] = field(default_factory=dict)
+
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        result.update(result.pop("origin"))
+        return result
 
 
 class RunCancelled(RuntimeError):

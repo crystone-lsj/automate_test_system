@@ -100,12 +100,28 @@ python3 -m knowledge candidates validate --input '/path/to/candidate-suite'
     └── test-plan.md
 ```
 
-人工审核并将 `review.status` 改成 `approved` 后，再晋级到正式用例：
+## 审核与晋级
+
+先校验候选，查看 `revision` 和当前有效的 `review_status`。
 
 ```bash
-python3 -m knowledge candidates promote \
-  --input '/path/to/candidate-suite' \
-  --flows-dir '学什么测试用例仓库/flows'
+draft='学什么测试用例仓库/candidate_cases/V6.0.9_多个作业线上提交'
+flows='学什么测试用例仓库/flows'
+python3 -m knowledge candidates validate --input "$draft"
 ```
 
-晋级时会把整个需求目录复制到 `flows/`，但不会复制候选审核用的 `candidate.json`。`review.status` 不是 `approved`、用例文件缺失或 `test-plan.md` 为空时，命令都会拒绝晋级。
+用户确认已审核后，将实际审阅的版本摘要填入下方变量。审核只更新候选清单。用例、顺序、需求信息或审核表变化后，旧审核记录仍保留，新内容按待审核处理。历史套件只有 `approved` 且缺少版本摘要时仍可运行，晋级前需核对版本并记录审核。
+
+```bash
+revision='替换为已审阅的 revision'
+python3 -m knowledge candidates review --input "$draft" --status approved --revision "$revision"
+```
+
+仅在用户明确要求晋级时，先查看差异再发布。发布后保留候选。测试结果不触发发布，路径回放的晋升也不会发布用例。
+
+```bash
+python3 -m knowledge candidates promote --input "$draft" --flows-dir "$flows" --dry-run
+python3 -m knowledge candidates promote --input "$draft" --flows-dir "$flows"
+```
+
+已有同名正式套件时默认拒绝覆盖。用户明确要求整套覆盖后才追加 `--overwrite`。旧套件完整移至用例仓库的 `.case-backups/<标识>/<需求目录>/`，位置见输出的 `backup`。预览中的 `old_only` 文件仅留在备份中。新目录只包含清单列出的正式用例、审核表和顺序文件，写入失败时恢复原目录。

@@ -10,7 +10,7 @@ from typing import Any
 from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
 
 from .events import EventLog
-from .handoff import build_handoff
+from .handoff import build_handoff, sanitize
 from .model import CaseStep, RunCancelled, RunState, TestCase, utc_now
 
 
@@ -24,10 +24,14 @@ class TestRun:
         self.state = RunState(
             run_id=run_id,
             case_id=case.id,
+            origin=case.origin,
             title=case.title,
             evidence_dir=str(self.run_dir),
             events_file=str(self.run_dir / "events.jsonl"),
         )
+        if case.snapshot:
+            (self.run_dir / "case.snapshot.json").write_text(
+                json.dumps(sanitize(case.snapshot), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.events = EventLog(self.run_dir / "events.jsonl", run_id)
         self.project_root = project_root
         self.client = client or OfficialTapwrightClient(TapwrightConfig.from_environment(project_root, case.app))

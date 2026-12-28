@@ -13,27 +13,34 @@ if str(ROOT) not in sys.path:
 from runner.orchestrator import OrchestratorError, OrchestratorService
 
 
+CASE_SCOPE = {
+    "source": {"type": "string", "enum": ["formal", "candidate"], "default": "formal",
+               "description": "formal 读取 flows，candidate 读取候选清单。执行不改变审核状态或晋级。"},
+    "suite": {"type": "string", "minLength": 1, "description": "需求目录，同名用例必须指定"},
+}
+
+
 TOOLS = [
     {
         "name": "list_cases",
         "description": "列出测试用例仓库中的声明式用例。",
-        "inputSchema": {"type": "object", "properties": {"include_steps": {"type": "boolean"}}, "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {**CASE_SCOPE, "include_steps": {"type": "boolean"}}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "start_run",
         "description": "启动一条测试用例。运行在后台执行，返回 run_id，不需要 Codex 运行 shell。",
-        "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string", "minLength": 1}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {**CASE_SCOPE, "case_id": {"type": "string", "minLength": 1}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
     },
     {
         "name": "run_case",
         "description": "一次调用完成测试启动、状态监控、Agent 接管、官方 Tapwright 执行、宿主核验和报告输出。",
-        "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string", "minLength": 1}, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {**CASE_SCOPE, "case_id": {"type": "string", "minLength": 1}, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}}, "required": ["case_id"], "additionalProperties": False},
     },
     {
         "name": "run_suite",
-        "description": "一次按顺序执行正式 flows 下一个需求目录中的全部测试用例，并返回整套汇总报告。默认会继续执行后续用例。",
-        "inputSchema": {"type": "object", "properties": {"suite": {"type": "string", "minLength": 1}, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}, "stop_on_failure": {"type": "boolean"}}, "required": ["suite"], "additionalProperties": False},
+        "description": "按指定来源和套件顺序执行全部测试用例，并返回整套汇总报告。默认会继续执行后续用例。",
+        "inputSchema": {"type": "object", "properties": {**CASE_SCOPE, "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600}, "agent_timeout_seconds": {"type": "number", "minimum": 30, "maximum": 1800}, "reuse_daemon": {"type": "boolean"}, "stop_on_failure": {"type": "boolean"}}, "required": ["suite"], "additionalProperties": False},
     },
     {
         "name": "health_check",
@@ -56,13 +63,13 @@ TOOLS = [
     {
         "name": "list_runs",
         "description": "读取最近的测试运行记录，可按用例和状态过滤。",
-        "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string"}, "status": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {"source": {"type": "string", "enum": ["candidate", "formal"]}, "suite": CASE_SCOPE["suite"], "case_id": {"type": "string"}, "status": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "validate_case",
         "description": "在启动前校验声明式用例的结构、工具和关键参数。",
-        "inputSchema": {"type": "object", "properties": {"case_id": {"type": "string", "minLength": 1}}, "required": ["case_id"], "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": {**CASE_SCOPE, "case_id": {"type": "string", "minLength": 1}}, "required": ["case_id"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
@@ -139,16 +146,18 @@ def result(value: Any, is_error: bool = False) -> dict[str, Any]:
 
 
 def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    source = arguments.get("source", "formal")
+    suite = arguments.get("suite")
     if name == "list_cases":
-        return service.list_cases(bool(arguments.get("include_steps", False)))
+        return service.list_cases(bool(arguments.get("include_steps", False)), source=source, suite=suite)
     if name == "start_run":
-        return service.start_run(arguments["case_id"], bool(arguments.get("reuse_daemon", False)))
+        return service.start_run(arguments["case_id"], bool(arguments.get("reuse_daemon", False)), source=source, suite=suite)
     if name == "run_case":
         return service.run_case(
             arguments["case_id"],
             float(arguments.get("timeout_seconds", 1800)),
             float(arguments.get("agent_timeout_seconds", 900)),
-            bool(arguments.get("reuse_daemon", False)),
+            bool(arguments.get("reuse_daemon", False)), source=source, suite=suite,
         )
     if name == "run_suite":
         return service.run_suite(
@@ -156,16 +165,17 @@ def dispatch(service: OrchestratorService, name: str, arguments: dict[str, Any])
             float(arguments.get("timeout_seconds", 1800)),
             float(arguments.get("agent_timeout_seconds", 900)),
             bool(arguments.get("reuse_daemon", False)),
-            bool(arguments.get("stop_on_failure", False)),
+            bool(arguments.get("stop_on_failure", False)), source=source,
         )
     if name == "health_check":
         return service.health_check(bool(arguments.get("run_doctor", True)))
     if name == "get_run_status":
         return service.get_run_status(arguments["run_id"])
     if name == "list_runs":
-        return service.list_runs(arguments.get("case_id"), arguments.get("status"), int(arguments.get("limit", 20)))
+        return service.list_runs(arguments.get("case_id"), arguments.get("status"), int(arguments.get("limit", 20)),
+                                 source=arguments.get("source"), suite=suite)
     if name == "validate_case":
-        return service.validate_case(arguments["case_id"])
+        return service.validate_case(arguments["case_id"], source=source, suite=suite)
     if name == "cancel_run":
         return service.cancel_run(arguments["run_id"], str(arguments.get("reason", "user_requested")))
     if name == "wait_run":
