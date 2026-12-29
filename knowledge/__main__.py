@@ -10,10 +10,10 @@ if sys.argv[1:2] == ["history"]:
 
     raise SystemExit(main(sys.argv[2:]))
 
-if sys.argv[1:2] == ["changes"]:
+if sys.argv[1:2] in (["changes"], ["impact"]):
     from .change_reader import main
 
-    raise SystemExit(main(sys.argv[2:]))
+    raise SystemExit(main((["--impact"] if sys.argv[1] == "impact" else []) + sys.argv[2:]))
 
 if sys.argv[1:2] == ["context"]:
     from .context_builder import main

@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .change_reader import GitChangeReader
-from .history import DEFAULT_APP, search_history
+from .history import DEFAULT_APP, load_history, rank_history
+from .impact import add_impact_args, analyze, read_with_impact
+from .impact_history import correlate
+from .regression import build_plan
 from .prd_reader import (
     DEFAULT_CACHE_DIR,
     DEFAULT_DOMAIN,
@@ -38,6 +41,10 @@ class AnalysisContext:
     git: dict[str, Any]
     analysis_contract: dict[str, Any] = field(default_factory=dict)
     history: dict[str, Any] = field(default_factory=dict)
+    impact: dict[str, Any] = field(default_factory=dict)
+    impact_cache: dict[str, Any] = field(default_factory=dict)
+    impact_history: dict[str, Any] = field(default_factory=dict)
+    regression_plan: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -80,6 +87,8 @@ def _git_summary(data: dict[str, Any]) -> dict[str, Any]:
         "scope": data.get("scope"),
         "base_ref": data.get("base_ref"),
         "head_ref": data.get("head_ref"),
+        "head_commit": data.get("head_commit"),
+        "base_commit": data.get("base_commit"),
         "merge_base": data.get("merge_base"),
         "generated_at": data.get("generated_at"),
         "commit_count": len(data.get("commits", [])),
@@ -100,17 +109,30 @@ def build_context(*, prd_data: dict[str, Any], git_data: dict[str, Any],
     titles = " ".join(str(d.get("title", "")) for d in documents)
     details = " ".join(str(d.get("content", ""))[:8000] for d in documents)
     files = " ".join(str(f.get("path", "")) for f in git_data.get("changed_files", [])[:50])
-    history = search_history(titles, app=app, context=files + " " + details, **(history_options or {}))
+    impact = git_data.get("impact") or analyze(git_data)
+    options = dict(history_options or {})
+    lookup = {key: options.pop(key) for key in ("flows", "candidates", "reports", "exclude_run") if key in options}
+    entries, gaps = load_history(app=app, **lookup)
+    history = rank_history(entries, titles, context=files + " " + details, **options)
+    impact_history = correlate(impact, entries, gaps)
     return AnalysisContext(
         schema_version="phase5.analysis-context.v1",
         generated_at=datetime.now(timezone.utc).isoformat(),
         prd=_prd_summary(prd_data),
         git=_git_summary(git_data),
         history=history,
+        impact=impact,
+        impact_cache=git_data.get("impact_cache") or {"status": "offline"},
+        impact_history=impact_history,
+        regression_plan=build_plan(impact, impact_history, app),
         analysis_contract={
             "purpose": "为 Codex 评估需求变更、生成候选测试用例提供本地资料",
             "rules": [
                 "区分 PRD 明确要求、源码现状、历史事实和推测",
+                "核对 impact 的受影响页面、完整源码、原有交互、上下游引用和复用方，结合变更判断回归风险。按 path、line 和 snapshot 回查证据，桥接候选和静态引用需核实，gaps 中的缺口不得视为无风险",
+                "按 impact_history.risks 的 risk_index 回查 impact.risks，按 ref 核对历史版本、步骤和执行记录。区分已写的操作断言、仅有入口或动作、待核实项和未找到证据的风险。单个断言不能代表整项风险已覆盖",
+                "在 PRD 主流程之外，根据 regression_plan.cases 核实同页原功能和调用方，合并重复场景，为适用的缺口补写候选 JSON 或扩充原用例。清单 cases[].regression_ids 关联草案编号，审核表注明操作、结果断言和返回后的状态",
+                "结合 regression_plan.review 及资料缺口核实适用性。缺少可靠操作或可观察预期时写明人工检查步骤或待确认原因。用 candidates validate --context 复核本次候选，不能用历史记录抵消本次缺口",
                 "编写前核对 history.common_behaviors 和 history.matches，按当前 PRD 与源码适配查找步骤及断言，在审核表注明采纳来源、版本和差异",
                 "历史动作仅供参考，禁止照搬课程数据、账号、坐标和临时定位。历史执行结论不能替代本次验证",
                 "用例默认省略 look.args.ocr，由执行器按需识别。保留明确的业务文案、滑动步骤和落地页断言，不把 o1 等临时 OCR 引用写入定位参数。",
@@ -147,6 +169,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", default=".")
     parser.add_argument("--base")
     parser.add_argument("--head")
+    add_impact_args(parser)
     parser.add_argument("--output", required=True)
     parser.add_argument("--pretty", action="store_true")
     return parser
@@ -168,8 +191,12 @@ def _read_prd(args: argparse.Namespace) -> dict[str, Any]:
 
 def _read_git(args: argparse.Namespace) -> dict[str, Any]:
     if args.git_json:
-        return _load_json(args.git_json, "Git")
-    return GitChangeReader(args.repo).read(base=args.base, head=args.head).to_dict()
+        if args.h5_repo or args.h5_head:
+            raise ContextBuildError("--git-json 仅合并已保存资料，补充 H5 请先运行 knowledge impact")
+        if args.impact_refresh:
+            raise ContextBuildError("--git-json 不读取 Git，刷新影响分析请指定 --repo")
+        return {**_load_json(args.git_json, "Git"), "impact_cache": {"status": "offline"}}
+    return read_with_impact(GitChangeReader(args.repo), args)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

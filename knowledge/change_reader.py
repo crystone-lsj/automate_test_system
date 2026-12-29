@@ -1,6 +1,6 @@
 """Phase 5, second slice: read local Git changes and changed source files.
 
-The reader is deliberately local.  It compares a working tree branch with a
+The reader is deliberately local.  It compares a committed snapshot with a
 base branch, collects the commits and changed-file metadata, and includes the
 text of changed source files when they are small enough to read safely.  The
 result is a JSON document for a later candidate-test generator.  It does not
@@ -25,6 +25,11 @@ DEFAULT_SOURCE_EXTENSIONS = {
     ".jsx",
     ".ts",
     ".tsx",
+    ".vue",
+    ".mjs",
+    ".cjs",
+    ".storyboard",
+    ".xib",
     ".swift",
     ".java",
     ".kt",
@@ -53,6 +58,10 @@ GENERATED_PATH_PARTS = {
     "builds",
     "carthage",
     "deriveddata",
+    "dist",
+    ".output",
+    ".nuxt",
+    "flutterframeworks",
     "node_modules",
     "pods",
     "xcuserdata",
@@ -93,6 +102,8 @@ class GitChangeSet:
     base_ref: str
     head_ref: str
     merge_base: str
+    head_commit: str = ""
+    base_commit: str = ""
     ignored_generated_files: int = 0
     generated_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
@@ -114,6 +125,7 @@ class GitChangeReader:
         source_extensions: set[str] | None = None,
     ) -> None:
         self.repo = Path(repo).expanduser().resolve()
+        self.requested_path = self.repo
         self.scope: str | None = None
         self.max_file_bytes = max_file_bytes
         self.max_total_bytes = max_total_bytes
@@ -136,13 +148,13 @@ class GitChangeReader:
     def _ensure_repository(self) -> None:
         if not self.repo.exists() or not self.repo.is_dir():
             raise GitChangeError(f"仓库目录不存在：{self.repo}")
-        requested_path = self.repo
+        requested_path = self.requested_path
         root = self._git("rev-parse", "--show-toplevel").strip()
         if not root:
             raise GitChangeError(f"无法确定 Git 根目录：{self.repo}")
         # Git diff paths are always relative to the repository root.  The
         # caller may pass a project subdirectory inside a monorepo, so use the
-        # actual root before reading changed files from the worktree.
+        # actual root before reading source blobs.
         self.repo = Path(root).expanduser().resolve()
         relative_scope = os.path.relpath(requested_path, self.repo)
         self.scope = None if relative_scope == "." else relative_scope.replace(os.sep, "/")
@@ -162,6 +174,7 @@ class GitChangeReader:
             result = self._git(
                 "rev-parse",
                 "--verify",
+                "--end-of-options",
                 f"{candidate}^{{commit}}",
                 check=False,
             ).strip()
@@ -190,34 +203,22 @@ class GitChangeReader:
     @staticmethod
     def _parse_numstat(raw: str) -> dict[str, tuple[int | None, int | None]]:
         result: dict[str, tuple[int | None, int | None]] = {}
-        for line in raw.splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
-                continue
-            additions, deletions, path = parts
-            try:
-                add_value = int(additions)
-            except ValueError:
-                add_value = None
-            try:
-                del_value = int(deletions)
-            except ValueError:
-                del_value = None
-            result[path] = (add_value, del_value)
+        records = iter(raw.rstrip("\0").split("\0")) if raw else ()
+        for line in records:
+            add, delete, path = line.split("\t", 2)
+            if not path:  # -z puts the two names after a rename in separate fields.
+                next(records)
+                path = next(records)
+            result[path] = (int(add) if add.isdigit() else None, int(delete) if delete.isdigit() else None)
         return result
 
     @staticmethod
     def _parse_name_status(raw: str) -> list[tuple[str, str, str | None]]:
-        result: list[tuple[str, str, str | None]] = []
-        for line in raw.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 2:
-                continue
-            status = parts[0]
-            if status.startswith(("R", "C")) and len(parts) >= 3:
-                result.append((status, parts[2], parts[1]))
-            else:
-                result.append((status, parts[1], None))
+        result = []
+        records = iter(raw.rstrip("\0").split("\0")) if raw else ()
+        for status in records:
+            old = next(records) if status.startswith(("R", "C")) else None
+            result.append((status, next(records), old))
         return result
 
     def _is_source_candidate(self, path: str, status: str) -> bool:
@@ -231,32 +232,47 @@ class GitChangeReader:
 
     def _is_generated_path(self, path: str) -> bool:
         parts = path.replace("\\", "/").lower().split("/")
-        return any(part in GENERATED_PATH_PARTS for part in parts)
+        return any(part in GENERATED_PATH_PARTS or part.endswith((".framework", ".xcframework")) for part in parts)
 
-    def _read_file(self, path: str) -> tuple[str | None, int, bool, str | None]:
-        file_path = self.repo / path
-        try:
-            resolved = file_path.resolve()
-            resolved.relative_to(self.repo)
-        except (OSError, ValueError):
-            return None, 0, False, "path_outside_repository"
-        if not resolved.exists() or not resolved.is_file():
-            return None, 0, False, "file_not_present_in_worktree"
-        try:
-            size = resolved.stat().st_size
-        except OSError:
-            return None, 0, False, "stat_failed"
-        if size > self.max_file_bytes:
-            return None, size, True, "file_size_limit"
-        try:
-            data = resolved.read_bytes()
-        except OSError:
-            return None, 0, False, "read_failed"
-        if b"\x00" in data:
-            return None, len(data), False, "binary_file"
-        if len(data) > self.max_file_bytes:
-            return None, len(data), True, "file_size_limit"
-        return data.decode("utf-8", errors="replace"), len(data), False, None
+    def snapshot(self, commit: str) -> dict[str, tuple[str, int]]:
+        """List only regular blobs inside the requested scope, never follow symlinks."""
+        scope = ["--", ":(literal)" + self.scope] if self.scope else []
+        raw = self._git("ls-tree", "-rlz", commit, *scope)
+        files = {}
+        for row in raw.split("\0"):
+            if not row:
+                continue
+            meta, path = row.split("\t", 1)
+            mode, kind, oid, size = meta.split()
+            if kind == "blob" and mode.startswith("100") and not self._is_generated_path(path):
+                files[path] = (oid, int(size))
+        return files
+
+    def read_blobs(self, selected: dict[str, tuple[str, int]]) -> dict[str, str]:
+        """Batch reads by object ID, so even unusual filenames cannot change the query."""
+        result = {}
+        items = list(selected.items())
+        for start in range(0, len(items), 128):
+            batch = items[start:start + 128]
+            proc = subprocess.run(
+                ["git", "-C", str(self.repo), "cat-file", "--batch"],
+                input="".join(oid + "\n" for _, (oid, _) in batch).encode(),
+                capture_output=True, check=False)
+            if proc.returncode:
+                raise GitChangeError("无法读取 Git 源码快照")
+            pos = 0
+            for path, (oid, size) in batch:
+                end = proc.stdout.find(b"\n", pos)
+                if proc.stdout[pos:end] != f"{oid} blob {size}".encode():
+                    raise GitChangeError(f"Git 源码快照不一致：{path}")
+                data = proc.stdout[end + 1:end + 1 + size]
+                pos = end + 2 + size
+                if b"\x00" not in data:
+                    result[path] = data.decode("utf-8", errors="replace")
+        return result
+
+    def commit_id(self, ref: str) -> str:
+        return self._git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
 
     def _in_scope(self, path: str) -> bool:
         if not self.scope:
@@ -269,24 +285,32 @@ class GitChangeReader:
         base_ref = self.resolve_ref(base, role="基准")
         head_ref = head or self.current_head()
         self.resolve_ref(head_ref, role="当前")
-        merge_base = self._git("merge-base", base_ref, head_ref).strip()
-        commits = self._commits(base_ref, head_ref)
-        name_status = self._parse_name_status(
-            self._git("diff", "--name-status", "-M", f"{base_ref}...{head_ref}")
-        )
-        numstat = self._parse_numstat(
-            self._git("diff", "--numstat", "-M", f"{base_ref}...{head_ref}")
-        )
+        base_commit, head_commit = self.commit_id(base_ref), self.commit_id(head_ref)
+        merge_base = self._git("merge-base", base_commit, head_commit).strip()
+        commits = self._commits(base_commit, head_commit)
+        diff = ["-z", "-M", "--no-ext-diff", "--no-textconv", merge_base, head_commit, "--"]
+        name_status = self._parse_name_status(self._git("diff", "--name-status", *diff))
+        numstat = self._parse_numstat(self._git("diff", "--numstat", *diff))
+        tree = self.snapshot(head_commit) if name_status else {}
+        selected = {}
         changed_files: list[ChangedFile] = []
         total_bytes = 0
         ignored_generated_files = 0
         for status, path, old_path in name_status:
-            if not self._in_scope(path):
+            # A move crossing the requested subtree is a deletion or addition
+            # within the analysis boundary. Never read the other side outside it.
+            counts = numstat.get(path, (None, None))
+            if (status.startswith("R") and old_path and self._in_scope(old_path)
+                    and not self._in_scope(path)):
+                status, path, old_path, counts = "D", old_path, None, (None, None)
+            elif not self._in_scope(path):
                 continue
+            elif old_path and not self._in_scope(old_path):
+                status, old_path, counts = "A", None, (None, None)
             if self._is_generated_path(path):
                 ignored_generated_files += 1
                 continue
-            additions, deletions = numstat.get(path, (None, None))
+            additions, deletions = counts
             is_source = self._is_source_candidate(path, status)
             item = ChangedFile(
                 status=status,
@@ -297,24 +321,35 @@ class GitChangeReader:
                 is_source_candidate=is_source,
             )
             if not is_source:
-                item.skip_reason = "not_source_extension"
-            elif total_bytes >= self.max_total_bytes:
-                item.skip_reason = "total_size_limit"
+                item.skip_reason = "deleted" if status.startswith("D") else "not_source_extension"
+            elif path not in tree:
+                item.skip_reason = "not_regular_blob"
             else:
-                content, size, truncated, reason = self._read_file(path)
+                _, size = tree[path]
                 item.content_bytes = size
-                item.content_truncated = truncated
-                item.content = content
-                item.skip_reason = reason
-                if content is not None:
+                if size > self.max_file_bytes:
+                    item.content_truncated = True
+                    item.skip_reason = "file_size_limit"
+                elif total_bytes + size > self.max_total_bytes:
+                    item.skip_reason = "total_size_limit"
+                else:
+                    selected[path] = tree[path]
                     total_bytes += size
             changed_files.append(item)
+        sources = self.read_blobs(selected)
+        for item in changed_files:
+            if item.path in selected:
+                item.content = sources.get(item.path)
+                if item.content is None:
+                    item.skip_reason = "binary_file"
         return GitChangeSet(
             repository=str(self.repo),
             scope=self.scope,
             base_ref=base_ref,
             head_ref=head_ref,
             merge_base=merge_base,
+            base_commit=base_commit,
+            head_commit=head_commit,
             ignored_generated_files=ignored_generated_files,
             commits=commits,
             changed_files=changed_files,
@@ -322,6 +357,8 @@ class GitChangeReader:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    from .impact import add_impact_args
+
     parser = argparse.ArgumentParser(description="读取本地 Git 分支变更和源码")
     parser.add_argument("--repo", default=".", help="Git 仓库目录，默认当前目录")
     parser.add_argument("--base", help="基准分支或提交，默认依次尝试 master/main")
@@ -330,21 +367,30 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
     parser.add_argument("--output", help="额外写出完整 JSON 文件")
     parser.add_argument("--pretty", action="store_true", help="格式化输出 JSON")
+    parser.add_argument("--impact", action="store_true", help="分析页面、组件、调用关系和回归风险")
+    add_impact_args(parser)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .impact import read_with_impact
+
     args = _build_parser().parse_args(argv)
     try:
-        result = GitChangeReader(
+        reader = GitChangeReader(
             args.repo,
             max_file_bytes=args.max_file_bytes,
             max_total_bytes=args.max_total_bytes,
-        ).read(base=args.base, head=args.head)
+        )
+        if (args.impact or args.h5_repo or args.h5_head or args.impact_cache_dir
+                or args.impact_refresh or args.no_impact_cache):
+            result = read_with_impact(reader, args)
+        else:
+            result = reader.read(base=args.base, head=args.head).to_dict()
     except GitChangeError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 2
-    payload = {"ok": True, "data": result.to_dict()}
+    payload = {"ok": True, "data": result}
     text = json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None)
     print(text)
     if args.output:

@@ -20,6 +20,7 @@ from typing import Any, Sequence
 from .change_reader import GitChangeError, GitChangeReader
 from .context_builder import build_context
 from .history import DEFAULT_APP
+from .impact import add_impact_args, read_with_impact
 from .feishu_cli import FeishuCliError
 from .prd_reader import (
     DEFAULT_CACHE_DIR,
@@ -211,6 +212,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", required=True, help="Git 仓库目录")
     parser.add_argument("--base", help="基准分支，默认依次尝试 master、main")
     parser.add_argument("--head", help="开发分支，默认当前分支")
+    add_impact_args(parser)
     parser.add_argument("--space", default=DEFAULT_SPACE_NAME)
     parser.add_argument("--prd-limit", type=int, default=8)
     parser.add_argument("--prd-refresh", action="store_true")
@@ -289,7 +291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_documents=documents,
             space=args.space,
         )
-        git_data = GitChangeReader(args.repo).read(base=args.base, head=args.head).to_dict()
+        git_data = read_with_impact(GitChangeReader(args.repo), args)
         prd_data = {
             "space_id": None,
             "space_name": args.space,

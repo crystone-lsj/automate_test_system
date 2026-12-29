@@ -565,6 +565,7 @@ def _parser() -> argparse.ArgumentParser:
     migrate.add_argument("--dry-run", action="store_true")
     validate = sub.add_parser("validate", help="校验候选用例 JSON 或需求目录")
     validate.add_argument("--input", required=True)
+    validate.add_argument("--context", help="使用 prepare 或 context 结果额外检查候选套件的回归缺口")
     review = sub.add_parser("review", help="只记录当前版本的人工审核，保留候选")
     review.add_argument("--input", required=True)
     review.add_argument("--status", choices=sorted(ALLOWED_REVIEW_STATUSES), required=True)
@@ -588,7 +589,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             value, source, mode = _load_input(args.input)
             if args.command == "validate":
                 if mode == "suite":
-                    result = {"valid": True, "errors": [], **read_suite(args.input).summary()}
+                    suite = read_suite(args.input)
+                    result = {"valid": True, "errors": [], **suite.summary()}
+                    if args.context:
+                        from .regression import audit_suite
+                        result["regression"] = audit_suite(suite, _load_json(args.context))
+                elif args.context:
+                    raise CandidateCaseError("--context 需要需求目录或新版 candidate.json")
                 else:
                     errors = validate_draft(value, source)
                     result = {"valid": not errors, "errors": errors}

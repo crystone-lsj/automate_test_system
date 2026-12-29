@@ -51,7 +51,7 @@ def _read(path):
     return data if isinstance(data, dict) else {}
 
 
-def _sources(flows, candidates):
+def _sources(flows, candidates, gaps):
     catalog = CaseCatalog(flows)
     if flows.is_dir():
         for folder in [flows, *sorted(flows.iterdir())]:
@@ -64,6 +64,7 @@ def _sources(flows, candidates):
                     if path.resolve() == path:
                         yield "formal", str(folder.relative_to(flows)), path
             except _BAD_DATA:
+                gaps.add("invalid_formal_suite")
                 continue
     for path in sorted(candidates.glob("*/agent_cases/*/*.json")):
         suite = path.relative_to(candidates).parts[0]
@@ -71,13 +72,16 @@ def _sources(flows, candidates):
             yield "agent", suite, path
 
 
-def _catalog(flows, candidates, app):
+def _catalog(flows, candidates, app, gaps):
     # A promoted script and its exploration share one entry and one set of run IDs.
     entries = {}
-    for source, suite, path in _sources(flows, candidates):
+    for source, suite, path in _sources(flows, candidates, gaps):
         try:
             data = _read(path)
-            if data.get("app") != app or _flow_case_errors(data, "history"):
+            if not data.get("app") or _flow_case_errors(data, "history"):
+                gaps.add("invalid_" + source + "_case")
+                continue
+            if data.get("app") != app:
                 continue
             agent = source == "agent"
             if agent != (data.get("source") == "agent") or agent != ("agent_metadata" in data):
@@ -103,6 +107,7 @@ def _catalog(flows, candidates, app):
                 entry["agent"] = meta
             entry["sources"].append(origin)
         except _BAD_DATA:
+            gaps.add("invalid_" + source + "_case")
             continue
     return entries
 
@@ -133,7 +138,7 @@ def _covered(case, report, directory):
     return not required
 
 
-def _evidence(entries, reports, exclude_run):
+def _evidence(entries, reports, exclude_run, gaps):
     """Count completed independent attempts once. Recovery is separate evidence."""
     for path in sorted(reports.glob("run_*/run.json")):
         run_id = path.parent.name
@@ -142,6 +147,9 @@ def _evidence(entries, reports, exclude_run):
         try:
             run = _read(path)
             if run.get("run_id") != run_id or run.get("result") not in {"PASS", "FAIL", "BLOCKED", "UNKNOWN"}:
+                continue
+            if not run.get("suite") or not run.get("case_id"):
+                gaps.add("unversioned_report")
                 continue
             key = (run["suite"], run["case_id"], run.get("case_revision"))
             entry = entries.get(key)
@@ -167,7 +175,10 @@ def _evidence(entries, reports, exclude_run):
                   and (not replay or run.get("independent_replay") == "passed")
                   and _covered(entry["case"], run, path.parent)):
                 entry["runs"].append((run_id, "passed"))
+                if replay:
+                    entry["replayed"] = True
         except _BAD_DATA:
+            gaps.add("invalid_report")
             continue
 
 
@@ -185,7 +196,39 @@ def _stats(entry):
             "exploration_run_ids": sorted(entry["explorations"])[-2:]}
 
 
-def _steps(case):
+def load_history(*, app=DEFAULT_APP, flows=None, candidates=None, reports=None, exclude_run=""):
+    """One local scan shared by route ranking and per-risk analysis."""
+    gaps = set()
+    entries = {}
+    try:
+        flows = Path(flows or PROJECT / "学什么测试用例仓库/flows").resolve()
+        candidates = Path(candidates or flows.parent / "candidate_cases").resolve()
+        reports = Path(reports or PROJECT / "reports/orchestrator").resolve()
+        for name, root in (("formal", flows), ("agent", candidates), ("reports", reports)):
+            if not root.is_dir():
+                gaps.add(name + "_unavailable")
+        entries = _catalog(flows, candidates, app, gaps)
+        _evidence(entries, reports, exclude_run, gaps)
+    except _BAD_DATA:
+        gaps.add("history_read_error")
+    eligible = {}
+    for key, entry in entries.items():
+        stats = _stats(entry)
+        formal = any(o["source"] == "formal" for o in entry["sources"])
+        agent_eligible = bool(entry.get("replayed") or (entry["explorations"] and not stats["attempts"]
+                              and entry["agent"].get("replay_status") != "failed"))
+        if not formal and not agent_eligible:
+            continue
+        if not agent_eligible:
+            entry["sources"] = [s for s in entry["sources"] if s["source"] == "formal"]
+        entry["stats"] = stats
+        entry["status"] = ("independent_pass" if stats["passed"] else "needs_review" if stats["attempts"]
+                           else "exploration_pass" if agent_eligible else "formal_unverified")
+        eligible[key] = entry
+    return eligible, sorted(gaps)
+
+
+def _steps(case, *, limit=5):
     """Project only navigation and assertions. Never forward arbitrary tool arguments."""
     for index, step in enumerate(case.steps, 1):
         if step.tool not in {"tap", "scroll", "swipe", "back", "look"}:
@@ -223,7 +266,7 @@ def _steps(case):
                     item["find"] = checks[:5]
         checks = [_label(v) for v in step.expect_text]
         if any(checks):
-            item["expect_text"] = [v for v in checks if v][:5]
+            item["expect_text"] = [v for v in checks if v][:limit]
         yield item
 
 
@@ -244,12 +287,9 @@ def _rank(key, entry, query, focus, context, case_id, suite):
     same = identity == case_id
     if not (matched or targeted or same or len(shared) >= 2 or (suite and folder == suite and shared)):
         return None
-    stats = _stats(entry)
+    stats = entry["stats"]
     passed, attempts = stats["passed"], stats["attempts"]
-    meta = entry.get("agent", {})
     formal = any(o["source"] == "formal" for o in entry["sources"])
-    if not formal and not passed and (not entry["explorations"] or attempts or meta.get("replay_status") == "failed"):
-        return None
     # Laplace smoothing prevents a single success from receiving a perfect score.
     reliability = (passed + 1) / (attempts + 2)
     score = (min(len(matched), 12) * 2 + min(len(targeted), 6) * 6 + min(len(shared), 6)
@@ -265,9 +305,7 @@ def _rank(key, entry, query, focus, context, case_id, suite):
     window = steps[start:start+10]
     return {"id": identity, "title": title, "suite": folder, "app": case.app,
             "case_revision": revision, "sources": entry["sources"], "score": round(score, 3),
-            "stats": stats, "status": ("independent_pass" if passed else "needs_review" if attempts
-                                        else "exploration_pass" if entry["explorations"]
-                                        else "formal_unverified"),
+            "stats": stats, "status": entry["status"],
             "final_expect_text": final,
             "route": targets[:18], "step_range": [window[0]["index"], window[-1]["index"]],
             "steps": window, "matched_terms": sorted(targeted or matched or shared)[:10]}
@@ -310,13 +348,15 @@ def _common(matches, entries):
 def search_history(query, *, app=DEFAULT_APP, flows=None, candidates=None, reports=None,
                    focus="", context="", case_id="", suite="", exclude_revision="", exclude_run="", limit=5):
     """Rebuild a small local index per query. Missing history must not block a run."""
+    entries, _ = load_history(app=app, flows=flows, candidates=candidates, reports=reports,
+                              exclude_run=exclude_run)
+    return rank_history(entries, query, focus=focus, context=context, case_id=case_id, suite=suite,
+                        exclude_revision=exclude_revision, limit=limit)
+
+
+def rank_history(entries, query, *, focus="", context="", case_id="", suite="", exclude_revision="", limit=5):
     empty = {"matches": [], "common_behaviors": []}
     try:
-        flows = Path(flows or PROJECT / "学什么测试用例仓库/flows").resolve()
-        candidates = Path(candidates or flows.parent / "candidate_cases").resolve()
-        reports = Path(reports or PROJECT / "reports/orchestrator").resolve()
-        entries = _catalog(flows, candidates, app)
-        _evidence(entries, reports, exclude_run)
         matches = []
         current = None
         words, priority, extra = _terms(query), _terms(focus), _terms(context[:16000])
