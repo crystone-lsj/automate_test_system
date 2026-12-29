@@ -4,18 +4,20 @@ import hashlib
 import json
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig
+from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig, TapwrightError
 
 from .handoff import sanitize
 from .goal_evidence import case_goals, evaluate, incomplete
 from .agent_trace import as_actions, collect
 from .events import EventLog
+from .exploration_builder import UnconfirmedAction, interrupted_search
 from .ocr import VisualReader
-from .observation import missing_text, poll_look, response_text as _text, target_arguments, transition_needed
+from .observation import missing_text, poll_look, response_text as _text, transition_needed
 from .model import RunState, TestCase, utc_now
 
 
@@ -48,6 +50,51 @@ def _safe_json(path: Path) -> dict[str, Any] | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _bind_list_entry(case, handoff, actions, host):
+    """Keep raw gestures, but bind the Agent's first list tap to the verified destination."""
+    split = next((i for i, s in enumerate(case.steps) if s.id == handoff.get("current_step")), None)
+    if split is None or handoff.get("action_receipt"):
+        return
+    previous = None
+    for i, action in enumerate(actions):
+        if action.get("status") != "completed":
+            continue
+        if action["tool"] == "look":
+            previous = action
+            continue
+        if action["tool"] in {"scroll", "swipe"}:
+            previous = None
+            continue
+        if action["tool"] in {"wait", "wait_for"}:
+            continue
+        if action["tool"] != "tap":
+            return
+        after = host or ""
+        for following in actions[i+1:]:
+            if following.get("status") != "completed":
+                continue
+            if following["tool"] == "look":
+                after = following["response_text"]
+                break
+            if following["tool"] not in {"wait", "wait_for"}:
+                after = ""
+                break
+        frames = [(None, previous["response_text"] if previous else ""), (action, after)]
+        try:
+            match = interrupted_search(case.steps, split, frames)
+        except UnconfirmedAction:
+            action["replayable"] = False
+            return
+        if match:
+            visit = case.steps[match[0] - 1]
+            action.update(arguments=sanitize(visit.args), expect_text=list(visit.expect_text),
+                          expect_change=True, list_entry=True, match_mode=visit.match_mode, timeout=visit.timeout)
+            if previous:
+                previous["arguments"] = {k: v for k, v in previous["arguments"].items() if k != "ocr"}
+                previous["expect_text"] = list(case.steps[match[0] - 2].expect_text)
+        return
 
 
 class PathStore:
@@ -118,6 +165,7 @@ class PathStore:
         handoff = _safe_json(run_dir / "handoff.json") or {}
         actions, snapshots = self._collect_script_trace(run_dir, case, run_state)
         agent_actions, agent_snapshots = self._collect_agent_trace(run_dir, agent_result or {})
+        _bind_list_entry(case, handoff, agent_actions, (run_state.get("host_assertion") or {}).get("observed_text", ""))
         actions.extend(agent_actions)
         snapshots.extend(agent_snapshots)
         layout = next((item.get("device_layout") for item in snapshots if item.get("device_layout")), None)
@@ -185,7 +233,7 @@ class PathStore:
                     searches[event["step_id"]] = []
                 elif event.get("event") == "search_scroll":
                     searches.setdefault(event["step_id"], []).append(event)
-        for step in case.steps:
+        for index, step in enumerate(case.steps):
             for gesture in searches.get(step.id, []):
                 actions.append({"source": "runner", "tool": gesture["tool"], "arguments": gesture["arguments"],
                                 "step_id": gesture["gesture_id"], "replayable": True,
@@ -202,15 +250,16 @@ class PathStore:
             response = _safe_json(response_file) or {}
             response_text = _text(response)
             arguments = receipts.get(step.id, sanitize({"tool": step.tool, "args": step.args})["args"])
-            if step.tool == "tap" and isinstance(arguments.get("target"), dict) and "ref" in arguments["target"]:
-                # A screen reference expires on the next look. Re-resolve the
-                # original business locator on replay, even if OCR succeeded.
+            if step.tool == "tap" and isinstance(step.args.get("target"), dict) and (
+                    "text" in step.args["target"] or "label" in step.args["target"]):
+                # Neither an OCR reference nor a live bounding box survives replay.
                 arguments = sanitize({"tool": step.tool, "args": step.args})["args"]
             actions.append({
                 "source": "runner",
                 "tool": "look" if step.id in searches else step.tool,
                 "arguments": {} if step.id in searches and step.tool != "look" else arguments,
                 "screen_size": step.screen_size,
+                "list_entry": case.is_list_entry(index),
                 "match_mode": step.match_mode, "expect_change": step.expect_change, "timeout": step.timeout,
                 "step_id": step.id,
                 "replayable": step.tool != "type_text",
@@ -277,6 +326,12 @@ class PathStore:
                     raise AssertionError(_text(page)[:250] or "replay look failed")
                 return page
 
+            def tap(args):
+                result = client.call("tap", args)
+                if result.get("isError") or result.get("is_error") or _text(result).startswith("Error "):
+                    raise TapwrightError(_text(result)[:500] or "replay tap failed")
+                return result
+
             for index, action in enumerate(item for item in artifact.get("actions", []) if item.get("replayable", True)):
                 tool = str(action.get("tool", ""))
                 original = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
@@ -295,8 +350,13 @@ class PathStore:
                     name = (target.get("text") or target.get("label")) if isinstance(target, dict) else None
                     if name and missing_text(last_look, [name], mode):
                         last_look = _text(visual.read(look, {}, [name], mode))
-                    arguments = target_arguments(arguments, last_look, mode)
-                response = visual.read(look, arguments, required, mode) if tool == "look" else client.call(tool, arguments)
+                    navigation = (action.get("list_entry") and action.get("expect_change")
+                                  and name in required and missing_text(last_look, required, mode))
+                    response, arguments, last_look = visual.tap(
+                        look, tap, arguments, last_look, mode, navigation=bool(navigation),
+                        deadline=time.monotonic() + (action.get("timeout") or 3))
+                else:
+                    response = visual.read(look, arguments, required, mode) if tool == "look" else client.call(tool, arguments)
                 if response.get("isError") or _text(response).startswith("Error "):
                     raise AssertionError(f"replay action {index} {tool} failed: {_text(response)[:250]}")
                 (replay_dir / f"{index:03d}-{tool}.response.json").write_text(json.dumps(response, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

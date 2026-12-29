@@ -64,7 +64,7 @@ class CodexCliAgentDriver:
 
 先查看 history.common_behaviors 和 history.matches，结合当前页面选择可用步骤。如有 history.current_version，可查看当前脚本的过往表现。历史记录仅供参考，不照搬历史数据和坐标。采纳时在 evidence 说明来源和调整。
 可只读检索 handoff 指定的 iOS、H5 源码和历史用例。脚本是参考，按实际业务目标自主修正错误步骤。使用带截图的 look 保存关键页面。设备操作只使用官方 `tapwright` MCP，工具名通常以 `mcp__tapwright__` 开头。禁止调用其他设备工具、`test_orchestrator` 或 shell 操作设备。
-结合 goal_results 自主决定顺序，在 evidence 中分目标写明观察依据、脚本偏差和修复建议。按 Session 中的恢复提示处理异常，恢复后根据最新观察继续。每次动作后重新 look。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。
+结合 goal_results 自主决定顺序，在 evidence 中分目标写明观察依据、脚本偏差和修复建议。按 Session 中的恢复提示处理异常，恢复后根据最新观察继续。每次动作后重新 look，默认显式传 screenshot=true, ocr=false，必要时自主启用 OCR。不能把 action delivered、Toast 或单次点击响应当作业务成功，必须确认后置业务状态。
 
 接管上下文：
 请读取完整接管文件 {run_dir / "handoff.json"}。其中包含完整测试 JSON、源码路径、已完成步骤、目标及相关历史用例。\n{json.dumps({key: handoff.get(key) for key in ("title", "current_step", "reason", "next_goal", "completed_steps", "source_paths")}, ensure_ascii=False)}

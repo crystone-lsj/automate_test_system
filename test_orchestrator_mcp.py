@@ -109,7 +109,7 @@ TOOLS = [
     },
     {
         "name": "agent_call",
-        "description": "交互接管时通过当前租约调用官方 Tapwright，逐条记录参数、结果和截图。每次仅转发一次。",
+        "description": "交互接管时通过当前租约调用官方 Tapwright，逐条记录参数、结果和截图。look 默认 screenshot=true、ocr=false，可显式启用 OCR。每次仅转发一次。",
         "inputSchema": {"type": "object", "properties": {
             "run_id": {"type": "string", "minLength": 1}, "lease_id": {"type": "string", "minLength": 1},
             "tool": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}, "arguments": {"type": "object"}},

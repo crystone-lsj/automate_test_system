@@ -58,7 +58,7 @@ class RuntimeHandoffTests(unittest.TestCase):
                 raise TapwrightError("Error unsupported: OCR isn't installed")
             if self.agent.run.called:
                 return FINAL
-            if "ocr" not in args:
+            if not any(c.args[1].get("ocr") for c in self.phone.call.call_args_list):
                 return {"text": 'e1 header "全部课程"\ne2 text "其他课程"'}
             text = "全部课程"
             if found and args.get("ocr") is False:
@@ -181,10 +181,14 @@ class RuntimeHandoffTests(unittest.TestCase):
         self.phone.stop.assert_not_called()
         taken = self.service.takeover_run(run_id)
         self.assertIn("未知异常", taken["agent_session"]["prompt"])
+        self.assertIn("screenshot=true, ocr=false", taken["agent_session"]["prompt"])
+        self.assertEqual(self.phone.call.call_args.args, ("look", {"screenshot": True, "ocr": False}))
         lease = taken["agent_session"]["lease_id"]
         with self.assertRaises(TapwrightError):
             self.service.agent_call(run_id, lease, "look", {})
-        observed = self.service.agent_call(run_id, lease, "look", {"ocr": False})
+        self.assertEqual(self.phone.call.call_args.args, ("look", {"screenshot": True, "ocr": False}))
+        observed = self.service.agent_call(run_id, lease, "look", {"ocr": True})
+        self.assertEqual(self.phone.call.call_args.args, ("look", {"screenshot": True, "ocr": True}))
         self.assertEqual(observed["text"], "已完成")
         result = self.service.submit_agent_result(run_id, SUCCESS, lease)
         self.assertEqual(result["result"], "PASS")

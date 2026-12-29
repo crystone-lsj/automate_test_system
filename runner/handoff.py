@@ -17,7 +17,9 @@ from .model import CaseStep, TestCase, utc_now
 _SENSITIVE = re.compile(r"password|^pass$|token|secret|authorization|cookie|api[_-]?key|credential|account", re.I)
 
 RECOVERY_GUIDANCE = (
-    "先用普通 look 观察当前页面。OCR 不可用时省略 ocr 或设为 false，结合原生元素和截图定位。"
+    "默认使用 look(screenshot=true, ocr=false)，结合原生元素和最新截图观察。"
+    "元素树为空时也可根据截图判断，按屏幕点坐标操作。文字难辨时可自主使用 ocr=true 辅助。"
+    "临时引用失效时重新观察定位，不复用历史坐标。"
     "工具参数错误时按官方工具定义和最新页面自行修正。设备连接异常时先诊断，短暂等待后用只读 look 有限重试，"
     "恢复后重新确认页面。启动中断时先确认目标 App 和初始页面。未知异常结合中断原因、历史步骤和现场自行选择路径。"
     "提交、拍照、上传等动作可能已生效时，先查证结果，避免重复执行。"

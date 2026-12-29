@@ -143,7 +143,7 @@ class AutomaticOcrTests(OfflineTests):
         look = Mock(return_value={"text": HEADER})
         self.reader.read(look, {"ocr": False}, [TARGET])
         self.reader.read(look, {}, ["全部课程"])
-        self.assertEqual([c.args[0] for c in look.call_args_list], [{"ocr": False}, {}])
+        self.assertEqual([c.args[0] for c in look.call_args_list], [{"ocr": False}] * 2)
 
     def test_business_content_is_not_an_engine_error(self):
         page = {"text": 'e1 header "OCR error"'}
@@ -243,3 +243,98 @@ class AutomaticOcrTests(OfflineTests):
         self.assertEqual(result["result"], "PASS", result["error"])
         self.assertEqual(fresh.swipes, 1)
         self.assertEqual(fresh.clicked, {"target": {"ref": "o8"}})
+
+
+class VisualTapTests(OfflineTests):
+    @staticmethod
+    def page(ref="o10", y=408):
+        return EMPTY + f'\nApp: demo\n{ref} "{TARGET}" @100,{y} 190x16'
+
+    def setUp(self):
+        super().setUp()
+        self.reader = VisualReader(self.root, RunState("run", "id", "title", current_step="tap"), Mock())
+        self.tap = Mock(return_value={"text": "Tapped"})
+        self.args = {"target": {"text": TARGET}}
+
+    def resolve(self, frames, navigation=True):
+        return self.reader.tap(Mock(side_effect=[{"text": f} for f in frames]), self.tap, self.args,
+                               self.page(), "normalized", navigation=navigation, deadline=float("inf"))
+
+    def test_live_region_uses_latest_bounds_and_not_transient_ref(self):
+        _, args, _ = self.resolve([EMPTY, self.page("o7", 410)])
+        self.assertEqual(args, {"target": {"x": 195, "y": 418}})
+        self.tap.assert_called_once_with(args)
+        self.assertEqual(self.args["target"], {"text": TARGET})
+
+    def test_search_and_following_look_supply_two_independent_frames(self):
+        look = Mock(side_effect=AssertionError("unexpected extra OCR"))
+        self.reader.tap(look, self.tap, self.args, self.page("o7", 420), "normalized",
+                        previous=self.page("o10", 419), navigation=True, deadline=float("inf"))
+        self.tap.assert_called_once_with({"target": {"x": 195, "y": 428}})
+        look.assert_not_called()
+
+    def test_ambiguous_moved_or_missing_target_cannot_trigger_a_point(self):
+        for screen in (self.page(y=490), self.page() + f'\no2 "{TARGET}" @100,500 190x16',
+                       self.page().replace("App: demo", "App: another"),
+                       self.page().replace(TARGET, "别的课程"), self.page() + '\ne3 alert "确认"'):
+            with self.subTest(screen=screen), self.assertRaises(AssertionError):
+                self.resolve([EMPTY, screen] * 3)
+        self.tap.assert_not_called()
+
+    def test_refresh_can_restore_a_native_target(self):
+        native = self.page("e1 text")
+        _, args, _ = self.resolve([native])
+        self.assertEqual(args, self.args)
+        self.tap.assert_called_once_with(self.args)
+
+    def test_only_confirmed_untouched_stale_ocr_can_retry(self):
+        def stale(ref):
+            return TapwrightError(f"official Tapwright call 'tap' failed: Error stale: {ref} moved; nothing was touched. Look again.")
+        self.tap.side_effect = [stale("o10"), {"text": "Tapped"}]
+        self.resolve([EMPTY, self.page("o8", 510)], navigation=False)
+        self.assertEqual([c.args[0]["target"] for c in self.tap.call_args_list],
+                         [{"ref": "o10"}, {"ref": "o8"}])
+        self.tap.reset_mock()
+        self.tap.side_effect = stale("o10")
+        with self.assertRaises(TapwrightError):
+            self.resolve([EMPTY, self.page()] * 4, navigation=False)
+        self.assertEqual(self.tap.call_count, 3)
+        for exc in (stale("o4"), TapwrightError("Error stale: o10 uncertain"), TapwrightError("timeout")):
+            self.tap.reset_mock()
+            self.tap.side_effect = exc
+            with self.assertRaises(TapwrightError):
+                self.resolve([], navigation=False)
+            self.tap.assert_called_once()
+
+    def test_runner_and_path_replay_locate_a_different_row_each_time(self):
+        detail = f'Screen 414x896 pt @2x\nApp: demo\ne1 header "{TARGET}"\ne2 text "课程详情"'
+        case = TestCase.from_mapping(dict(id="entry", title="课程", app="demo", steps=[
+            dict(id="find", tool="scroll", args={"direction": "down"}, max_scrolls=2),
+            dict(id="check", tool="look", expect_text=[TARGET]),
+            dict(id="open", tool="tap", args=self.args, expect_change=True, expect_text=[TARGET, "课程详情"]),
+        ], final_expect_text=["课程详情"]))
+        taps = []
+        def phone(y):
+            client = Mock()
+            def call(tool, args):
+                if tool == "tap":
+                    taps.append(args["target"])
+                    client.entered = True
+                    return {"text": "Tapped"}
+                if client.entered:
+                    return {"text": detail}
+                if not args.get("ocr"):
+                    return {"text": EMPTY}
+                return {"text": self.page(y=y)}
+            client.entered = False
+            client.call.side_effect = call
+            return client
+        run = TestRun(case, self.root, self.root, phone(408))
+        with patch.object(run, "_pause"):
+            self.assertEqual(run.run(manage_daemon=False).result, "PASS", run.state.error)
+        store = PathStore(self.root)
+        path = store.save_candidate(run_dir=run.run_dir, case=case, run_state=run.state.as_dict())
+        self.assertEqual(path["actions"][-1]["arguments"], self.args)
+        replay = store.replay(path["path_id"], project_root=self.root, client_factory=lambda _: phone(510))
+        self.assertEqual(replay["result"], "PASS", replay["error"])
+        self.assertEqual(taps, [{"x": 195, "y": 416}, {"x": 195, "y": 518}])

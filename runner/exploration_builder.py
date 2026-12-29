@@ -9,11 +9,19 @@ from knowledge.candidate_cases import _formal_case, content_digest
 from .handoff import sanitize
 from .goal_evidence import finish_expectation
 from .model import TestCase
-from .observation import changed, elements, entry_only, labels, loading, missing_text, normalize
+from .observation import changed, elements, entry_only, labels, loading, missing_text, normalize, same_viewport
 
 _LOGIN = re.compile(r"验证码登录|密码登录|请输入验证码|登录即表示")
 _GESTURES = {"scroll", "swipe"}
 _SUPPORTED = {"look", "tap", "back", "open_app", "open_url", "wait", "wait_for", *_GESTURES}
+
+
+class UnconfirmedAction(ValueError):
+    """The trace is useful for review but the action must not be replayed."""
+
+    def __init__(self, reason, row):
+        super().__init__(reason)
+        self.sequence = row.get("sequence")
 
 
 def fingerprint(data: dict) -> str:
@@ -105,7 +113,7 @@ def _frames(rows, host):
         if row["status"] != "completed":
             if row["tool"] in {"tap", "type_text"} and not re.search(
                     "not_found|not_actionable|ambiguous|stale", row["text"]):
-                raise ValueError("写入结果未知，无法安全生成可执行路径")
+                raise UnconfirmedAction("写入结果未知，无法安全生成可执行路径", row)
             continue
         if row["tool"] not in _SUPPORTED:
             raise ValueError(f"需要人工整理的操作 {row['tool']}")
@@ -119,6 +127,115 @@ def _frames(rows, host):
     return [(action, text) for i, (action, text) in enumerate(frames)
             if not (action and action["tool"] == "back" and i and text and frames[i - 1][1]
                     and not changed(frames[i - 1][1], text, ()))]
+
+
+def _buttons(page):
+    return [m[1] for row in elements(page) if (m := re.match(r'^button "([^"]{1,48})"', row))]
+
+
+def _dialog_checks(before, after, following):
+    """A choice sheet can keep the triggering button in the accessibility tree."""
+    if not following or following[0]["tool"] != "tap" or not following[1]:
+        return []
+    action, dismissed = following
+    choice = target_name(action["arguments"])
+    if not choice or loading(dismissed):
+        return []
+    buttons = _buttons(after)
+    new = [v for v in dict.fromkeys(buttons)
+           if missing_text(before, [v]) and missing_text(dismissed, [v])]
+    if len(new) >= 2 and choice in new and buttons.count(choice) == 1:
+        return new
+    return []
+
+
+_SELECTION = re.compile(r'^button "(?:已选择|未选择|未选中|选择)" @(\d+),(\d+) (\d+)x(\d+)')
+
+
+def _selection_bounds(page, action):
+    if action["tool"] != "tap":
+        return None
+    target = action["arguments"].get("target")
+    if (not isinstance(target, dict) or set(target) != {"x", "y"}
+            or not all(isinstance(v, (int, float)) for v in target.values())):
+        return None
+    x, y = target["x"], target["y"]
+    hits = []
+    for row in elements(page):
+        match = _SELECTION.match(row)
+        if match:
+            left, top, width, height = map(int, match.groups())
+            if left <= x < left + width and top <= y < top + height:
+                hits.append(f"{left},{top} {width}x{height}")
+    return hits[0] if len(hits) == 1 else None
+
+
+def _selection_advanced(before, after, bounds):
+    """Require a new numbered badge and a matching increment on the toolbar."""
+    badge = next((m[1] for row in elements(after)
+                  if (m := re.fullmatch(r'button "([1-9]\d*)" @' + re.escape(bounds), row))), None)
+    if not badge:
+        return False
+    previous = {normalize(v) for v in _buttons(before)}
+    for label in _buttons(after):
+        total = re.fullmatch(r'(.+)\((\d+)\)', normalize(label))
+        if total and total[2] == badge and f"{total[1]}({int(badge) - 1})" in previous:
+            return True
+    return False
+
+
+def _retried_selection(frames, index):
+    """Skip a missed checkbox only when a later tap demonstrably selects that cell."""
+    before = frames[index - 1][1]
+    action, after = frames[index]
+    if ("No visible change." not in action.get("text", "") or not before or not after
+            or not same_viewport(before, after) or before.splitlines()[0] != after.splitlines()[0]):
+        return False
+    bounds = _selection_bounds(before, action)
+    size = re.match(r"Screen \d+x\d+ pt", before)
+    if not bounds or not size:
+        return False
+    for other, page in frames[index + 1:]:
+        cell = _selection_bounds(after, other)
+        if not cell or not page.startswith(size[0]) or _selection_bounds(after, action) != bounds:
+            return False
+        if same_viewport(after, page) and "No visible change." in other.get("text", ""):
+            continue
+        if not _selection_advanced(after, page, cell):
+            return False
+        if cell == bounds:
+            return True
+        after = page
+    return False
+
+
+def interrupted_search(steps, split, frames):
+    """Bind a visual list tap to its verified destination, never to an old point."""
+    for start in range(max(0, split - 2), min(split + 1, len(steps) - 2)):
+        gesture, check, visit = steps[start:start + 3]
+        name = target_name(visit.args)
+        if (gesture.tool not in _GESTURES or check.tool != "look" or visit.tool != "tap"
+                or not name or name not in check.expect_text):
+            continue
+        # The Agent may have needed more scrolls after takeover. Replay the
+        # bounded search once, not a fixed number of swipes plus a screen point.
+        i = 1
+        while i < len(frames) and frames[i][0]["tool"] in _GESTURES:
+            i += 1
+        if i == len(frames):
+            return None
+        action, page = frames[i]
+        target = action["arguments"].get("target")
+        if action["tool"] != "tap" or not isinstance(target, dict) or not {"x", "y"} <= target.keys():
+            return None
+        if (not _search_plan(steps, name) or name not in visit.expect_text or len(visit.expect_text) < 2
+                or (frames[i-1][1] and not missing_text(frames[i-1][1], visit.expect_text, visit.match_mode))
+                or missing_text(page, visit.expect_text, visit.match_mode)
+                or not any(row.startswith('header "') and normalize(row.split('"')[1]) == normalize(name)
+                           for row in elements(page))):
+            raise UnconfirmedAction(f"列表坐标点击缺少跳转证据 {visit.id}", action)
+        return start + 3, i
+    return None
 
 
 def _button_checks(checks, page):
@@ -171,6 +288,20 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
 
     remaining = case.steps[split:]
     frames = _frames(_after_login(rows, prefix), host)
+    frames = [frame for i, frame in enumerate(frames)
+              if not (i and frame[0]["tool"] == "tap" and _retried_selection(frames, i))]
+    # A list position from the interrupted search is not reproducible after
+    # relaunch. Keep the bounded search and the verified text destination.
+    search = None if handoff.get("action_receipt") else interrupted_search(case.steps, split, frames)
+    if search:
+        end, index = search
+        steps.extend(deepcopy(original["steps"][split:end]))
+        steps[-1]["expect_change"] = True
+        action, destination = frames[index]
+        steps[-1]["evidence"] = {"strategy": "visual_list_entry",
+                                 "trace_sequence": action.get("sequence"), "extra_gestures": index - 1}
+        remaining = case.steps[end:]
+        frames = [(None, destination), *frames[index + 1:]]
     seen = set()
     screen = ""
     cursor = 0
@@ -189,7 +320,7 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
         if not action and not after:
             after = (handoff.get("last_response") or {}).get("text", "")
         if not after and action:
-            raise ValueError("缺少连续操作间的观察，无法核对跳转")
+            raise UnconfirmedAction("缺少连续操作间的观察，无法核对跳转", action)
         next_action = frames[index + 1][0] if index + 1 < len(frames) else None
         checks = []
         if action:
@@ -202,17 +333,28 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
                 args = _stable_target(args, screen, remaining)
                 if "x" in args["target"]:
                     size = re.search(r"Screen (\d+x\d+) pt", screen)
-                    if not size or not changed(screen, after, ()):
-                        raise ValueError("坐标操作缺少屏幕尺寸或跳转证据")
+                    if not size:
+                        raise UnconfirmedAction("坐标操作缺少屏幕尺寸", action)
+                    if not changed(screen, after, ()):
+                        raise UnconfirmedAction("坐标点击后没有可验证的状态变化，无法确认操作结果", action)
                     extra.update(screen_size=size[1], expect_change=True, note="按探索截图定位，仅适用于相同屏幕尺寸")
             name = target_name(args)
+            # The grid can move. Bind the recorded point to a unique newly
+            # observed postcondition, never to a guessed row or column.
+            coordinate_match = None
+            if tool == "tap" and "x" in args["target"]:
+                matches = [s for s in remaining[cursor:] if s.tool == "tap" and "x" in s.args.get("target", {})
+                           and s.expect_text and missing_text(screen, s.expect_text, s.match_mode)
+                           and not missing_text(after, s.expect_text, s.match_mode)]
+                if len(matches) == 1:
+                    coordinate_match = matches[0]
             for pos, step in enumerate(remaining[cursor:], cursor):
                 matches = step.tool == tool and tool not in _GESTURES
                 if tool == "tap":
                     matches = (matches and name and target_name(step.args)
                                and normalize(target_name(step.args)) in normalize(name))
-                    if "x" in args["target"] and step.tool == "back":
-                        matches = True
+                    if "x" in args["target"]:
+                        matches = step is coordinate_match if coordinate_match else step.tool == "back"
                 if matches:
                     cursor = pos + 1
                     if step.expect_text and not missing_text(after, step.expect_text, step.match_mode):
@@ -235,7 +377,11 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
                     if header and header[1] not in screen and len(set(checks)) <= 1:
                         checks.append(header[1])
                 if name and name in case.final_expect_text and not changed(screen, after, [name]):
-                    raise ValueError("同名点击未证明页面跳转")
+                    dialog = _dialog_checks(screen, after, frames[index + 1] if next_action else None)
+                    if not dialog:
+                        raise UnconfirmedAction("同名点击未证明页面跳转", action)
+                    checks.extend(dialog)
+                    extra["expect_change"] = True
             add(tool, args, _button_checks(checks, after), **extra)
         screen = after
         page_checks = list(checks)
@@ -243,7 +389,7 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
         # Keep supported assertions from the interrupted step and following
         # observations, including group headings found after a scroll.
         for step in remaining[cursor:]:
-            if next_action and next_action["tool"] in _GESTURES:
+            if next_action and next_action["tool"] in _GESTURES and step.tool != "look":
                 break
             if step.tool not in {"look", "scroll", "swipe", "wait", "wait_for"}:
                 break
@@ -275,6 +421,11 @@ def build_exploration(case: TestCase, handoff: dict, rows: list[dict], host: str
         if not next_action:
             checks.extend(final)
         if after and (checks or next_action):
+            # A look with assertions changes the preceding gesture into a
+            # conditional search. Explicit edge positioning must always run.
+            if (checks and action and action["tool"] in _GESTURES
+                    and action["arguments"].get("to") in {"start", "end"}):
+                add("look")
             add("look", expect=_button_checks(checks, after), **look_options)
     if not steps or steps[0]["tool"] not in {"open_app", "open_url"}:
         raise ValueError("未找到独立启动步骤")

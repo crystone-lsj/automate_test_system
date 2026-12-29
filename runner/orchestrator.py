@@ -22,7 +22,7 @@ from knowledge.candidate_cases import goal_errors, step_option_errors
 from .goal_evidence import evaluate, finish_expectation, incomplete, trace_observations
 from .cases import CaseCatalog
 from .agent_cases import AgentCases
-from .exploration_builder import build_exploration
+from .exploration_builder import UnconfirmedAction, build_exploration
 from .agent_trace import TRACE, collect, record
 from .handoff import sanitize
 from .observation import ENTRY_ONLY, missing_text, poll_look, response_text
@@ -94,6 +94,23 @@ class OrchestratorService:
             data = build_exploration(case, handoff, rows, host["observed_text"])
             self._require_valid(TestCase.from_mapping(data))
             result = self.explorations.save(state["suite"], data, state, run_dir, rebuild=rebuild)
+        except UnconfirmedAction as exc:
+            # Keep the trace order for manual review. Never write a runnable
+            # case, input values, page contents or credentials into this file.
+            result = {"saved": False, "reason": str(exc), "sequence": exc.sequence}
+            draft = {"run_id": run_dir.name, "review_status": "pending", "replayable": False,
+                     "trace": TRACE, "unconfirmed_sequence": exc.sequence, "reason": str(exc),
+                     "actions": [{"sequence": row.get("sequence"), "tool": row["tool"],
+                                  "status": row["status"]} for row in rows]}
+            try:
+                path = run_dir / "agent-review-draft.json"
+                with tempfile.TemporaryDirectory(dir=run_dir) as tmp:
+                    staged = Path(tmp) / path.name
+                    staged.write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    staged.replace(path)
+                result["review_draft"] = str(path)
+            except OSError as error:
+                result["review_draft_error"] = str(error)
         except Exception as exc:
             # A capture issue must never replace a business result or keep a lease.
             result = {"saved": False, "reason": str(exc)}
@@ -679,9 +696,7 @@ class OrchestratorService:
     @staticmethod
     def _capture_boundary(test_run: TestRun, source: str, args=None) -> dict:
         if args is None:
-            args = {"screenshot": True}
-            if test_run.visual.disabled:
-                args["ocr"] = False
+            args = {"screenshot": True, "ocr": False}
         try:
             response = test_run.client.call("look", args)
             if not isinstance(response, dict):
@@ -714,6 +729,7 @@ class OrchestratorService:
             args = dict(arguments)
             if tool == "look":
                 args.setdefault("screenshot", True)
+                args.setdefault("ocr", False)
             try:
                 observed = run.client.call(tool, args)
             except Exception as exc:
@@ -746,9 +762,11 @@ class OrchestratorService:
                 expected = test_run.case.final_expect_text
 
                 def read_host():
+                    if agent.outcome != "PASS":
+                        return self._capture_boundary(test_run, "host")
                     response = test_run.visual.read(
                         lambda args: self._capture_boundary(test_run, "host", args),
-                        {"screenshot": True}, expected if agent.outcome == "PASS" else ())
+                        {"screenshot": True}, expected)
                     if not response:
                         raise TapwrightError("宿主观察失败")
                     return response

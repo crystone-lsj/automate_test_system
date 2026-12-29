@@ -222,6 +222,21 @@ def entry_only(text: str, steps, expected) -> bool:
     return False
 
 
+def ocr_region(screen: str, ref: str, name: str, mode: str):
+    """A complete, unmerged label in screen points. Resolve uniqueness before calling."""
+    size = re.search(r"^Screen (\d+)x(\d+) pt", screen, re.M)
+    row = re.search(r"^" + re.escape(ref) + r'[ \t]+(?:text )?"([^"\n]+)" @(-?\d+),(-?\d+) (\d+)x(\d+)', screen, re.M)
+    if not size or not row or loading(screen) or re.search(r"^(?:Alert:|e\d+ (?:alert|sheet)\b)", screen, re.M):
+        return None
+    matches = row[1] == name if mode == "exact" else normalize(row[1]) == normalize(name)
+    if not matches:
+        return None
+    x, y, w, h = map(int, row.groups()[1:])
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > int(size[1]) or y + h > int(size[2]):
+        return None
+    return x, y, w, h
+
+
 def target_arguments(args: dict, before: str, mode: str) -> dict:
     """Resolve a simple text locator against the current visible labels."""
     target = args.get("target")

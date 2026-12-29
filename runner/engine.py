@@ -13,7 +13,7 @@ from device.tapwright_mcp import OfficialTapwrightClient, TapwrightConfig, Tapwr
 
 from .agent_trace import save_image
 from .observation import (elements, loading, missing_text, poll_look, response_text,
-                          same_viewport, target_arguments, transition_needed)
+                          same_viewport, transition_needed)
 from .events import EventLog
 from .ocr import VisualReader, needs_ocr
 from .goal_evidence import case_goals, evaluate, incomplete
@@ -51,6 +51,7 @@ class _SearchProgress:
     frames: int = 0
     visible_at: str | None = None
     deadline: float | None = None
+    settled_text: str = ""
 
     def stop_reason(self, limit: int, deadline: float) -> str | None:
         if self.stalled >= _STALL_LIMIT:
@@ -401,6 +402,9 @@ class TestRun:
         if partial:
             # The older group assertion and the declared search use different targets.
             progress.visible_at = None
+        # A paired look normally supplies a second, independent frame. If it
+        # resumed the search after a rebound, do not count its own result twice.
+        progress.settled_text = response_text(observed) if step_id == step.id and not partial else ""
         return observed
 
     def _call_step_until_ready(self, step: CaseStep, index: int) -> dict:
@@ -458,8 +462,14 @@ class TestRun:
                     if reason:
                         raise AssertionError(f"step {step.id} target not ready: {reason}")
                     before = response_text(ready)
-                args = target_arguments(args, before, step.match_mode)
-            action = self._call(step.tool, args)
+                navigation = self.case.is_list_entry(index) and missing_text(before, step.expect_text, step.match_mode)
+                search = self._searches.get(self.case.steps[index-2].id) if navigation else None
+                action, args, before = self.visual.tap(
+                    lambda params: self._call("look", params), lambda params: self._call("tap", params),
+                    args, before, step.match_mode, navigation=bool(navigation), deadline=deadline,
+                    previous=search.settled_text if search else "")
+            else:
+                action = self._call(step.tool, args)
             if step.tool == "type_text":
                 action = {"text": "[redacted]"}
                 self.last_response = action

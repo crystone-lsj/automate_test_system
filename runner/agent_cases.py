@@ -66,6 +66,9 @@ def _plan(data):
             name = target.get("text") or target.get("label") or target.get("id")
             if name:
                 operation = f"点击“{name}”"
+                if (isinstance(step.get("evidence"), dict)
+                        and step["evidence"].get("strategy") == "visual_list_entry"):
+                    operation += "（探索时按截图点击，回放时重新定位列表项）"
                 if "index" in target:
                     operation += f"（匹配索引 {target['index']}）"
             elif "x" in target and "y" in target:

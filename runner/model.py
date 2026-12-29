@@ -57,6 +57,18 @@ class TestCase:
     snapshot: dict[str, Any] = field(default_factory=dict, repr=False)
     requirement: dict[str, Any] = field(default_factory=dict, repr=False)
 
+    def is_list_entry(self, index: int) -> bool:
+        """A bounded search, a label check, then a tap with a distinct destination."""
+        if index < 2:
+            return False
+        gesture, check, tap = self.steps[index-2:index+1]
+        target = tap.args.get("target")
+        if not isinstance(target, dict) or tap.tool != "tap" or not tap.expect_change:
+            return False
+        name = target.get("text") or target.get("label")
+        return (gesture.tool in {"scroll", "swipe"} and check.tool == "look"
+                and name in check.expect_text and name in tap.expect_text and len(tap.expect_text) > 1)
+
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "TestCase":
         expected = value.get("final_expect_text", ())
